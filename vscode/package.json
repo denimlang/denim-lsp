@@ -1,0 +1,55 @@
+{
+  "name": "proto",
+  "displayName": "Proto",
+  "description": "Syntax highlighting, snippets, and check-on-save diagnostics for proto-lang (.pk).",
+  "version": "0.1.0",
+  "publisher": "proto-lang",
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "activationEvents": [
+    "onLanguage:proto"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "proto",
+        "aliases": [
+          "Proto",
+          "proto"
+        ],
+        "extensions": [
+          ".pk"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "proto",
+        "scopeName": "source.proto",
+        "path": "./syntaxes/proto.tmLanguage.json"
+      }
+    ],
+    "snippets": [
+      {
+        "language": "proto",
+        "path": "./snippets/proto.json"
+      }
+    ],
+    "configuration": {
+      "title": "Proto",
+      "properties": {
+        "proto.path": {
+          "type": "string",
+          "default": "proto",
+          "description": "Path to the proto compiler binary."
+        }
+      }
+    }
+  }
+}

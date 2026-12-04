@@ -1,0 +1,191 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Proto",
+  "scopeName": "source.proto",
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#switch-labels" },
+    { "include": "#functions" },
+    { "include": "#expression" }
+  ],
+  "repository": {
+    "expression": {
+      "patterns": [
+        { "include": "#comments" },
+        { "include": "#strings" },
+        { "include": "#chars" },
+        { "include": "#numbers" },
+        { "include": "#constants" },
+        { "include": "#keywords" },
+        { "include": "#types" },
+        { "include": "#operators" }
+      ]
+    },
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.double-slash.proto",
+          "match": "//.*$"
+        },
+        { "include": "#block-comment" }
+      ]
+    },
+    "block-comment": {
+      "name": "comment.block.proto",
+      "begin": "/\\*",
+      "end": "\\*/",
+      "patterns": [
+        { "include": "#block-comment" }
+      ]
+    },
+    "strings": {
+      "name": "string.quoted.double.proto",
+      "begin": "\"",
+      "end": "\"|$",
+      "patterns": [
+        {
+          "name": "constant.character.escape.proto",
+          "match": "\\\\[nrt\\\\\"0{}]"
+        },
+        {
+          "name": "meta.interpolation.proto",
+          "begin": "\\{",
+          "end": "\\}",
+          "beginCaptures": {
+            "0": { "name": "punctuation.section.interpolation.begin.proto" }
+          },
+          "endCaptures": {
+            "0": { "name": "punctuation.section.interpolation.end.proto" }
+          },
+          "patterns": [
+            { "include": "#nested-braces" },
+            { "include": "#expression" }
+          ]
+        }
+      ]
+    },
+    "nested-braces": {
+      "begin": "\\{",
+      "end": "\\}",
+      "patterns": [
+        { "include": "#nested-braces" },
+        { "include": "#expression" }
+      ]
+    },
+    "chars": {
+      "name": "string.quoted.single.proto",
+      "begin": "'",
+      "end": "'|$",
+      "patterns": [
+        {
+          "name": "constant.character.escape.proto",
+          "match": "\\\\(?:[ntr0\\\\']|x[0-9A-Fa-f]{2})"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.hex.proto",
+          "match": "\\b0[xX][0-9A-Fa-f][0-9A-Fa-f_]*\\b"
+        },
+        {
+          "name": "constant.numeric.binary.proto",
+          "match": "\\b0[bB][01][01_]*\\b"
+        },
+        {
+          "name": "constant.numeric.octal.proto",
+          "match": "\\b0[oO][0-7][0-7_]*\\b"
+        },
+        {
+          "name": "constant.numeric.decimal.proto",
+          "match": "\\b(?:0|[1-9][0-9_]*)\\b"
+        }
+      ]
+    },
+    "switch-labels": {
+      "patterns": [
+        {
+          "match": "^\\s*(default)\\s*(:)",
+          "captures": {
+            "1": { "name": "keyword.control.default.proto" },
+            "2": { "name": "punctuation.definition.label.proto" }
+          }
+        },
+        {
+          "name": "meta.switch.case.proto",
+          "begin": "^\\s*(case)\\b",
+          "end": "(:)|$",
+          "beginCaptures": {
+            "1": { "name": "keyword.control.case.proto" }
+          },
+          "endCaptures": {
+            "1": { "name": "punctuation.definition.label.proto" }
+          },
+          "patterns": [
+            { "include": "#expression" }
+          ]
+        }
+      ]
+    },
+    "functions": {
+      "match": "\\b(fn)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+      "captures": {
+        "1": { "name": "keyword.declaration.function.proto" },
+        "2": { "name": "entity.name.function.proto" }
+      }
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.proto",
+          "match": "\\b(?:if|then|else|for|in|switch|case|default|or|return|break|continue|with|defer)\\b"
+        },
+        {
+          "name": "keyword.declaration.proto",
+          "match": "\\b(?:fn|struct|enum|impl|const|type|use)\\b"
+        },
+        {
+          "name": "storage.modifier.proto",
+          "match": "\\b(?:pub|mut|own|unsafe)\\b"
+        },
+        {
+          "name": "variable.language.self.proto",
+          "match": "\\bself\\b"
+        }
+      ]
+    },
+    "constants": {
+      "patterns": [
+        {
+          "name": "constant.language.boolean.proto",
+          "match": "\\b(?:true|false)\\b"
+        },
+        {
+          "name": "constant.language.proto",
+          "match": "\\b(?:None|Some|Ok|Err)\\b"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "storage.type.primitive.proto",
+          "match": "\\b(?:int|i8|i16|i32|i64|u8|u16|u32|u64|w8|w16|w32|w64|bool|string|void)\\b"
+        },
+        {
+          "name": "support.type.builtin.proto",
+          "match": "\\b(?:Option|Result|Env|Out|ref|weak)\\b"
+        },
+        {
+          "name": "entity.name.type.proto",
+          "match": "\\b[A-Z][A-Za-z0-9_]*\\b"
+        }
+      ]
+    },
+    "operators": {
+      "name": "keyword.operator.proto",
+      "match": "\\.\\.=|\\.\\.|<<=|>>=|=>|->|:=|\\+=|-=|\\*=|/=|%=|&=|\\|=|\\^=|==|!=|<=|>=|&&|\\|\\||<<|>>|[+\\-*/%&|^~!<>?=]"
+    }
+  }
+}

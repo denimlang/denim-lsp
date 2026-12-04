@@ -1,0 +1,104 @@
+{
+  "Function": {
+    "prefix": "fn",
+    "body": [
+      "fn ${1:name}(${2:params}) -> ${3:int} {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Function declaration"
+  },
+  "Struct": {
+    "prefix": "struct",
+    "body": [
+      "struct ${1:Name} {",
+      "\t${2:field}: ${3:int}",
+      "}"
+    ],
+    "description": "Struct declaration"
+  },
+  "Enum": {
+    "prefix": "enum",
+    "body": [
+      "enum ${1:Name} {",
+      "\t${2:Variant}",
+      "}"
+    ],
+    "description": "Enum declaration"
+  },
+  "Impl": {
+    "prefix": "impl",
+    "body": [
+      "impl ${1:Type} {",
+      "\tfn ${2:method}(self) -> ${3:int} {",
+      "\t\t$0",
+      "\t}",
+      "}"
+    ],
+    "description": "Method implementation block"
+  },
+  "Switch": {
+    "prefix": "switch",
+    "body": [
+      "switch ${1:value} {",
+      "\tcase ${2:Pattern}:",
+      "\t\t$3",
+      "\tdefault:",
+      "\t\t$0",
+      "}"
+    ],
+    "description": "Switch statement with case and default"
+  },
+  "For (infinite)": {
+    "prefix": "for",
+    "body": [
+      "for {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Infinite for loop"
+  },
+  "For (condition)": {
+    "prefix": "forcond",
+    "body": [
+      "for ${1:cond} {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Condition for loop"
+  },
+  "For (in)": {
+    "prefix": "forin",
+    "body": [
+      "for ${1:x} in ${2:items} {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Range or collection for-in loop"
+  },
+  "With context": {
+    "prefix": "with",
+    "body": [
+      "with ${1:Kind}(${2:value}) {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Context override block"
+  },
+  "Defer": {
+    "prefix": "defer",
+    "body": [
+      "defer ${1:cleanup()}"
+    ],
+    "description": "Deferred cleanup statement"
+  },
+  "Or block": {
+    "prefix": "or",
+    "body": [
+      "or {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Fallback or block"
+  }
+}

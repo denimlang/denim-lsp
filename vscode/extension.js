@@ -10,7 +10,8 @@ const DIAGNOSTIC_SOURCE = "proto";
 
 const HEADER_RE = /^(\S.*):(\d+):(\d+):\s+(?:(hint):\s*)?(.+)$/;
 const FIX_GUTTER_RE = /^\s*fix\s*│\s*(.+)$/;
-const FIX_SHORT_RE = /^\s*(?:fix:\s*|\+\s+)(.+)$/;
+const FIX_PLUS_RE = /^\s*\+\s+(.+)$/;
+const HINT_LINE_RE = /^\s*hint:\s*(.+)$/;
 
 /**
  * Parse `proto check` text output (full CNT-10 or `--short`) into plain diagnostic records.
@@ -50,9 +51,15 @@ function parseDiagnostics(output) {
       continue;
     }
 
-    const fixShort = rawLine.match(FIX_SHORT_RE);
-    if (fixShort) {
-      current.fixes.push(`fix: ${fixShort[1].trim()}`);
+    const fixPlus = rawLine.match(FIX_PLUS_RE);
+    if (fixPlus) {
+      current.fixes.push(`fix: ${fixPlus[1].trim()}`);
+      continue;
+    }
+
+    const hintLine = rawLine.match(HINT_LINE_RE);
+    if (hintLine) {
+      current.fixes.push(`hint: ${hintLine[1].trim()}`);
     }
   }
 

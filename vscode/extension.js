@@ -9,7 +9,7 @@ const DEFAULT_BIN = "proto";
 const DIAGNOSTIC_SOURCE = "proto";
 
 const HEADER_RE = /^(\S.*):(\d+):(\d+):\s+(?:(hint):\s*)?(.+)$/;
-const FIX_GUTTER_RE = /^\s*fix\s*│\s*(.+)$/;
+const FIX_GUTTER_RE = /^\s*fix(?:\s+(\d+))?\s*│\s*(.+)$/;
 const FIX_PLUS_RE = /^\s*\+\s+(.+)$/;
 const HINT_LINE_RE = /^\s*hint:\s*(.+)$/;
 
@@ -47,7 +47,8 @@ function parseDiagnostics(output) {
 
     const fixGutter = rawLine.match(FIX_GUTTER_RE);
     if (fixGutter) {
-      current.fixes.push(`fix: ${fixGutter[1].trim()}`);
+      const label = fixGutter[1] ? `fix (line ${fixGutter[1]})` : "fix";
+      current.fixes.push(`${label}: ${fixGutter[2].trim()}`);
       continue;
     }
 

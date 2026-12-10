@@ -1,172 +1,369 @@
-const { execFile } = require("child_process");
-const path = require("path");
 const vscode = require("vscode");
+const { LspClient, resolveLspBin, resolveProtoBin } = require("./lsp_client");
 
 // Language and tool names live here so renaming is a one-place edit.
 const LANG_ID = "proto";
 const SETTING_SECTION = "proto";
-const DEFAULT_BIN = "proto";
 const DIAGNOSTIC_SOURCE = "proto";
 
-const HEADER_RE = /^(\S.*):(\d+):(\d+):\s+(?:(hint):\s*)?(.+)$/;
-const FIX_GUTTER_RE = /^\s*fix(?:\s+(\d+))?\s*│\s*(.+)$/;
-const FIX_PLUS_RE = /^\s*\+\s+(.+)$/;
-const HINT_LINE_RE = /^\s*hint:\s*(.+)$/;
+let activeClient = null;
 
-/**
- * Parse `proto check` text output (full CNT-10 or `--short`) into plain diagnostic records.
- * Each record has: { severity, message, fixes, file, line, col } (0-based line/col).
- */
-function parseDiagnostics(output) {
-  const results = [];
-  let current = null;
-
-  function flush() {
-    if (current) {
-      results.push(current);
-      current = null;
-    }
-  }
-
-  for (const rawLine of output.split(/\r?\n/)) {
-    const header = rawLine.match(HEADER_RE);
-    if (header) {
-      flush();
-      current = {
-        severity: header[4] === "hint" ? "hint" : "error",
-        message: header[5].trim(),
-        fixes: [],
-        file: header[1].trim(),
-        line: Math.max(0, Number(header[2]) - 1),
-        col: Math.max(0, Number(header[3]) - 1),
-      };
-      continue;
-    }
-
-    if (!current) continue;
-
-    const fixGutter = rawLine.match(FIX_GUTTER_RE);
-    if (fixGutter) {
-      const label = fixGutter[1] ? `fix (line ${fixGutter[1]})` : "fix";
-      current.fixes.push(`${label}: ${fixGutter[2].trim()}`);
-      continue;
-    }
-
-    const fixPlus = rawLine.match(FIX_PLUS_RE);
-    if (fixPlus) {
-      current.fixes.push(`fix: ${fixPlus[1].trim()}`);
-      continue;
-    }
-
-    const hintLine = rawLine.match(HINT_LINE_RE);
-    if (hintLine) {
-      current.fixes.push(`hint: ${hintLine[1].trim()}`);
-    }
-  }
-
-  flush();
-  return results;
+function toRange(r) {
+  return new vscode.Range(
+    new vscode.Position(r.start.line, r.start.character),
+    new vscode.Position(r.end.line, r.end.character)
+  );
 }
 
-function toVsCodeDiagnostic(doc, item) {
-  const maxLine = Math.max(0, doc.lineCount - 1);
-  const line = item.line === null ? 0 : Math.min(item.line, maxLine);
-  const col = item.col === null ? 0 : item.col;
-  const pos = new vscode.Position(line, col);
-  const range =
-    doc.getWordRangeAtPosition(pos) ||
-    new vscode.Range(pos, pos.translate(0, 1));
+function toDiagnosticSeverity(sev) {
+  switch (sev) {
+    case 1:
+      return vscode.DiagnosticSeverity.Error;
+    case 2:
+      return vscode.DiagnosticSeverity.Warning;
+    case 3:
+      return vscode.DiagnosticSeverity.Information;
+    case 4:
+      return vscode.DiagnosticSeverity.Hint;
+    default:
+      return vscode.DiagnosticSeverity.Error;
+  }
+}
 
-  const text = item.fixes.length
-    ? `${item.message}\n${item.fixes.join("\n")}`
-    : item.message;
+function toSymbolKind(kind) {
+  switch (kind) {
+    case 6:
+      return vscode.SymbolKind.Method;
+    case 10:
+      return vscode.SymbolKind.Enum;
+    case 12:
+      return vscode.SymbolKind.Function;
+    case 13:
+      return vscode.SymbolKind.Variable;
+    case 14:
+      return vscode.SymbolKind.Constant;
+    case 23:
+      return vscode.SymbolKind.Struct;
+    case 26:
+      return vscode.SymbolKind.TypeParameter;
+    default:
+      return vscode.SymbolKind.Variable;
+  }
+}
 
-  const severity =
-    item.severity === "hint"
-      ? vscode.DiagnosticSeverity.Information
-      : vscode.DiagnosticSeverity.Error;
+function toCompletionKind(kind) {
+  switch (kind) {
+    case 2:
+      return vscode.CompletionItemKind.Method;
+    case 3:
+      return vscode.CompletionItemKind.Function;
+    case 5:
+      return vscode.CompletionItemKind.Field;
+    case 6:
+      return vscode.CompletionItemKind.Variable;
+    case 9:
+      return vscode.CompletionItemKind.Module;
+    case 13:
+      return vscode.CompletionItemKind.Enum;
+    case 14:
+      return vscode.CompletionItemKind.Keyword;
+    case 20:
+      return vscode.CompletionItemKind.EnumMember;
+    case 21:
+      return vscode.CompletionItemKind.Constant;
+    case 22:
+      return vscode.CompletionItemKind.Struct;
+    case 25:
+      return vscode.CompletionItemKind.TypeParameter;
+    default:
+      return vscode.CompletionItemKind.Text;
+  }
+}
 
-  const diag = new vscode.Diagnostic(range, text, severity);
-  diag.source = DIAGNOSTIC_SOURCE;
+function lspDiagToVsCode(d) {
+  const diag = new vscode.Diagnostic(
+    toRange(d.range),
+    d.message || "",
+    toDiagnosticSeverity(d.severity)
+  );
+  diag.source = d.source || DIAGNOSTIC_SOURCE;
+  if (Array.isArray(d.relatedInformation) && d.relatedInformation.length > 0) {
+    diag.relatedInformation = d.relatedInformation.map(
+      (rel) =>
+        new vscode.DiagnosticRelatedInformation(
+          new vscode.Location(vscode.Uri.parse(rel.location.uri), toRange(rel.location.range)),
+          rel.message || ""
+        )
+    );
+  }
   return diag;
 }
 
-function matchesDocument(entryFile, docPath) {
-  if (!entryFile) return true;
-  return (
-    path.resolve(entryFile) === path.resolve(docPath) ||
-    entryFile === path.basename(docPath)
-  );
+function isProtoFile(doc) {
+  return doc && doc.languageId === LANG_ID && doc.uri.scheme === "file";
 }
 
 function activate(context) {
   const collection = vscode.languages.createDiagnosticCollection(DIAGNOSTIC_SOURCE);
-  const runVersion = new Map();
-  let missingBinWarned = false;
+  const output = vscode.window.createOutputChannel("Proto");
+  let missingWarned = false;
 
-  function checkDocument(doc) {
-    if (doc.languageId !== LANG_ID || doc.uri.scheme !== "file") {
-      return;
-    }
+  function getConfig() {
+    const cfg = vscode.workspace.getConfiguration(SETTING_SECTION);
+    return {
+      lspBin: resolveLspBin(cfg.get("lspPath"), __dirname),
+      protoBin: resolveProtoBin(cfg.get("path")),
+    };
+  }
 
-    const key = doc.uri.toString();
-    const version = (runVersion.get(key) || 0) + 1;
-    runVersion.set(key, version);
-
-    const bin =
-      vscode.workspace.getConfiguration(SETTING_SECTION).get("path") ||
-      DEFAULT_BIN;
-    const filePath = doc.uri.fsPath;
-
-    execFile(bin, ["check", filePath], { cwd: path.dirname(filePath) }, (err, stdout, stderr) => {
-      if (runVersion.get(key) !== version) return;
-
-      if (err && err.code === "ENOENT") {
-        collection.delete(doc.uri);
-        if (!missingBinWarned) {
-          missingBinWarned = true;
-          vscode.window.showWarningMessage(
-            `Could not find "${bin}". Set "${SETTING_SECTION}.path" to your compiler binary.`
-          );
-        }
-        return;
-      }
-
-      const output = `${stdout || ""}\n${stderr || ""}`;
-      const parsed = parseDiagnostics(output).filter((d) =>
-        matchesDocument(d.file, filePath)
-      );
-
-      if (parsed.length === 0) {
-        collection.delete(doc.uri);
-      } else {
-        collection.set(
-          doc.uri,
-          parsed.map((item) => toVsCodeDiagnostic(doc, item))
-        );
-      }
+  function sendDidOpen(doc) {
+    if (!activeClient || !activeClient.ready || !isProtoFile(doc)) return;
+    activeClient.notify("textDocument/didOpen", {
+      textDocument: {
+        uri: doc.uri.toString(),
+        languageId: LANG_ID,
+        version: doc.version,
+        text: doc.getText(),
+      },
     });
   }
 
+  function sendDidChange(doc) {
+    if (!activeClient || !activeClient.ready || !isProtoFile(doc)) return;
+    activeClient.notify("textDocument/didChange", {
+      textDocument: {
+        uri: doc.uri.toString(),
+        version: doc.version,
+      },
+      contentChanges: [{ text: doc.getText() }],
+    });
+  }
+
+  function sendDidClose(doc) {
+    if (!isProtoFile(doc)) return;
+    collection.delete(doc.uri);
+    if (activeClient && activeClient.ready) {
+      activeClient.notify("textDocument/didClose", {
+        textDocument: { uri: doc.uri.toString() },
+      });
+    }
+  }
+
+  async function startServer() {
+    if (activeClient) {
+      await activeClient.stop();
+      activeClient = null;
+    }
+    const { lspBin, protoBin } = getConfig();
+    const client = new LspClient({
+      bin: lspBin,
+      protoPath: protoBin,
+      onNotification(method, params) {
+        if (method === "textDocument/publishDiagnostics" && params && params.uri) {
+          const uri = vscode.Uri.parse(params.uri);
+          const diags = Array.isArray(params.diagnostics)
+            ? params.diagnostics.map(lspDiagToVsCode)
+            : [];
+          collection.set(uri, diags);
+        }
+      },
+      onError(err) {
+        output.appendLine(`[proto-lsp] ${err.message}`);
+      },
+      onExit(code, signal) {
+        output.appendLine(`[proto-lsp] exited (code=${code}, signal=${signal})`);
+      },
+    });
+    activeClient = client;
+
+    try {
+      await client.start();
+      vscode.workspace.textDocuments.forEach(sendDidOpen);
+    } catch (err) {
+      activeClient = null;
+      output.appendLine(`[proto-lsp] failed to start "${lspBin}": ${err.message}`);
+      if (!missingWarned) {
+        missingWarned = true;
+        vscode.window.showWarningMessage(
+          `Could not start proto-lsp ("${lspBin}"). Build editor/lsp or set "${SETTING_SECTION}.lspPath".`
+        );
+      }
+    }
+  }
+
+  const formattingProvider = vscode.languages.registerDocumentFormattingEditProvider(
+    LANG_ID,
+    {
+      async provideDocumentFormattingEdits(doc, options) {
+        if (!activeClient || !activeClient.ready || !isProtoFile(doc)) return [];
+        try {
+          const edits = await activeClient.request("textDocument/formatting", {
+            textDocument: { uri: doc.uri.toString() },
+            options: {
+              tabSize: options.tabSize,
+              insertSpaces: options.insertSpaces,
+            },
+          });
+          if (!Array.isArray(edits)) return [];
+          return edits.map(
+            (e) => new vscode.TextEdit(toRange(e.range), e.newText || "")
+          );
+        } catch {
+          return [];
+        }
+      },
+    }
+  );
+
+  const symbolProvider = vscode.languages.registerDocumentSymbolProvider(LANG_ID, {
+    async provideDocumentSymbols(doc) {
+      if (!activeClient || !activeClient.ready || !isProtoFile(doc)) return [];
+      try {
+        const syms = await activeClient.request("textDocument/documentSymbol", {
+          textDocument: { uri: doc.uri.toString() },
+        });
+        if (!Array.isArray(syms)) return [];
+        return syms.map(
+          (s) =>
+            new vscode.DocumentSymbol(
+              s.name || "",
+              s.detail || "",
+              toSymbolKind(s.kind),
+              toRange(s.range),
+              toRange(s.selectionRange || s.range)
+            )
+        );
+      } catch {
+        return [];
+      }
+    },
+  });
+
+  const codeActionProvider = vscode.languages.registerCodeActionsProvider(
+    LANG_ID,
+    {
+      async provideCodeActions(doc, range, ctx) {
+        if (!activeClient || !activeClient.ready || !isProtoFile(doc)) return [];
+        const only = ctx.only ? [ctx.only.value] : undefined;
+        try {
+          const actions = await activeClient.request("textDocument/codeAction", {
+            textDocument: { uri: doc.uri.toString() },
+            range: {
+              start: { line: range.start.line, character: range.start.character },
+              end: { line: range.end.line, character: range.end.character },
+            },
+            context: only ? { diagnostics: [], only } : { diagnostics: [] },
+          });
+          if (!Array.isArray(actions)) return [];
+          return actions.map((a) => {
+            const action = new vscode.CodeAction(
+              a.title || "Fix",
+              vscode.CodeActionKind.QuickFix
+            );
+            if (a.edit && a.edit.changes) {
+              const wsEdit = new vscode.WorkspaceEdit();
+              for (const [uriStr, edits] of Object.entries(a.edit.changes)) {
+                const targetUri = vscode.Uri.parse(uriStr);
+                for (const e of edits) {
+                  wsEdit.replace(targetUri, toRange(e.range), e.newText || "");
+                }
+              }
+              action.edit = wsEdit;
+            }
+            return action;
+          });
+        } catch {
+          return [];
+        }
+      },
+    },
+    { providedCodeActionKinds: [vscode.CodeActionKind.QuickFix] }
+  );
+
+  const hoverProvider = vscode.languages.registerHoverProvider(LANG_ID, {
+    async provideHover(doc, position) {
+      if (!activeClient || !activeClient.ready || !isProtoFile(doc)) return null;
+      try {
+        const res = await activeClient.request("textDocument/hover", {
+          textDocument: { uri: doc.uri.toString() },
+          position: { line: position.line, character: position.character },
+        });
+        if (!res || !res.contents) return null;
+        const value =
+          typeof res.contents === "string"
+            ? res.contents
+            : res.contents.value || "";
+        if (!value) return null;
+        return new vscode.Hover(new vscode.MarkdownString(value));
+      } catch {
+        return null;
+      }
+    },
+  });
+
+  const completionProvider = vscode.languages.registerCompletionItemProvider(
+    LANG_ID,
+    {
+      async provideCompletionItems(doc, position) {
+        if (!activeClient || !activeClient.ready || !isProtoFile(doc)) return [];
+        try {
+          const items = await activeClient.request("textDocument/completion", {
+            textDocument: { uri: doc.uri.toString() },
+            position: { line: position.line, character: position.character },
+          });
+          if (!Array.isArray(items)) return [];
+          return items.map((entry) => {
+            const item = new vscode.CompletionItem(
+              entry.label,
+              toCompletionKind(entry.kind)
+            );
+            if (entry.detail) {
+              item.detail = entry.detail;
+            }
+            if (entry.sortText) {
+              item.sortText = entry.sortText;
+            }
+            return item;
+          });
+        } catch {
+          return [];
+        }
+      },
+    },
+    "."
+  );
+
   context.subscriptions.push(
     collection,
-    vscode.workspace.onDidSaveTextDocument(checkDocument),
-    vscode.workspace.onDidOpenTextDocument(checkDocument),
-    vscode.workspace.onDidCloseTextDocument((doc) => {
-      collection.delete(doc.uri);
-      runVersion.delete(doc.uri.toString());
-    }),
+    output,
+    formattingProvider,
+    symbolProvider,
+    codeActionProvider,
+    hoverProvider,
+    completionProvider,
+    vscode.workspace.onDidOpenTextDocument(sendDidOpen),
+    vscode.workspace.onDidChangeTextDocument((e) => sendDidChange(e.document)),
+    vscode.workspace.onDidCloseTextDocument(sendDidClose),
     vscode.workspace.onDidChangeConfiguration((e) => {
-      if (e.affectsConfiguration(`${SETTING_SECTION}.path`)) {
-        missingBinWarned = false;
-        vscode.workspace.textDocuments.forEach(checkDocument);
+      if (
+        e.affectsConfiguration(`${SETTING_SECTION}.path`) ||
+        e.affectsConfiguration(`${SETTING_SECTION}.lspPath`)
+      ) {
+        missingWarned = false;
+        startServer();
       }
     })
   );
 
-  vscode.workspace.textDocuments.forEach(checkDocument);
+  startServer();
 }
 
-function deactivate() {}
+async function deactivate() {
+  if (activeClient) {
+    const client = activeClient;
+    activeClient = null;
+    await client.stop();
+  }
+}
 
-module.exports = { activate, deactivate, parseDiagnostics };
+module.exports = { activate, deactivate };

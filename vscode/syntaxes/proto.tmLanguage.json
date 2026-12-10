@@ -12,6 +12,7 @@
     "expression": {
       "patterns": [
         { "include": "#comments" },
+        { "include": "#raw-strings" },
         { "include": "#strings" },
         { "include": "#chars" },
         { "include": "#numbers" },
@@ -37,6 +38,11 @@
       "patterns": [
         { "include": "#block-comment" }
       ]
+    },
+    "raw-strings": {
+      "name": "string.quoted.other.raw.proto",
+      "begin": "`",
+      "end": "`"
     },
     "strings": {
       "name": "string.quoted.double.proto",
@@ -143,7 +149,7 @@
         },
         {
           "name": "keyword.declaration.proto",
-          "match": "\\b(?:fn|struct|enum|impl|const|type|use)\\b"
+          "match": "\\b(?:fn|struct|enum|impl|const|type|use|test)\\b"
         },
         {
           "name": "storage.modifier.proto",
@@ -175,7 +181,7 @@
         },
         {
           "name": "support.type.builtin.proto",
-          "match": "\\b(?:Option|Result|Env|Out|ref|weak)\\b"
+          "match": "\\b(?:Option|Result|ref|weak|Atomic|Lock|Slot|Alloc|Fs|Net|Proc|Vars|Clock)\\b"
         },
         {
           "name": "entity.name.type.proto",

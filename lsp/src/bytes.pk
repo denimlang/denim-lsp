@@ -1,0 +1,506 @@
+// Byte-slice helpers, file:// URI decoding, and UTF-8/UTF-16 offsets.
+
+fn trim_leading_ascii_ws(bs: []u8) -> []u8 {
+    mut lo := 0
+    for lo < bs.len && (bs[lo] == ' ' || bs[lo] == '\t') {
+        lo += 1
+    }
+    return bs[lo..bs.len]
+}
+
+fn bytes_eq(a: []u8, b: []u8) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i in 0..a.len {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    return true
+}
+
+fn to_lower_ascii(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' {
+        return u8(int(b) + 32)
+    }
+    return b
+}
+
+fn bytes_eq_ascii_ci(a: []u8, b: []u8) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i in 0..a.len {
+        if to_lower_ascii(a[i]) != to_lower_ascii(b[i]) {
+            return false
+        }
+    }
+    return true
+}
+
+fn bytes_starts_with(bs: []u8, prefix: []u8) -> bool {
+    if bs.len < prefix.len {
+        return false
+    }
+    for i in 0..prefix.len {
+        if bs[i] != prefix[i] {
+            return false
+        }
+    }
+    return true
+}
+
+fn bytes_clone(src: []u8) -> [..]u8 {
+    mut out := [..]u8{}
+    out.reserve(src.len)
+    for b in src {
+        out.push(b)
+    }
+    return out
+}
+
+fn buf_push_bytes(mut dst: [..]u8, src: []u8) {
+    dst.reserve(src.len)
+    for b in src {
+        dst.push(b)
+    }
+}
+
+fn buf_push_int(mut dst: [..]u8, n: int) {
+    s := "{n}"
+    buf_push_bytes(mut dst, s)
+}
+
+fn parse_nonneg_int(bs: []u8) -> Option[int] {
+    if bs.len == 0 {
+        return None
+    }
+    mut acc := 0
+    for b in bs {
+        if b < '0' || b > '9' {
+            return None
+        }
+        digit := int(b) - int('0')
+        if acc > (2147483647 - digit) / 10 {
+            return None
+        }
+        acc = acc * 10 + digit
+    }
+    return Some(acc)
+}
+
+fn parse_signed_int(bs: []u8) -> Option[int] {
+    if bs.len == 0 {
+        return None
+    }
+    mut neg := false
+    mut start := 0
+    if bs[0] == '-' {
+        neg = true
+        start = 1
+    }
+    if start >= bs.len {
+        return None
+    }
+    val := parse_nonneg_int(bs[start..bs.len])?
+    if neg {
+        return Some(0 - val)
+    }
+    return Some(val)
+}
+
+fn hex_val(b: u8) -> Option[int] {
+    if b >= '0' && b <= '9' {
+        return Some(int(b) - int('0'))
+    }
+    if b >= 'a' && b <= 'f' {
+        return Some(10 + int(b) - int('a'))
+    }
+    if b >= 'A' && b <= 'F' {
+        return Some(10 + int(b) - int('A'))
+    }
+    return None
+}
+
+fn push_utf8_codepoint(mut dst: [..]u8, cp: int) {
+    if cp < 0 || cp > 0x10FFFF {
+        // Replacement character U+FFFD
+        dst.push(u8(0xEF))
+        dst.push(u8(0xBF))
+        dst.push(u8(0xBD))
+        return
+    }
+    if cp <= 0x7F {
+        dst.push(u8(cp))
+    } else if cp <= 0x7FF {
+        dst.push(u8(0xC0 + cp / 64))
+        dst.push(u8(0x80 + cp % 64))
+    } else if cp <= 0xFFFF {
+        dst.push(u8(0xE0 + cp / 4096))
+        dst.push(u8(0x80 + (cp / 64) % 64))
+        dst.push(u8(0x80 + cp % 64))
+    } else {
+        dst.push(u8(0xF0 + cp / 262144))
+        dst.push(u8(0x80 + (cp / 4096) % 64))
+        dst.push(u8(0x80 + (cp / 64) % 64))
+        dst.push(u8(0x80 + cp % 64))
+    }
+}
+
+// Decode a `file://` URI to a local filesystem path (percent-decoding %XX).
+fn uri_to_path(uri: []u8) -> Option[[..]u8] {
+    prefix := "file://"
+    if !bytes_starts_with(uri, prefix) {
+        return None
+    }
+    mut start := 7
+    localhost := "localhost/"
+    if uri.len >= start + 10 && bytes_starts_with(uri[start..uri.len], localhost) {
+        start += 9
+    }
+    mut out := [..]u8{}
+    out.reserve(uri.len - start)
+    mut i := start
+    for i < uri.len {
+        if uri[i] == '%' && i + 2 < uri.len {
+            h1 := hex_val(uri[i + 1])
+            h2 := hex_val(uri[i + 2])
+            switch h1 {
+                case Some(a):
+                    switch h2 {
+                        case Some(b):
+                            out.push(u8(a * 16 + b))
+                            i += 3
+                            continue
+                        case None:
+                    }
+                case None:
+            }
+        }
+        out.push(uri[i])
+        i += 1
+    }
+    return Some(own out)
+}
+
+struct TextPos {
+    line: int
+    character: int
+}
+
+fn is_uri_unreserved(b: u8) -> bool {
+    if b >= 'A' && b <= 'Z' { return true }
+    if b >= 'a' && b <= 'z' { return true }
+    if b >= '0' && b <= '9' { return true }
+    switch b {
+        case '/', '-', '_', '.', '~', ':': return true
+        default: return false
+    }
+}
+
+fn upper_hex_u8(v: int) -> u8 {
+    if v < 10 {
+        return u8(int('0') + v)
+    }
+    return u8(int('A') + v - 10)
+}
+
+// Encode a local filesystem path into a `file://` URI.
+fn path_to_uri(path: []u8) -> [..]u8 {
+    mut out := [..]u8{}
+    out.reserve(7 + path.len)
+    buf_push_bytes(mut out, "file://")
+    for b in path {
+        if is_uri_unreserved(b) {
+            out.push(b)
+        } else {
+            v := int(b)
+            out.push('%')
+            out.push(upper_hex_u8(v / 16))
+            out.push(upper_hex_u8(v % 16))
+        }
+    }
+    return out
+}
+
+// UTF-16 length of a 1-based line (excluding trailing \r / \n).
+fn line_utf16_len(text: []u8, line_1based: int) -> int {
+    if line_1based <= 0 {
+        return 0
+    }
+    target_line := line_1based - 1
+    mut cur_line := 0
+    mut i := 0
+    for i < text.len && cur_line < target_line {
+        if text[i] == '\n' {
+            cur_line += 1
+        }
+        i += 1
+    }
+    mut utf16 := 0
+    for i < text.len {
+        b := text[i]
+        if b == '\n' || b == '\r' {
+            break
+        }
+        if b < 0x80 {
+            i += 1
+            utf16 += 1
+        } else if b < 0xE0 {
+            step := if i + 2 <= text.len then 2 else text.len - i
+            i += step
+            utf16 += 1
+        } else if b < 0xF0 {
+            step := if i + 3 <= text.len then 3 else text.len - i
+            i += step
+            utf16 += 1
+        } else {
+            step := if i + 4 <= text.len then 4 else text.len - i
+            i += step
+            utf16 += 2
+        }
+    }
+    return utf16
+}
+
+fn line_has_newline(text: []u8, line_1based: int) -> bool {
+    if line_1based <= 0 {
+        return false
+    }
+    target_line := line_1based - 1
+    mut cur_line := 0
+    mut i := 0
+    for i < text.len && cur_line < target_line {
+        if text[i] == '\n' {
+            cur_line += 1
+        }
+        i += 1
+    }
+    for i < text.len {
+        if text[i] == '\n' {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+// Compute the LSP Position (0-based line, UTF-16 character) at the end of `text`.
+fn text_end_pos(text: []u8) -> TextPos {
+    mut line := 0
+    mut utf16 := 0
+    mut i := 0
+    for i < text.len {
+        b := text[i]
+        if b == '\n' {
+            line += 1
+            utf16 = 0
+            i += 1
+        } else if b == '\r' {
+            i += 1
+        } else if b < 0x80 {
+            i += 1
+            utf16 += 1
+        } else if b < 0xE0 {
+            step := if i + 2 <= text.len then 2 else text.len - i
+            i += step
+            utf16 += 1
+        } else if b < 0xF0 {
+            step := if i + 3 <= text.len then 3 else text.len - i
+            i += step
+            utf16 += 1
+        } else {
+            step := if i + 4 <= text.len then 4 else text.len - i
+            i += step
+            utf16 += 2
+        }
+    }
+    return TextPos{line: line, character: utf16}
+}
+
+// Convert 1-based (line, UTF-8 byte column) from `proto check --json` into
+// a 0-based UTF-16 character offset on that line for LSP Position.character.
+fn utf8_col_to_utf16(text: []u8, line_1based: int, col_1based: int) -> int {
+    if line_1based <= 0 || col_1based <= 1 {
+        return 0
+    }
+    target_line := line_1based - 1
+    mut cur_line := 0
+    mut i := 0
+    for i < text.len && cur_line < target_line {
+        if text[i] == '\n' {
+            cur_line += 1
+        }
+        i += 1
+    }
+    target_bytes := col_1based - 1
+    mut consumed := 0
+    mut utf16 := 0
+    for i < text.len && consumed < target_bytes {
+        b := text[i]
+        if b == '\n' || b == '\r' {
+            break
+        }
+        if b < 0x80 {
+            i += 1
+            consumed += 1
+            utf16 += 1
+        } else if b < 0xE0 {
+            step := if i + 2 <= text.len then 2 else text.len - i
+            i += step
+            consumed += step
+            utf16 += 1
+        } else if b < 0xF0 {
+            step := if i + 3 <= text.len then 3 else text.len - i
+            i += step
+            consumed += step
+            utf16 += 1
+        } else {
+            step := if i + 4 <= text.len then 4 else text.len - i
+            i += step
+            consumed += step
+            utf16 += 2
+        }
+    }
+    return utf16
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    if b >= 'A' && b <= 'Z' { return true }
+    if b >= 'a' && b <= 'z' { return true }
+    if b >= '0' && b <= '9' { return true }
+    return b == '_'
+}
+
+fn trim_trailing_ascii_ws(bs: []u8) -> []u8 {
+    mut hi := bs.len
+    for hi > 0 && (bs[hi - 1] == ' ' || bs[hi - 1] == '\t' || bs[hi - 1] == '\r') {
+        hi -= 1
+    }
+    return bs[0..hi]
+}
+
+// Convert a 0-based LSP Position (line, UTF-16 character) to a byte offset in `text`.
+fn line_utf16_to_byte_offset(text: []u8, line_0based: int, utf16_char: int) -> int {
+    if line_0based < 0 {
+        return 0
+    }
+    mut cur_line := 0
+    mut i := 0
+    for i < text.len && cur_line < line_0based {
+        if text[i] == '\n' {
+            cur_line += 1
+        }
+        i += 1
+    }
+    if cur_line < line_0based || utf16_char <= 0 {
+        return i
+    }
+    mut utf16 := 0
+    for i < text.len && utf16 < utf16_char {
+        b := text[i]
+        if b == '\n' || b == '\r' {
+            break
+        }
+        if b < 0x80 {
+            i += 1
+            utf16 += 1
+        } else if b < 0xE0 {
+            step := if i + 2 <= text.len then 2 else text.len - i
+            i += step
+            utf16 += 1
+        } else if b < 0xF0 {
+            step := if i + 3 <= text.len then 3 else text.len - i
+            i += step
+            utf16 += 1
+        } else {
+            step := if i + 4 <= text.len then 4 else text.len - i
+            i += step
+            utf16 += 2
+        }
+    }
+    return i
+}
+
+// Convert a 0-based LSP Position (line, UTF-16 character) into a 1-based UTF-8 byte column.
+fn utf16_char_to_utf8_col(text: []u8, line_0based: int, utf16_char: int) -> int {
+    if line_0based < 0 {
+        return 1
+    }
+    mut cur_line := 0
+    mut line_start := 0
+    for line_start < text.len && cur_line < line_0based {
+        if text[line_start] == '\n' {
+            cur_line += 1
+        }
+        line_start += 1
+    }
+    byte_off := line_utf16_to_byte_offset(text, line_0based, utf16_char)
+    if byte_off <= line_start {
+        return 1
+    }
+    return byte_off - line_start + 1
+}
+
+// First non-empty line in `text`, skipping leading blank lines and trimming trailing \r.
+fn first_nonempty_line(text: []u8) -> []u8 {
+    mut i := 0
+    for i < text.len {
+        line_start := i
+        for i < text.len && text[i] != '\n' {
+            i += 1
+        }
+        line_end := i
+        if i < text.len && text[i] == '\n' {
+            i += 1
+        }
+        clean := trim_trailing_ascii_ws(text[line_start..line_end])
+        if trim_leading_ascii_ws(clean).len > 0 {
+            return clean
+        }
+    }
+    return text[0..0]
+}
+
+// Up to `max_lines` non-empty lines from `text` joined with '\n', for stderr logging.
+fn first_nonempty_lines(text: []u8, max_lines: int) -> [..]u8 {
+    mut out := [..]u8{}
+    mut count := 0
+    mut i := 0
+    for i < text.len && count < max_lines {
+        line_start := i
+        for i < text.len && text[i] != '\n' {
+            i += 1
+        }
+        line_end := i
+        if i < text.len && text[i] == '\n' {
+            i += 1
+        }
+        clean := trim_trailing_ascii_ws(text[line_start..line_end])
+        if trim_leading_ascii_ws(clean).len > 0 {
+            if count > 0 {
+                out.push('\n')
+            }
+            buf_push_bytes(mut out, clean)
+            count += 1
+        }
+    }
+    return out
+}
+
+// Convert a 0-based byte offset in `text` to 1-based (line, col).
+fn byte_offset_to_line_col_1based(text: []u8, pos: int) -> TextPos {
+    mut line := 1
+    mut col := 1
+    limit := if pos < 0 then 0 else if pos > text.len then text.len else pos
+    for i in 0..limit {
+        if text[i] == '\n' {
+            line += 1
+            col = 1
+        } else {
+            col += 1
+        }
+    }
+    return TextPos{line: line, character: col}
+}

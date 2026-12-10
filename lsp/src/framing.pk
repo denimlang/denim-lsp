@@ -1,0 +1,266 @@
+// Content-Length framed JSON-RPC transport over std.io.Stream.
+
+use std.io
+
+enum FrameError {
+    Io(err: io.Error)
+    UnexpectedEof
+    InvalidHeader
+    MissingContentLength
+    BodyTooLarge
+}
+
+const MAX_CONTENT_LENGTH: int = 67108864 // 64 MiB safety cap
+
+struct FrameReader {
+    stream: io.Stream
+    buf: [..]u8
+    pos: int
+    eof: bool
+}
+
+fn trim_ascii_ws(bs: []u8) -> []u8 {
+    mut lo := 0
+    mut hi := bs.len
+    for lo < hi && (bs[lo] == ' ' || bs[lo] == '\t' || bs[lo] == '\r') {
+        lo += 1
+    }
+    for hi > lo && (bs[hi - 1] == ' ' || bs[hi - 1] == '\t' || bs[hi - 1] == '\r') {
+        hi -= 1
+    }
+    return bs[lo..hi]
+}
+
+impl FrameReader {
+    fn new(own stream: io.Stream) -> FrameReader {
+        return FrameReader{
+            stream: stream,
+            buf: [..]u8{},
+            pos: 0,
+            eof: false,
+        }
+    }
+
+    fn compact(mut self) {
+        if self.pos == 0 {
+            return
+        }
+        if self.pos >= self.buf.len {
+            self.buf.clear()
+            self.pos = 0
+            return
+        }
+        if self.pos < 4096 {
+            return
+        }
+        mut fresh := [..]u8{}
+        rem := self.buf.len - self.pos
+        fresh.reserve(rem)
+        for i in self.pos..self.buf.len {
+            fresh.push(self.buf[i])
+        }
+        self.buf = fresh
+        self.pos = 0
+    }
+
+    fn fill(mut self) -> Result[int, FrameError] {
+        if self.eof {
+            return Ok(0)
+        }
+        mut tmp := [65536]u8{}
+        n := self.stream.read(mut tmp) or e {
+            return Err(FrameError.Io(e))
+        }
+        if n == 0 {
+            self.eof = true
+            return Ok(0)
+        }
+        self.buf.reserve(n)
+        for i in 0..n {
+            self.buf.push(tmp[i])
+        }
+        return Ok(n)
+    }
+
+    fn read_line(mut self) -> Result[Option[[..]u8], FrameError] {
+        mut scan := self.pos
+        for {
+            for scan < self.buf.len {
+                if self.buf[scan] == '\n' {
+                    mut line_end := scan
+                    if line_end > self.pos && self.buf[line_end - 1] == '\r' {
+                        line_end -= 1
+                    }
+                    line := bytes_clone(self.buf[self.pos..line_end])
+                    self.pos = scan + 1
+                    return Ok(Some(own line))
+                }
+                scan += 1
+            }
+            n := self.fill()?
+            if n == 0 {
+                if self.pos >= self.buf.len {
+                    return Ok(None)
+                }
+                return Err(FrameError.UnexpectedEof)
+            }
+        }
+    }
+
+    fn read_exact(mut self, count: int) -> Result[[..]u8, FrameError] {
+        if count < 0 || count > MAX_CONTENT_LENGTH {
+            return Err(FrameError.BodyTooLarge)
+        }
+        for self.buf.len - self.pos < count {
+            n := self.fill()?
+            if n == 0 {
+                return Err(FrameError.UnexpectedEof)
+            }
+        }
+        out := bytes_clone(self.buf[self.pos..self.pos + count])
+        self.pos += count
+        self.compact()
+        return Ok(own out)
+    }
+
+    // Read one Content-Length framed message body. Returns Ok(None) on clean EOF.
+    fn read_message(mut self) -> Result[Option[[..]u8], FrameError] {
+        mut content_len := -1
+        mut saw_header := false
+
+        for {
+            maybe_line := self.read_line()?
+            switch maybe_line {
+                case None:
+                    if !saw_header {
+                        return Ok(None)
+                    }
+                    return Err(FrameError.UnexpectedEof)
+                case Some(line):
+                    if line.len == 0 {
+                        if !saw_header {
+                            // Ignore stray blank lines before headers, if any.
+                            continue
+                        }
+                        break
+                    }
+                    saw_header = true
+                    mut colon := -1
+                    for i in 0..line.len {
+                        if line[i] == ':' {
+                            colon = i
+                            break
+                        }
+                    }
+                    if colon < 0 {
+                        return Err(FrameError.InvalidHeader)
+                    }
+                    name := trim_ascii_ws(line[0..colon])
+                    val := trim_ascii_ws(line[colon + 1..line.len])
+                    if bytes_eq_ascii_ci(name, "content-length") {
+                        parsed := parse_nonneg_int(val) or {
+                            return Err(FrameError.InvalidHeader)
+                        }
+                        content_len = parsed
+                    }
+            }
+        }
+
+        if content_len < 0 {
+            return Err(FrameError.MissingContentLength)
+        }
+        body := self.read_exact(content_len)?
+        return Ok(Some(own body))
+    }
+
+    // Non-blocking check for another complete Content-Length frame already sitting
+    // in `self.buf`. Never calls `stream.read`; leaves `self.pos` unchanged if incomplete.
+    fn try_read_buffered_message(mut self) -> Result[Option[[..]u8], FrameError] {
+        mut scan := self.pos
+        mut content_len := -1
+        mut saw_header := false
+
+        for {
+            mut nl := -1
+            mut i := scan
+            for i < self.buf.len {
+                if self.buf[i] == '\n' {
+                    nl = i
+                    break
+                }
+                i += 1
+            }
+            if nl < 0 {
+                return Ok(None)
+            }
+            mut line_end := nl
+            if line_end > scan && self.buf[line_end - 1] == '\r' {
+                line_end -= 1
+            }
+            line := self.buf[scan..line_end]
+            scan = nl + 1
+
+            if line.len == 0 {
+                if !saw_header {
+                    continue
+                }
+                break
+            }
+            saw_header = true
+            mut colon := -1
+            for k in 0..line.len {
+                if line[k] == ':' {
+                    colon = k
+                    break
+                }
+            }
+            if colon < 0 {
+                return Err(FrameError.InvalidHeader)
+            }
+            name := trim_ascii_ws(line[0..colon])
+            val := trim_ascii_ws(line[colon + 1..line.len])
+            if bytes_eq_ascii_ci(name, "content-length") {
+                parsed := parse_nonneg_int(val) or {
+                    return Err(FrameError.InvalidHeader)
+                }
+                content_len = parsed
+            }
+        }
+
+        if content_len < 0 {
+            return Err(FrameError.MissingContentLength)
+        }
+        if content_len > MAX_CONTENT_LENGTH {
+            return Err(FrameError.BodyTooLarge)
+        }
+        if self.buf.len - scan < content_len {
+            return Ok(None)
+        }
+        body := bytes_clone(self.buf[scan..scan + content_len])
+        self.pos = scan + content_len
+        self.compact()
+        return Ok(Some(own body))
+    }
+}
+
+fn write_all(stream: io.Stream, data: []u8) -> Result[void, io.Error] {
+    mut written := 0
+    for written < data.len {
+        n := stream.write(data[written..data.len])?
+        if n <= 0 {
+            return Err(io.Error.Closed)
+        }
+        written += n
+    }
+    return Ok()
+}
+
+fn write_message(stream: io.Stream, body: []u8) -> Result[void, io.Error] {
+    mut hdr := [..]u8{}
+    buf_push_bytes(mut hdr, "Content-Length: ")
+    buf_push_int(mut hdr, body.len)
+    buf_push_bytes(mut hdr, "\r\n\r\n")
+    write_all(stream, hdr)?
+    write_all(stream, body)?
+    return Ok()
+}

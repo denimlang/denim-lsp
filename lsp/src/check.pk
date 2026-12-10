@@ -1,0 +1,1004 @@
+// Runs `proto check --json --stdin <path>` and `proto fmt --stdin` via std.proc.run,
+// translating diagnostics (with context, relatedInformation, fix lines, hint),
+// quick-fix code actions, document outline symbols, and formatting edits.
+
+use std.fs
+use std.proc
+
+struct LspRelated {
+    uri: [..]u8
+    start_line: int
+    start_char: int
+    end_line: int
+    end_char: int
+    message: [..]u8
+}
+
+struct LspDiag {
+    start_line: int
+    start_char: int
+    end_line: int
+    end_char: int
+    severity: int
+    message: [..]u8
+    related: [..]LspRelated
+}
+
+struct LspFix {
+    diag_start_line: int
+    diag_start_char: int
+    diag_end_line: int
+    diag_end_char: int
+    target_uri: [..]u8
+    edit_start_line: int
+    edit_start_char: int
+    edit_end_line: int
+    edit_end_char: int
+    new_text: [..]u8
+    title: [..]u8
+}
+
+struct LspSymbol {
+    name: [..]u8
+    kind: int
+    start_line: int
+    start_char: int
+    end_line: int
+    end_char: int
+    sel_end_char: int
+}
+
+struct LspCheck {
+    line: int
+    character: int
+    kind: [..]u8
+    proved: bool
+    known: [..][..]u8
+    missing: [..]u8
+}
+
+struct LspOutlineItem {
+    file: [..]u8
+    name: [..]u8
+    kind: [..]u8
+    line_1: int
+    signature: [..]u8
+}
+
+struct LspCompItem {
+    label: [..]u8
+    kind: int
+    detail: [..]u8
+    sort_text: [..]u8
+}
+
+struct CheckResult {
+    diags: [..]LspDiag
+    fixes: [..]LspFix
+    symbols: [..]LspSymbol
+    checks: [..]LspCheck
+    outline: [..]LspOutlineItem
+}
+
+enum CheckError {
+    BytesToString
+    Proc(err: proc.Error)
+    EmptyStdout(exit: proc.Exit, stderr: string)
+    BadJson(err: JsonError, line: int, col: int, pos: int, stderr: string)
+    BadShape(reason: string, stderr: string)
+}
+
+fn proc_error_desc(err: proc.Error) -> string {
+    switch err {
+        case proc.Error.NotFound(bin): return "not found: {bin}"
+        case proc.Error.BadDir(dir): return "invalid working directory: {dir}"
+        case proc.Error.NotPermitted: return "permission denied"
+        case proc.Error.FailedToStart: return "failed to start"
+        case proc.Error.OutOfMemory: return "out of memory"
+    }
+}
+
+fn proc_exit_desc(exit: proc.Exit) -> string {
+    switch exit {
+        case proc.Exit.Code(code): return "exit {code}"
+        case proc.Exit.Signal(signal): return "signal {signal}"
+    }
+}
+
+enum FormatError {
+    BytesToString
+    Proc(err: proc.Error)
+    Signaled(signal: int)
+}
+
+fn map_severity(doc: JsonDoc, src: []u8, sev_idx: int) -> int {
+    if doc.node_string_eq(src, sev_idx, "error") {
+        return 1
+    }
+    if doc.node_string_eq(src, sev_idx, "warning") {
+        return 2
+    }
+    if doc.node_string_eq(src, sev_idx, "info") {
+        return 3
+    }
+    if doc.node_string_eq(src, sev_idx, "hint") {
+        return 4
+    }
+    return 1
+}
+
+fn map_symbol_kind(doc: JsonDoc, src: []u8, kind_idx: int) -> int {
+    if doc.node_string_eq(src, kind_idx, "fn") {
+        return 12
+    }
+    if doc.node_string_eq(src, kind_idx, "method") {
+        return 6
+    }
+    if doc.node_string_eq(src, kind_idx, "struct") {
+        return 23
+    }
+    if doc.node_string_eq(src, kind_idx, "enum") {
+        return 10
+    }
+    if doc.node_string_eq(src, kind_idx, "type") {
+        return 26
+    }
+    if doc.node_string_eq(src, kind_idx, "const") {
+        return 14
+    }
+    if doc.node_string_eq(src, kind_idx, "global") {
+        return 13
+    }
+    if doc.node_string_eq(src, kind_idx, "test") {
+        return 12
+    }
+    return 13
+}
+
+fn map_completion_kind(kind_bytes: []u8) -> int {
+    if bytes_eq(kind_bytes, "method") {
+        return 2
+    }
+    if bytes_eq(kind_bytes, "fn") {
+        return 3
+    }
+    if bytes_eq(kind_bytes, "field") {
+        return 5
+    }
+    if bytes_eq(kind_bytes, "variable") || bytes_eq(kind_bytes, "global") {
+        return 6
+    }
+    if bytes_eq(kind_bytes, "module") {
+        return 9
+    }
+    if bytes_eq(kind_bytes, "enum") {
+        return 13
+    }
+    if bytes_eq(kind_bytes, "keyword") {
+        return 14
+    }
+    if bytes_eq(kind_bytes, "enum_member") {
+        return 20
+    }
+    if bytes_eq(kind_bytes, "const") {
+        return 21
+    }
+    if bytes_eq(kind_bytes, "struct") {
+        return 22
+    }
+    if bytes_eq(kind_bytes, "type") {
+        return 25
+    }
+    return 1
+}
+
+fn file_matches_target(file_bytes: []u8, top_file: []u8, path_bytes: []u8) -> bool {
+    if file_bytes.len == 0 {
+        return true
+    }
+    if top_file.len > 0 && bytes_eq(file_bytes, top_file) {
+        return true
+    }
+    return bytes_eq(file_bytes, path_bytes)
+}
+
+fn read_external_file(file_bytes: []u8) -> Option[string] {
+    path_str := file_bytes.utf8() or _ {
+        return None
+    }
+    content := fs.read(path_str) or _ {
+        return None
+    }
+    return Some(content)
+}
+
+fn collect_related(
+    doc: JsonDoc
+    src: []u8
+    diag_idx: int
+    uri_bytes: []u8
+    top_file: []u8
+    path_bytes: []u8
+    text_bytes: []u8
+) -> [..]LspRelated {
+    mut related := [..]LspRelated{}
+    labels_idx := doc.obj_get(src, diag_idx, "labels") or {
+        return related
+    }
+    if doc.nodes[labels_idx].kind != JsonKind.Array {
+        return related
+    }
+
+    mut cur := doc.nodes[labels_idx].first_child
+    for cur >= 0 && cur < doc.nodes.len {
+        next := doc.nodes[cur].next_sibling
+        if doc.nodes[cur].kind == JsonKind.Object {
+            lbl_text := switch doc.obj_get(src, cur, "text") {
+                case Some(t_idx): doc.node_string_bytes(src, t_idx) or [..]u8{}
+                case None: [..]u8{}
+            }
+            if lbl_text.len > 0 {
+                lbl_file := switch doc.obj_get(src, cur, "file") {
+                    case Some(f_idx): doc.node_string_bytes(src, f_idx) or [..]u8{}
+                    case None: [..]u8{}
+                }
+                l1 := switch doc.obj_get(src, cur, "line") {
+                    case Some(i): doc.node_int(src, i) or 1
+                    case None: 1
+                }
+                c1 := switch doc.obj_get(src, cur, "col") {
+                    case Some(i): doc.node_int(src, i) or 1
+                    case None: 1
+                }
+                el1 := switch doc.obj_get(src, cur, "end_line") {
+                    case Some(i): doc.node_int(src, i) or l1
+                    case None: l1
+                }
+                ec1 := switch doc.obj_get(src, cur, "end_col") {
+                    case Some(i): doc.node_int(src, i) or c1
+                    case None: c1
+                }
+
+                sl := if l1 > 0 then l1 - 1 else 0
+                mut el := if el1 > 0 then el1 - 1 else sl
+                mut sc := 0
+                mut ec := 0
+                mut rel_uri := [..]u8{}
+
+                if file_matches_target(lbl_file, top_file, path_bytes) {
+                    rel_uri = bytes_clone(uri_bytes)
+                    sc = utf8_col_to_utf16(text_bytes, l1, c1)
+                    ec = utf8_col_to_utf16(text_bytes, el1, ec1)
+                } else {
+                    rel_uri = path_to_uri(lbl_file)
+                    switch read_external_file(lbl_file) {
+                        case Some(ext_text):
+                            sc = utf8_col_to_utf16(ext_text, l1, c1)
+                            ec = utf8_col_to_utf16(ext_text, el1, ec1)
+                        case None:
+                            sc = if c1 > 0 then c1 - 1 else 0
+                            ec = if ec1 > 0 then ec1 - 1 else sc
+                    }
+                }
+
+                if el < sl {
+                    el = sl
+                    ec = sc
+                } else if el == sl && ec < sc {
+                    ec = sc
+                }
+
+                item := LspRelated{
+                    uri: rel_uri,
+                    start_line: sl,
+                    start_char: sc,
+                    end_line: el,
+                    end_char: ec,
+                    message: lbl_text,
+                }
+                related.push(own item)
+            }
+        }
+        cur = next
+    }
+    return related
+}
+
+fn append_context_fixes_and_hint(
+    mut msg: [..]u8
+    mut out_fixes: [..]LspFix
+    doc: JsonDoc
+    src: []u8
+    diag_idx: int
+    uri_bytes: []u8
+    top_file: []u8
+    path_bytes: []u8
+    text_bytes: []u8
+    diag_file: []u8
+    diag_line_1: int
+    diag_sl: int
+    diag_sc: int
+    diag_el: int
+    diag_ec: int
+) {
+    // 1. Optional `context` directly under the message.
+    switch doc.obj_get(src, diag_idx, "context") {
+        case Some(ctx_idx):
+            switch doc.node_string_bytes(src, ctx_idx) {
+                case Some(ctx_bytes):
+                    if ctx_bytes.len > 0 {
+                        msg.push('\n')
+                        buf_push_bytes(mut msg, ctx_bytes)
+                    }
+                case None:
+            }
+        case None:
+    }
+
+    // 2. Fix lines under message + structured quick-fix edits for codeAction.
+    switch doc.obj_get(src, diag_idx, "fixes") {
+        case Some(fixes_idx):
+            if doc.nodes[fixes_idx].kind == JsonKind.Array {
+                mut cur := doc.nodes[fixes_idx].first_child
+                for cur >= 0 && cur < doc.nodes.len {
+                    next := doc.nodes[cur].next_sibling
+                    if doc.nodes[cur].kind == JsonKind.Object {
+                        fix_file := switch doc.obj_get(src, cur, "file") {
+                            case Some(ff_idx): doc.node_string_bytes(src, ff_idx) or [..]u8{}
+                            case None: [..]u8{}
+                        }
+                        fix_line := switch doc.obj_get(src, cur, "line") {
+                            case Some(fl_idx): doc.node_int(src, fl_idx) or 0
+                            case None: 0
+                        }
+                        same_file := file_matches_target(fix_file, top_file, path_bytes)
+
+                        text_field := doc.obj_get(src, cur, "text")
+                        mut is_null_delete := false
+                        mut has_text := false
+                        mut raw_text := [..]u8{}
+                        switch text_field {
+                            case Some(t_idx):
+                                switch doc.nodes[t_idx].kind {
+                                    case JsonKind.Null:
+                                        is_null_delete = true
+                                    case JsonKind.String:
+                                        switch doc.node_string_bytes(src, t_idx) {
+                                            case Some(rt):
+                                                raw_text = rt
+                                                has_text = true
+                                            case None:
+                                        }
+                                    default:
+                                }
+                            case None:
+                        }
+
+                        if has_text {
+                            trimmed := trim_leading_ascii_ws(raw_text)
+                            if trimmed.len > 0 {
+                                msg.push('\n')
+                                buf_push_bytes(mut msg, "fix")
+                                other_file := fix_file.len > 0 && diag_file.len > 0 && !bytes_eq(fix_file, diag_file)
+                                if other_file {
+                                    msg.push(' ')
+                                    buf_push_bytes(mut msg, fix_file)
+                                    if fix_line > 0 {
+                                        msg.push(':')
+                                        buf_push_int(mut msg, fix_line)
+                                    }
+                                } else if fix_line > 0 && fix_line != diag_line_1 {
+                                    msg.push(' ')
+                                    buf_push_int(mut msg, fix_line)
+                                }
+                                buf_push_bytes(mut msg, ": ")
+                                buf_push_bytes(mut msg, trimmed)
+                            }
+                        }
+
+                        // Record whole-line WorkspaceEdit for textDocument/codeAction.
+                        if fix_line > 0 && (has_text || is_null_delete) {
+                            mut target_uri := [..]u8{}
+                            mut have_target_text := false
+                            mut ext_buf := ""
+                            if same_file {
+                                target_uri = bytes_clone(uri_bytes)
+                                have_target_text = true
+                            } else if fix_file.len > 0 {
+                                target_uri = path_to_uri(fix_file)
+                                switch read_external_file(fix_file) {
+                                    case Some(eb):
+                                        ext_buf = eb
+                                        have_target_text = true
+                                    case None:
+                                }
+                            }
+
+                            if have_target_text {
+                                line_len := if same_file then line_utf16_len(text_bytes, fix_line) else line_utf16_len(ext_buf, fix_line)
+                                has_nl := if same_file then line_has_newline(text_bytes, fix_line) else line_has_newline(ext_buf, fix_line)
+                                line_0 := fix_line - 1
+                                mut edit_el := line_0
+                                mut edit_ec := line_len
+                                mut new_text := [..]u8{}
+                                mut title := [..]u8{}
+
+                                if has_text {
+                                    new_text = bytes_clone(raw_text)
+                                    trimmed := trim_leading_ascii_ws(raw_text)
+                                    buf_push_bytes(mut title, "Fix: ")
+                                    if trimmed.len > 0 {
+                                        buf_push_bytes(mut title, trimmed)
+                                    } else {
+                                        buf_push_bytes(mut title, "line ")
+                                        buf_push_int(mut title, fix_line)
+                                    }
+                                } else {
+                                    if has_nl {
+                                        edit_el = line_0 + 1
+                                        edit_ec = 0
+                                    }
+                                    buf_push_bytes(mut title, "Fix: delete line ")
+                                    buf_push_int(mut title, fix_line)
+                                }
+
+                                fix_item := LspFix{
+                                    diag_start_line: diag_sl,
+                                    diag_start_char: diag_sc,
+                                    diag_end_line: diag_el,
+                                    diag_end_char: diag_ec,
+                                    target_uri: target_uri,
+                                    edit_start_line: line_0,
+                                    edit_start_char: 0,
+                                    edit_end_line: edit_el,
+                                    edit_end_char: edit_ec,
+                                    new_text: new_text,
+                                    title: title,
+                                }
+                                out_fixes.push(own fix_item)
+                            }
+                        }
+                    }
+                    cur = next
+                }
+            }
+        case None:
+    }
+
+    // 3. Optional `hint` after fixes.
+    switch doc.obj_get(src, diag_idx, "hint") {
+        case Some(h_idx):
+            switch doc.node_string_bytes(src, h_idx) {
+                case Some(hint_bytes):
+                    if hint_bytes.len > 0 {
+                        buf_push_bytes(mut msg, "\nhint: ")
+                        buf_push_bytes(mut msg, hint_bytes)
+                    }
+                case None:
+            }
+        case None:
+    }
+}
+
+fn collect_outline_symbols(
+    doc: JsonDoc
+    src: []u8
+    top_file: []u8
+    path_bytes: []u8
+    text_bytes: []u8
+) -> [..]LspSymbol {
+    mut symbols := [..]LspSymbol{}
+    outline_idx := doc.obj_get(src, 0, "outline") or {
+        return symbols
+    }
+    if doc.nodes[outline_idx].kind != JsonKind.Array {
+        return symbols
+    }
+
+    mut cur := doc.nodes[outline_idx].first_child
+    for cur >= 0 && cur < doc.nodes.len {
+        next := doc.nodes[cur].next_sibling
+        if doc.nodes[cur].kind == JsonKind.Object {
+            item_file := switch doc.obj_get(src, cur, "file") {
+                case Some(f_idx): doc.node_string_bytes(src, f_idx) or [..]u8{}
+                case None: [..]u8{}
+            }
+            if file_matches_target(item_file, top_file, path_bytes) {
+                name := switch doc.obj_get(src, cur, "name") {
+                    case Some(n_idx): doc.node_string_bytes(src, n_idx) or [..]u8{}
+                    case None: [..]u8{}
+                }
+                if name.len > 0 {
+                    kind := switch doc.obj_get(src, cur, "kind") {
+                        case Some(k_idx): map_symbol_kind(doc, src, k_idx)
+                        case None: 13
+                    }
+                    line_1 := switch doc.obj_get(src, cur, "line") {
+                        case Some(l_idx): doc.node_int(src, l_idx) or 1
+                        case None: 1
+                    }
+                    col_1 := switch doc.obj_get(src, cur, "col") {
+                        case Some(c_idx): doc.node_int(src, c_idx) or 1
+                        case None: 1
+                    }
+                    end_line_1 := switch doc.obj_get(src, cur, "end_line") {
+                        case Some(el_idx): doc.node_int(src, el_idx) or line_1
+                        case None: line_1
+                    }
+
+                    sl := if line_1 > 0 then line_1 - 1 else 0
+                    sc := utf8_col_to_utf16(text_bytes, line_1, col_1)
+                    mut el := if end_line_1 > 0 then end_line_1 - 1 else sl
+                    if el < sl {
+                        el = sl
+                    }
+                    mut ec := line_utf16_len(text_bytes, el + 1)
+                    if el == sl && ec < sc {
+                        ec = sc
+                    }
+                    mut sel_ec := line_utf16_len(text_bytes, line_1)
+                    if el == sl && sel_ec > ec {
+                        sel_ec = ec
+                    }
+                    if sel_ec < sc {
+                        sel_ec = sc
+                    }
+
+                    sym := LspSymbol{
+                        name: name,
+                        kind: kind,
+                        start_line: sl,
+                        start_char: sc,
+                        end_line: el,
+                        end_char: ec,
+                        sel_end_char: sel_ec,
+                    }
+                    symbols.push(own sym)
+                }
+            }
+        }
+        cur = next
+    }
+    return symbols
+}
+
+fn collect_checks(
+    doc: JsonDoc
+    src: []u8
+    top_file: []u8
+    path_bytes: []u8
+    text_bytes: []u8
+) -> [..]LspCheck {
+    mut checks := [..]LspCheck{}
+    checks_idx := doc.obj_get(src, 0, "checks") or {
+        return checks
+    }
+    if doc.nodes[checks_idx].kind != JsonKind.Array {
+        return checks
+    }
+
+    mut cur := doc.nodes[checks_idx].first_child
+    for cur >= 0 && cur < doc.nodes.len {
+        next := doc.nodes[cur].next_sibling
+        if doc.nodes[cur].kind == JsonKind.Object {
+            chk_file := switch doc.obj_get(src, cur, "file") {
+                case Some(f_idx): doc.node_string_bytes(src, f_idx) or [..]u8{}
+                case None: [..]u8{}
+            }
+            if file_matches_target(chk_file, top_file, path_bytes) {
+                line_1 := switch doc.obj_get(src, cur, "line") {
+                    case Some(l_idx): doc.node_int(src, l_idx) or 1
+                    case None: 1
+                }
+                col_1 := switch doc.obj_get(src, cur, "col") {
+                    case Some(c_idx): doc.node_int(src, c_idx) or 1
+                    case None: 1
+                }
+                kind := switch doc.obj_get(src, cur, "kind") {
+                    case Some(k_idx): doc.node_string_bytes(src, k_idx) or [..]u8{}
+                    case None: [..]u8{}
+                }
+                proved := switch doc.obj_get(src, cur, "proved") {
+                    case Some(p_idx): doc.node_bool(src, p_idx) or false
+                    case None: false
+                }
+                mut known := [..][..]u8{}
+                switch doc.obj_get(src, cur, "known") {
+                    case Some(ka_idx):
+                        if doc.nodes[ka_idx].kind == JsonKind.Array {
+                            mut kc := doc.nodes[ka_idx].first_child
+                            for kc >= 0 && kc < doc.nodes.len {
+                                knext := doc.nodes[kc].next_sibling
+                                switch doc.node_string_bytes(src, kc) {
+                                    case Some(ks):
+                                        if ks.len > 0 {
+                                            known.push(own ks)
+                                        }
+                                    case None:
+                                }
+                                kc = knext
+                            }
+                        }
+                    case None:
+                }
+                missing := switch doc.obj_get(src, cur, "missing") {
+                    case Some(m_idx): doc.node_string_bytes(src, m_idx) or [..]u8{}
+                    case None: [..]u8{}
+                }
+
+                line_0 := if line_1 > 0 then line_1 - 1 else 0
+                char_0 := utf8_col_to_utf16(text_bytes, line_1, col_1)
+                chk := LspCheck{
+                    line: line_0,
+                    character: char_0,
+                    kind: kind,
+                    proved: proved,
+                    known: known,
+                    missing: missing,
+                }
+                checks.push(own chk)
+            }
+        }
+        cur = next
+    }
+    return checks
+}
+
+fn collect_outline_items(doc: JsonDoc, src: []u8) -> [..]LspOutlineItem {
+    mut items := [..]LspOutlineItem{}
+    outline_idx := doc.obj_get(src, 0, "outline") or {
+        return items
+    }
+    if doc.nodes[outline_idx].kind != JsonKind.Array {
+        return items
+    }
+
+    mut cur := doc.nodes[outline_idx].first_child
+    for cur >= 0 && cur < doc.nodes.len {
+        next := doc.nodes[cur].next_sibling
+        if doc.nodes[cur].kind == JsonKind.Object {
+            item_file := switch doc.obj_get(src, cur, "file") {
+                case Some(f_idx): doc.node_string_bytes(src, f_idx) or [..]u8{}
+                case None: [..]u8{}
+            }
+            name := switch doc.obj_get(src, cur, "name") {
+                case Some(n_idx): doc.node_string_bytes(src, n_idx) or [..]u8{}
+                case None: [..]u8{}
+            }
+            kind := switch doc.obj_get(src, cur, "kind") {
+                case Some(k_idx): doc.node_string_bytes(src, k_idx) or [..]u8{}
+                case None: [..]u8{}
+            }
+            line_1 := switch doc.obj_get(src, cur, "line") {
+                case Some(l_idx): doc.node_int(src, l_idx) or 1
+                case None: 1
+            }
+            if name.len > 0 {
+                sig := switch doc.obj_get(src, cur, "signature") {
+                    case Some(s_idx): doc.node_string_bytes(src, s_idx) or [..]u8{}
+                    case None: [..]u8{}
+                }
+                item := LspOutlineItem{
+                    file: item_file,
+                    name: name,
+                    kind: kind,
+                    line_1: line_1,
+                    signature: sig,
+                }
+                items.push(own item)
+            }
+        }
+        cur = next
+    }
+    return items
+}
+
+fn check_document(
+    proto_bin_bytes: []u8
+    uri_bytes: []u8
+    path_bytes: []u8
+    text_bytes: []u8
+) -> Result[CheckResult, CheckError] {
+    proto_bin_str := proto_bin_bytes.utf8() or _ {
+        return Err(CheckError.BytesToString)
+    }
+    path_str := path_bytes.utf8() or _ {
+        return Err(CheckError.BytesToString)
+    }
+    text_str := text_bytes.utf8() or _ {
+        return Err(CheckError.BytesToString)
+    }
+
+    out := proc.run(proc.Cmd{
+        bin: proto_bin_str,
+        args: list("check", "--json", "--stdin", own path_str),
+        dir: None,
+        input: text_str,
+    }) or e {
+        return Err(CheckError.Proc(e))
+    }
+
+    // `proto check --json` prints its JSON object to stdout whether exit status is 0 or 1.
+    if out.stdout.len == 0 {
+        return Err(CheckError.EmptyStdout(out.exit, out.stderr))
+    }
+
+    doc := json_parse(out.stdout) or e {
+        pos := json_error_pos(e)
+        lc := byte_offset_to_line_col_1based(out.stdout, pos)
+        return Err(CheckError.BadJson(e, lc.line, lc.character, pos, out.stderr))
+    }
+    if doc.nodes.len == 0 || doc.nodes[0].kind != JsonKind.Object {
+        return Err(CheckError.BadShape("root value is not an object", out.stderr))
+    }
+
+    mut top_file := [..]u8{}
+    switch doc.obj_get(out.stdout, 0, "file") {
+        case Some(f_idx):
+            top_file = doc.node_string_bytes(out.stdout, f_idx) or [..]u8{}
+        case None:
+    }
+
+    diags_arr := doc.obj_get(out.stdout, 0, "diagnostics") or {
+        return Err(CheckError.BadShape("missing `diagnostics` field", out.stderr))
+    }
+    if doc.nodes[diags_arr].kind != JsonKind.Array {
+        return Err(CheckError.BadShape("`diagnostics` is not an array", out.stderr))
+    }
+
+    mut out_diags := [..]LspDiag{}
+    mut out_fixes := [..]LspFix{}
+    mut other_err_count := 0
+    mut other_first_msg := [..]u8{}
+    mut other_first_file := [..]u8{}
+    mut other_first_line := 1
+    mut cur := doc.nodes[diags_arr].first_child
+    for cur >= 0 && cur < doc.nodes.len {
+        next := doc.nodes[cur].next_sibling
+        if doc.nodes[cur].kind == JsonKind.Object {
+            mut diag_file := [..]u8{}
+            switch doc.obj_get(out.stdout, cur, "file") {
+                case Some(df_idx):
+                    diag_file = doc.node_string_bytes(out.stdout, df_idx) or [..]u8{}
+                case None:
+            }
+
+            severity := switch doc.obj_get(out.stdout, cur, "severity") {
+                case Some(s_idx): map_severity(doc, out.stdout, s_idx)
+                case None: 1
+            }
+
+            if file_matches_target(diag_file, top_file, path_bytes) {
+                line_1 := switch doc.obj_get(out.stdout, cur, "line") {
+                    case Some(l_idx): doc.node_int(out.stdout, l_idx) or 1
+                    case None: 1
+                }
+                col_1 := switch doc.obj_get(out.stdout, cur, "col") {
+                    case Some(c_idx): doc.node_int(out.stdout, c_idx) or 1
+                    case None: 1
+                }
+                end_line_1 := switch doc.obj_get(out.stdout, cur, "end_line") {
+                    case Some(el_idx): doc.node_int(out.stdout, el_idx) or line_1
+                    case None: line_1
+                }
+                end_col_1 := switch doc.obj_get(out.stdout, cur, "end_col") {
+                    case Some(ec_idx): doc.node_int(out.stdout, ec_idx) or col_1
+                    case None: col_1
+                }
+
+                start_line := if line_1 > 0 then line_1 - 1 else 0
+                start_char := utf8_col_to_utf16(text_bytes, line_1, col_1)
+                mut end_line := if end_line_1 > 0 then end_line_1 - 1 else start_line
+                mut end_char := utf8_col_to_utf16(text_bytes, end_line_1, end_col_1)
+
+                if end_line < start_line {
+                    end_line = start_line
+                    end_char = start_char
+                } else if end_line == start_line && end_char < start_char {
+                    end_char = start_char
+                }
+
+                // Publish message verbatim, with optional context, fix lines, and hint;
+                // labels become LSP relatedInformation; `known` facts are omitted.
+                mut msg := switch doc.obj_get(out.stdout, cur, "message") {
+                    case Some(m_idx): doc.node_string_bytes(out.stdout, m_idx) or [..]u8{}
+                    case None: [..]u8{}
+                }
+                append_context_fixes_and_hint(
+                    mut msg,
+                    mut out_fixes,
+                    doc,
+                    out.stdout,
+                    cur,
+                    uri_bytes,
+                    top_file,
+                    path_bytes,
+                    text_bytes,
+                    diag_file,
+                    line_1,
+                    start_line,
+                    start_char,
+                    end_line,
+                    end_char,
+                )
+                related := collect_related(
+                    doc,
+                    out.stdout,
+                    cur,
+                    uri_bytes,
+                    top_file,
+                    path_bytes,
+                    text_bytes,
+                )
+
+                diag := LspDiag{
+                    start_line: start_line,
+                    start_char: start_char,
+                    end_line: end_line,
+                    end_char: end_char,
+                    severity: severity,
+                    message: msg,
+                    related: related,
+                }
+                out_diags.push(own diag)
+            } else if severity == 1 {
+                other_err_count += 1
+                if other_err_count == 1 {
+                    other_first_msg = switch doc.obj_get(out.stdout, cur, "message") {
+                        case Some(m_idx): doc.node_string_bytes(out.stdout, m_idx) or [..]u8{}
+                        case None: [..]u8{}
+                    }
+                    other_first_file = diag_file
+                    other_first_line = switch doc.obj_get(out.stdout, cur, "line") {
+                        case Some(l_idx): doc.node_int(out.stdout, l_idx) or 1
+                        case None: 1
+                    }
+                }
+            }
+        }
+        cur = next
+    }
+
+    if other_err_count > 0 {
+        mut pkg_msg := [..]u8{}
+        buf_push_bytes(mut pkg_msg, "the package does not build: ")
+        buf_push_bytes(mut pkg_msg, other_first_msg)
+        buf_push_bytes(mut pkg_msg, " (")
+        buf_push_bytes(mut pkg_msg, other_first_file)
+        pkg_msg.push(':')
+        buf_push_int(mut pkg_msg, other_first_line)
+        pkg_msg.push(')')
+        if other_err_count > 1 {
+            buf_push_bytes(mut pkg_msg, " and ")
+            buf_push_int(mut pkg_msg, other_err_count - 1)
+            buf_push_bytes(mut pkg_msg, " more in other files")
+        }
+        pkg_diag := LspDiag{
+            start_line: 0,
+            start_char: 0,
+            end_line: 0,
+            end_char: 0,
+            severity: 1,
+            message: pkg_msg,
+            related: [..]LspRelated{},
+        }
+        out_diags.push(own pkg_diag)
+    }
+
+    symbols := collect_outline_symbols(doc, out.stdout, top_file, path_bytes, text_bytes)
+    checks := collect_checks(doc, out.stdout, top_file, path_bytes, text_bytes)
+    outline := collect_outline_items(doc, out.stdout)
+    return Ok(CheckResult{
+        diags: out_diags,
+        fixes: out_fixes,
+        symbols: symbols,
+        checks: checks,
+        outline: outline,
+    })
+}
+
+fn format_document(proto_bin_bytes: []u8, text_bytes: []u8) -> Result[Option[string], FormatError] {
+    proto_bin_str := proto_bin_bytes.utf8() or _ {
+        return Err(FormatError.BytesToString)
+    }
+    text_str := text_bytes.utf8() or _ {
+        return Err(FormatError.BytesToString)
+    }
+
+    out := proc.run(proc.Cmd{
+        bin: proto_bin_str,
+        args: list("fmt", "--stdin"),
+        dir: None,
+        input: text_str,
+    }) or e {
+        return Err(FormatError.Proc(e))
+    }
+
+    switch out.exit {
+        case proc.Exit.Code(code):
+            if code != 0 {
+                return Ok(None)
+            }
+        case proc.Exit.Signal(sig):
+            return Err(FormatError.Signaled(sig))
+    }
+    if bytes_eq(out.stdout, text_bytes) {
+        return Ok(None)
+    }
+    return Ok(Some(out.stdout))
+}
+
+fn complete_document(
+    proto_bin_bytes: []u8
+    path_bytes: []u8
+    text_bytes: []u8
+    line_1: int
+    col_1: int
+) -> Result[[..]LspCompItem, CheckError] {
+    proto_bin_str := proto_bin_bytes.utf8() or _ {
+        return Err(CheckError.BytesToString)
+    }
+    path_str := path_bytes.utf8() or _ {
+        return Err(CheckError.BytesToString)
+    }
+    text_str := text_bytes.utf8() or _ {
+        return Err(CheckError.BytesToString)
+    }
+    pos_arg := "{line_1}:{col_1}"
+    out := proc.run(proc.Cmd{
+        bin: proto_bin_str,
+        args: list("check", "--json", "--complete", own pos_arg, "--stdin", own path_str),
+        dir: None,
+        input: text_str,
+    }) or e {
+        return Err(CheckError.Proc(e))
+    }
+    if out.stdout.len == 0 {
+        return Err(CheckError.EmptyStdout(out.exit, out.stderr))
+    }
+    doc := json_parse(out.stdout) or e {
+        pos := json_error_pos(e)
+        lc := byte_offset_to_line_col_1based(out.stdout, pos)
+        return Err(CheckError.BadJson(e, lc.line, lc.character, pos, out.stderr))
+    }
+    items_arr := doc.obj_get(out.stdout, 0, "items") or {
+        return Err(CheckError.BadShape("missing `items` field", out.stderr))
+    }
+    if doc.nodes[items_arr].kind != JsonKind.Array {
+        return Err(CheckError.BadShape("`items` is not an array", out.stderr))
+    }
+    mut items := [..]LspCompItem{}
+    mut cur := doc.nodes[items_arr].first_child
+    for cur >= 0 && cur < doc.nodes.len {
+        next := doc.nodes[cur].next_sibling
+        if doc.nodes[cur].kind == JsonKind.Object {
+            label := switch doc.obj_get(out.stdout, cur, "label") {
+                case Some(l_idx): doc.node_string_bytes(out.stdout, l_idx) or [..]u8{}
+                case None: [..]u8{}
+            }
+            if label.len > 0 {
+                kind_bytes := switch doc.obj_get(out.stdout, cur, "kind") {
+                    case Some(k_idx): doc.node_string_bytes(out.stdout, k_idx) or [..]u8{}
+                    case None: [..]u8{}
+                }
+                detail := switch doc.obj_get(out.stdout, cur, "detail") {
+                    case Some(d_idx): doc.node_string_bytes(out.stdout, d_idx) or [..]u8{}
+                    case None: [..]u8{}
+                }
+                sort_text := switch doc.obj_get(out.stdout, cur, "sortText") {
+                    case Some(s_idx): doc.node_string_bytes(out.stdout, s_idx) or [..]u8{}
+                    case None: [..]u8{}
+                }
+                item := LspCompItem{
+                    label: label,
+                    kind: map_completion_kind(kind_bytes),
+                    detail: detail,
+                    sort_text: sort_text,
+                }
+                items.push(own item)
+            }
+        }
+        cur = next
+    }
+    return Ok(own items)
+}

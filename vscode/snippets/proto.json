@@ -79,7 +79,7 @@
   "With context": {
     "prefix": "with",
     "body": [
-      "with ${1:Kind}(${2:value}) {",
+      "with ${1:Kind} = ${2:value} {",
       "\t$0",
       "}"
     ],

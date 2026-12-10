@@ -1,0 +1,1704 @@
+#!/usr/bin/env python3
+"""End-to-end pipe test suite for proto-lsp (Steps 1, 2, and 3).
+
+Builds ~/proto/editor/lsp with `proto build`, spawns the binary over real
+stdin/stdout pipes, sends Content-Length framed JSON-RPC 2.0 LSP messages,
+and verifies replies, diagnostics (against `proto check --json --stdin`),
+framing edge cases, and exit codes.
+"""
+
+import json
+import os
+import select
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+from pathlib import Path
+
+LSP_DIR = Path(__file__).resolve().parent.parent
+
+
+def encode_frame(payload: dict, header_name: str = "Content-Length", extra_headers: str = "") -> bytes:
+    body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    header = f"{header_name}: {len(body)}\r\n{extra_headers}\r\n".encode("ascii")
+    return header + body
+
+
+def read_exact_fd(fd: int, count: int, timeout: float = 5.0) -> bytes:
+    buf = bytearray()
+    deadline = time.monotonic() + timeout
+    while len(buf) < count:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError(f"timed out waiting for {count - len(buf)} more bytes")
+        ready, _, _ = select.select([fd], [], [], rem)
+        if not ready:
+            raise TimeoutError(f"timed out waiting for {count - len(buf)} more bytes")
+        chunk = os.read(fd, count - len(buf))
+        if not chunk:
+            raise EOFError(f"unexpected EOF while reading LSP body ({len(buf)}/{count})")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def read_line_fd(fd: int, timeout: float = 5.0) -> bytes:
+    buf = bytearray()
+    deadline = time.monotonic() + timeout
+    while True:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError(f"timed out waiting for LSP header line (got {bytes(buf)!r})")
+        ready, _, _ = select.select([fd], [], [], rem)
+        if not ready:
+            raise TimeoutError(f"timed out waiting for LSP header line (got {bytes(buf)!r})")
+        ch = os.read(fd, 1)
+        if not ch:
+            raise EOFError("unexpected EOF while reading LSP headers")
+        buf.extend(ch)
+        if ch == b"\n":
+            return bytes(buf)
+
+
+def read_frame(stream, timeout: float = 5.0) -> dict:
+    fd = stream.fileno()
+    headers = {}
+    while True:
+        line = read_line_fd(fd, timeout=timeout)
+        if line in (b"\r\n", b"\n"):
+            break
+        decoded = line.decode("ascii").strip()
+        name, value = decoded.split(":", 1)
+        headers[name.strip().lower()] = value.strip()
+    assert "content-length" in headers, f"missing Content-Length header: {headers}"
+    length = int(headers["content-length"])
+    body = read_exact_fd(fd, length, timeout=timeout)
+    return json.loads(body.decode("utf-8"))
+
+
+def path_to_uri(path: Path) -> str:
+    return "file://" + urllib.parse.quote(str(path))
+
+
+def run_proto_check_json(path: Path, source: str) -> dict:
+    res = subprocess.run(
+        ["proto", "check", "--json", "--stdin", str(path)],
+        input=source.encode("utf-8"),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    assert res.stdout, f"proto check produced empty stdout; stderr={res.stderr.decode()}"
+    return json.loads(res.stdout.decode("utf-8"))
+
+
+def utf8_col_to_utf16(source: str, line_1: int, col_1: int) -> int:
+    lines = source.splitlines()
+    if line_1 <= 0 or line_1 > len(lines) or col_1 <= 1:
+        return 0
+    raw_line = lines[line_1 - 1].encode("utf-8")
+    prefix = raw_line[: col_1 - 1].decode("utf-8", errors="replace")
+    return len(prefix.encode("utf-16-le")) // 2
+
+
+def expected_lsp_diags(path: Path, source: str) -> list:
+    raw = run_proto_check_json(path, source)
+    top_file = raw.get("file", "")
+    sev_map = {"error": 1, "warning": 2, "info": 3, "hint": 4}
+    out = []
+    for d in raw["diagnostics"]:
+        df = d.get("file", "")
+        if df and df != top_file and df != str(path):
+            continue
+        sl = max(0, d["line"] - 1)
+        sc = utf8_col_to_utf16(source, d["line"], d["col"])
+        el = max(0, d["end_line"] - 1)
+        ec = utf8_col_to_utf16(source, d["end_line"], d["end_col"])
+        if el < sl or (el == sl and ec < sc):
+            el, ec = sl, sc
+
+        msg = d["message"]
+        if d.get("context"):
+            msg += f"\n{d['context']}"
+        for fx in d.get("fixes", []):
+            txt = fx.get("text")
+            if not txt:
+                continue
+            trimmed = txt.lstrip(" \t")
+            if not trimmed:
+                continue
+            fx_file = fx.get("file") or ""
+            fx_line = fx.get("line") or 0
+            if fx_file and df and fx_file != df:
+                prefix = f"fix {fx_file}:{fx_line}" if fx_line > 0 else f"fix {fx_file}"
+            elif fx_line > 0 and fx_line != d["line"]:
+                prefix = f"fix {fx_line}"
+            else:
+                prefix = "fix"
+            msg += f"\n{prefix}: {trimmed}"
+        if d.get("hint"):
+            msg += f"\nhint: {d['hint']}"
+
+        diag_obj = {
+            "range": {
+                "start": {"line": sl, "character": sc},
+                "end": {"line": el, "character": ec},
+            },
+            "severity": sev_map.get(d["severity"], 1),
+            "source": "proto",
+            "message": msg,
+        }
+        related = []
+        for lbl in d.get("labels", []):
+            lbl_text = lbl.get("text") or ""
+            if not lbl_text:
+                continue
+            lf = lbl.get("file") or ""
+            l_sl = max(0, lbl["line"] - 1)
+            l_el = max(0, lbl["end_line"] - 1)
+            if not lf or lf == top_file or lf == str(path):
+                l_uri = path_to_uri(path)
+                l_sc = utf8_col_to_utf16(source, lbl["line"], lbl["col"])
+                l_ec = utf8_col_to_utf16(source, lbl["end_line"], lbl["end_col"])
+            else:
+                l_uri = path_to_uri(Path(lf))
+                ext_src = Path(lf).read_text(encoding="utf-8") if Path(lf).is_file() else ""
+                l_sc = utf8_col_to_utf16(ext_src, lbl["line"], lbl["col"]) if ext_src else max(0, lbl["col"] - 1)
+                l_ec = utf8_col_to_utf16(ext_src, lbl["end_line"], lbl["end_col"]) if ext_src else max(0, lbl["end_col"] - 1)
+            if l_el < l_sl or (l_el == l_sl and l_ec < l_sc):
+                l_el, l_ec = l_sl, l_sc
+            related.append(
+                {
+                    "location": {
+                        "uri": l_uri,
+                        "range": {
+                            "start": {"line": l_sl, "character": l_sc},
+                            "end": {"line": l_el, "character": l_ec},
+                        },
+                    },
+                    "message": lbl_text,
+                }
+            )
+        if related:
+            diag_obj["relatedInformation"] = related
+        out.append(diag_obj)
+    return out
+
+
+def build_lsp(out_bin: Path) -> None:
+    res = subprocess.run(
+        ["proto", "build", str(LSP_DIR), "-o", str(out_bin)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    if res.returncode != 0:
+        sys.stderr.write(res.stdout.decode("utf-8", errors="replace"))
+        sys.stderr.write(res.stderr.decode("utf-8", errors="replace"))
+        raise RuntimeError(f"proto build failed with exit code {res.returncode}")
+
+
+def test_full_lifecycle_and_diagnostics(lsp_bin: Path, tmp_dir: Path) -> None:
+    proc = subprocess.Popen(
+        [str(lsp_bin)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        bufsize=0,
+    )
+    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+
+    try:
+        # 1. Request before initialize -> ServerNotInitialized (-32002).
+        proc.stdin.write(encode_frame({"jsonrpc": "2.0", "id": 99, "method": "shutdown"}))
+        proc.stdin.flush()
+        pre_init = read_frame(proc.stdout)
+        assert pre_init["id"] == 99
+        assert pre_init["error"]["code"] == -32002, f"unexpected pre-init reply: {pre_init}"
+
+        # 2. Initialize (also test lowercase header name + extra Content-Type header + chunked write).
+        init_frame = encode_frame(
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {}}},
+            header_name="content-length",
+            extra_headers="Content-Type: application/vscode-jsonrpc; charset=utf-8\r\n",
+        )
+        # Split into tiny chunks to verify buffered partial-read framing.
+        for i in range(0, len(init_frame), 7):
+            proc.stdin.write(init_frame[i : i + 7])
+            proc.stdin.flush()
+
+        init_reply = read_frame(proc.stdout)
+        assert init_reply["id"] == 1
+        caps = init_reply["result"]["capabilities"]
+        assert caps["textDocumentSync"] == {"openClose": True, "change": 1}, f"bad caps: {caps}"
+        assert caps["documentFormattingProvider"] is True, f"missing formatting cap: {caps}"
+        assert caps["documentSymbolProvider"] is True, f"missing documentSymbol cap: {caps}"
+        assert caps["codeActionProvider"] == {"codeActionKinds": ["quickfix"]}, f"bad codeAction cap: {caps}"
+        assert caps["hoverProvider"] is True, f"missing hover cap: {caps}"
+        assert caps["completionProvider"] == {"triggerCharacters": ["."]}, f"bad completion cap: {caps}"
+
+        # 3. Initialized notification + unknown notification + methodless response message
+        #    (all 3 must produce NO reply) + unknown request with string id (must produce -32601).
+        #    Pipeline all 4 frames in a single write to test back-to-back framing.
+        pipelined = (
+            encode_frame({"jsonrpc": "2.0", "method": "initialized", "params": {}})
+            + encode_frame({"jsonrpc": "2.0", "method": "$/setTrace", "params": {"value": "off"}})
+            + encode_frame({"jsonrpc": "2.0", "id": 777, "result": {"ok": True}})
+            + encode_frame({"jsonrpc": "2.0", "id": "str-id-1", "method": "workspace/nonexistent", "params": {}})
+        )
+        proc.stdin.write(pipelined)
+        proc.stdin.flush()
+
+        unknown_reply = read_frame(proc.stdout)
+        assert unknown_reply["id"] == "str-id-1", f"string id not preserved (or methodless msg answered): {unknown_reply}"
+        assert unknown_reply["error"]["code"] == -32601, f"expected -32601: {unknown_reply}"
+
+        # 4. didOpen with a type/syntax error in a path containing a space (%20 URI decoding).
+        spaced_dir = tmp_dir / "my pkg"
+        spaced_dir.mkdir(parents=True, exist_ok=True)
+        doc_path = spaced_dir / "sample.pk"
+        doc_uri = path_to_uri(doc_path)
+
+        bad_src = 'fn main() {\n    x: int = "bad"\n}\n'
+        proc.stdin.write(
+            encode_frame(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/didOpen",
+                    "params": {
+                        "textDocument": {
+                            "uri": doc_uri,
+                            "languageId": "proto",
+                            "version": 1,
+                            "text": bad_src,
+                        }
+                    },
+                }
+            )
+        )
+        proc.stdin.flush()
+
+        diag_msg = read_frame(proc.stdout)
+        assert diag_msg["method"] == "textDocument/publishDiagnostics"
+        assert diag_msg["params"]["uri"] == doc_uri
+        want = expected_lsp_diags(doc_path, bad_src)
+        assert len(want) >= 1, "expected proto check to report an error for bad_src"
+        assert "\nhint: " in diag_msg["params"]["diagnostics"][0]["message"], (
+            f"expected hint line under message: {diag_msg['params']['diagnostics']}"
+        )
+        assert diag_msg["params"]["diagnostics"] == want, (
+            f"diagnostics mismatch:\n  got:  {diag_msg['params']['diagnostics']}\n  want: {want}"
+        )
+
+        # 4b. didChange with a fix-producing error -> verifies `fix <line>: ...` under message.
+        fix_src = "fn main() {\n    x := 1\n    x = 2\n}\n"
+        proc.stdin.write(
+            encode_frame(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/didChange",
+                    "params": {
+                        "textDocument": {"uri": doc_uri, "version": 2},
+                        "contentChanges": [{"text": fix_src}],
+                    },
+                }
+            )
+        )
+        proc.stdin.flush()
+        fix_msg = read_frame(proc.stdout)
+        assert fix_msg["params"]["diagnostics"] == expected_lsp_diags(doc_path, fix_src)
+        assert fix_msg["params"]["diagnostics"][0]["message"].endswith("\nfix 2: mut x := 1"), (
+            f"expected fix line under message: {fix_msg['params']['diagnostics']}"
+        )
+
+        # 5. didChange fixing the error -> diagnostics must clear to [].
+        good_src = "fn main() {\n    x := 42\n    _ := x\n}\n"
+        proc.stdin.write(
+            encode_frame(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/didChange",
+                    "params": {
+                        "textDocument": {"uri": doc_uri, "version": 3},
+                        "contentChanges": [{"text": good_src}],
+                    },
+                }
+            )
+        )
+        proc.stdin.flush()
+
+        clear_msg = read_frame(proc.stdout)
+        assert clear_msg["method"] == "textDocument/publishDiagnostics"
+        assert clear_msg["params"]["uri"] == doc_uri
+        assert clear_msg["params"]["diagnostics"] == [], f"expected empty diags: {clear_msg}"
+
+        # 6. Hand-written expected UTF-16 range on a line with both `é` (2 UTF-8 bytes -> 1 UTF-16)
+        #    and `🚀` (4 UTF-8 bytes -> 2 UTF-16 units).
+        #    Line 4: `    _ := f("café 🚀", bad_var)`
+        #    UTF-16 offsets: `    _ := f("` (12) + `caf` (3) + `é` (1) + ` ` (1) + `🚀` (2) + `", ` (3) = 22
+        #    `bad_var` is 7 chars -> 22..29 (UTF-8 byte offsets would be 25..32).
+        utf8_bad_src = (
+            "fn f(a: string, b: int) -> int {\n"
+            "    return a.len + b\n"
+            "}\n"
+            "fn main() {\n"
+            '    _ := f("café 🚀", bad_var)\n'
+            "}\n"
+        )
+        proc.stdin.write(
+            encode_frame(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/didChange",
+                    "params": {
+                        "textDocument": {"uri": doc_uri, "version": 4},
+                        "contentChanges": [{"text": utf8_bad_src}],
+                    },
+                }
+            )
+        )
+        proc.stdin.flush()
+
+        utf8_msg = read_frame(proc.stdout)
+        utf8_diags = utf8_msg["params"]["diagnostics"]
+        assert len(utf8_diags) == 1, f"expected 1 diagnostic on UTF-8 line, got: {utf8_diags}"
+        assert utf8_diags[0]["range"] == {
+            "start": {"line": 4, "character": 22},
+            "end": {"line": 4, "character": 29},
+        }, f"hand-written UTF-16 range mismatch: {utf8_diags[0]}"
+        assert utf8_diags == expected_lsp_diags(doc_path, utf8_bad_src)
+
+        # 7. Multi-file package (with package.toml): error in file A + clean file B ->
+        #    opening B publishes one line-1 package-does-not-build summary naming A's error;
+        #    opening A publishes only A's error without `known` (no extra line).
+        pkg_dir = tmp_dir / "multipkg"
+        (pkg_dir / "src").mkdir(parents=True, exist_ok=True)
+        (pkg_dir / "package.toml").write_text(
+            '[package]\nname = "multipkg"\nversion = "0.1.0"\n',
+            encoding="utf-8",
+        )
+        a_path = pkg_dir / "src" / "a.pk"
+        b_path = pkg_dir / "src" / "b.pk"
+        a_broken = "fn helper() -> int {\n    return bad_symbol\n}\n"
+        b_clean = "fn main() {\n    _ := helper()\n}\n"
+        a_path.write_text(a_broken, encoding="utf-8")
+        b_path.write_text(b_clean, encoding="utf-8")
+
+        b_uri = path_to_uri(b_path)
+        proc.stdin.write(
+            encode_frame(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/didOpen",
+                    "params": {
+                        "textDocument": {
+                            "uri": b_uri,
+                            "languageId": "proto",
+                            "version": 1,
+                            "text": b_clean,
+                        }
+                    },
+                }
+            )
+        )
+        proc.stdin.flush()
+        b_diag = read_frame(proc.stdout)
+        assert b_diag["params"]["uri"] == b_uri
+        b_diags = b_diag["params"]["diagnostics"]
+        assert len(b_diags) == 1, f"expected 1 package-error summary in b.pk: {b_diag}"
+        assert b_diags[0]["range"]["start"]["line"] == 0 and b_diags[0]["severity"] == 1
+        assert (
+            "the package does not build:" in b_diags[0]["message"]
+            and "bad_symbol" in b_diags[0]["message"]
+            and "a.pk:2)" in b_diags[0]["message"]
+        ), f"unexpected package-error summary in b.pk: {b_diags[0]}"
+
+        a_uri = path_to_uri(a_path)
+        proc.stdin.write(
+            encode_frame(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/didOpen",
+                    "params": {
+                        "textDocument": {
+                            "uri": a_uri,
+                            "languageId": "proto",
+                            "version": 1,
+                            "text": a_broken,
+                        }
+                    },
+                }
+            )
+        )
+        proc.stdin.flush()
+        a_diag = read_frame(proc.stdout)
+        want_a = expected_lsp_diags(a_path, a_broken)
+        assert len(want_a) == 1
+        assert a_diag["params"]["uri"] == a_uri
+        assert a_diag["params"]["diagnostics"] == want_a, (
+            f"multi-file a.pk mismatch:\n  got:  {a_diag['params']['diagnostics']}\n  want: {want_a}"
+        )
+
+        # 7b. Reject 295: verify `labels` become LSP `relatedInformation` (verbatim text + location)
+        #     without copying render.rs wording into `message`.
+        reject_295 = Path.home() / "proto" / "lang" / "tests" / "reject" / "295_r11_captured_closure_mut_arg_callee_arena.pk"
+        assert reject_295.is_file(), f"missing reject 295 test file: {reject_295}"
+        r295_src = reject_295.read_text(encoding="utf-8")
+        r295_uri = path_to_uri(reject_295)
+        proc.stdin.write(
+            encode_frame(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/didOpen",
+                    "params": {
+                        "textDocument": {
+                            "uri": r295_uri,
+                            "languageId": "proto",
+                            "version": 1,
+                            "text": r295_src,
+                        }
+                    },
+                }
+            )
+        )
+        proc.stdin.flush()
+        r295_msg = read_frame(proc.stdout)
+        r295_diags = r295_msg["params"]["diagnostics"]
+        assert len(r295_diags) == 1, f"expected 1 diagnostic for reject 295: {r295_diags}"
+        r295_d = r295_diags[0]
+        assert r295_d["range"]["start"]["line"] == 16  # 1-based line 17
+        assert "relatedInformation" in r295_d, f"missing relatedInformation: {r295_d}"
+        rel = r295_d["relatedInformation"]
+        assert len(rel) == 2, f"expected 2 relatedInformation entries: {rel}"
+        assert rel[0] == {
+            "location": {
+                "uri": r295_uri,
+                "range": {
+                    "start": {"line": 14, "character": 8},
+                    "end": {"line": 14, "character": 13},
+                },
+            },
+            "message": "`saved` declared here",
+        }, f"bad relatedInformation[0] (line 15): {rel[0]}"
+        assert rel[1] == {
+            "location": {
+                "uri": r295_uri,
+                "range": {
+                    "start": {"line": 9, "character": 8},
+                    "end": {"line": 9, "character": 12},
+                },
+            },
+            "message": "called inside `run`'s arena here",
+        }, f"bad relatedInformation[1] (line 10): {rel[1]}"
+        assert "`saved` declared on line 15" not in r295_d["message"], (
+            f"render.rs label wording must not be copied into message: {r295_d['message']}"
+        )
+        assert r295_diags == expected_lsp_diags(reject_295, r295_src)
+
+        # 7c. Verify `context` appears directly under `message` (via unproved = "error").
+        ctx_dir = tmp_dir / "ctxpkg"
+        (ctx_dir / "src").mkdir(parents=True, exist_ok=True)
+        (ctx_dir / "package.toml").write_text(
+            '[package]\nname = "ctxpkg"\nversion = "0.1.0"\n\n[checks]\nunproved = "error"\n',
+            encoding="utf-8",
+        )
+        ctx_path = ctx_dir / "src" / "main.pk"
+        ctx_src = "fn add1(x: int) -> int {\n    return x + 1\n}\nfn main() {\n    _ := add1(1)\n}\n"
+        ctx_path.write_text(ctx_src, encoding="utf-8")
+        ctx_uri = path_to_uri(ctx_path)
+        proc.stdin.write(
+            encode_frame(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/didOpen",
+                    "params": {
+                        "textDocument": {
+                            "uri": ctx_uri,
+                            "languageId": "proto",
+                            "version": 1,
+                            "text": ctx_src,
+                        }
+                    },
+                }
+            )
+        )
+        proc.stdin.flush()
+        ctx_msg = read_frame(proc.stdout)
+        ctx_diags = ctx_msg["params"]["diagnostics"]
+        assert len(ctx_diags) >= 1, f"expected unproved error with context: {ctx_diags}"
+        ctx_lines = ctx_diags[0]["message"].split("\n")
+        assert len(ctx_lines) >= 2 and ctx_lines[1] == "in add1", (
+            f"expected context line `in add1` directly under message: {ctx_diags[0]['message']!r}"
+        )
+        assert ctx_diags == expected_lsp_diags(ctx_path, ctx_src)
+
+        # 8. didClose clears diagnostics for doc_uri.
+        proc.stdin.write(
+            encode_frame(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/didClose",
+                    "params": {"textDocument": {"uri": doc_uri}},
+                }
+            )
+        )
+        proc.stdin.flush()
+        closed_msg = read_frame(proc.stdout)
+        assert closed_msg["method"] == "textDocument/publishDiagnostics"
+        assert closed_msg["params"]["uri"] == doc_uri
+        assert closed_msg["params"]["diagnostics"] == []
+
+        # 9. shutdown -> result: null; subsequent request -> -32600; exit -> rc 0.
+        proc.stdin.write(encode_frame({"jsonrpc": "2.0", "id": 2, "method": "shutdown"}))
+        proc.stdin.flush()
+        shut_reply = read_frame(proc.stdout)
+        assert shut_reply == {"jsonrpc": "2.0", "id": 2, "result": None}, f"bad shutdown reply: {shut_reply}"
+
+        proc.stdin.write(encode_frame({"jsonrpc": "2.0", "id": 3, "method": "textDocument/hover"}))
+        proc.stdin.flush()
+        post_shut = read_frame(proc.stdout)
+        assert post_shut["id"] == 3 and post_shut["error"]["code"] == -32600
+
+        proc.stdin.write(encode_frame({"jsonrpc": "2.0", "method": "exit"}))
+        proc.stdin.flush()
+        rc = proc.wait(timeout=5)
+        stderr_text = proc.stderr.read().decode("utf-8", errors="replace")
+        assert rc == 0, f"expected exit code 0 after shutdown+exit, got {rc}; stderr={stderr_text}"
+        assert stderr_text == "", f"unexpected stderr output: {stderr_text}"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+
+def apply_text_edits(text: str, edits: list) -> str:
+    """Apply LSP TextEdits (UTF-16 positions) to `text`."""
+    lines = text.splitlines(keepends=True)
+
+    def pos_to_offset(line: int, ch: int) -> int:
+        if line >= len(lines):
+            return len(text)
+        base = sum(len(l) for l in lines[:line])
+        raw_line = lines[line].rstrip("\r\n")
+        u16 = raw_line.encode("utf-16-le")
+        prefix = u16[: ch * 2].decode("utf-16-le")
+        return base + len(prefix)
+
+    spans = []
+    for e in edits:
+        s = pos_to_offset(e["range"]["start"]["line"], e["range"]["start"]["character"])
+        t = pos_to_offset(e["range"]["end"]["line"], e["range"]["end"]["character"])
+        spans.append((s, t, e["newText"]))
+    for s, t, new_text in sorted(spans, key=lambda x: x[0], reverse=True):
+        text = text[:s] + new_text + text[t:]
+    return text
+
+
+def test_step2_features_and_stale_skip(lsp_bin: Path, tmp_dir: Path) -> None:
+    real_proto = shutil.which("proto")
+    assert real_proto is not None, "proto not found on PATH"
+    log_file = tmp_dir / "proto_calls.log"
+    wrapper = tmp_dir / "logged-proto"
+    wrapper.write_text(
+        f'#!/bin/sh\necho "$*" >> "{log_file}"\nexec "{real_proto}" "$@"\n',
+        encoding="utf-8",
+    )
+    wrapper.chmod(wrapper.stat().st_mode | stat.S_IXUSR)
+
+    proc = subprocess.Popen(
+        [str(lsp_bin)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        bufsize=0,
+    )
+    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+    try:
+        proc.stdin.write(
+            encode_frame(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "capabilities": {},
+                        "initializationOptions": {"protoPath": str(wrapper)},
+                    },
+                }
+            )
+            + encode_frame({"jsonrpc": "2.0", "method": "initialized", "params": {}})
+        )
+        proc.stdin.flush()
+        init_reply = read_frame(proc.stdout)
+        assert init_reply["id"] == 1
+
+        # 1. Stale check skipping: pipeline didOpen (error) + didChange (error) + didChange (clean)
+        #    in one write -> only the newest clean version should be checked and published.
+        stale_path = tmp_dir / "stale.pk"
+        stale_uri = path_to_uri(stale_path)
+        burst = (
+            encode_frame(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/didOpen",
+                    "params": {
+                        "textDocument": {
+                            "uri": stale_uri,
+                            "languageId": "proto",
+                            "version": 1,
+                            "text": "fn main() {\n    _ := bad1\n}\n",
+                        }
+                    },
+                }
+            )
+            + encode_frame(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/didChange",
+                    "params": {
+                        "textDocument": {"uri": stale_uri, "version": 2},
+                        "contentChanges": [{"text": "fn main() {\n    _ := bad2\n}\n"}],
+                    },
+                }
+            )
+            + encode_frame(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/didChange",
+                    "params": {
+                        "textDocument": {"uri": stale_uri, "version": 3},
+                        "contentChanges": [{"text": "fn main() {}\n"}],
+                    },
+                }
+            )
+        )
+        proc.stdin.write(burst)
+        proc.stdin.flush()
+
+        diag = read_frame(proc.stdout)
+        assert diag["method"] == "textDocument/publishDiagnostics"
+        assert diag["params"]["uri"] == stale_uri
+        assert diag["params"]["diagnostics"] == [], f"stale edit was checked instead of newest: {diag}"
+        calls = [l for l in log_file.read_text(encoding="utf-8").splitlines() if l.startswith("check ")]
+        assert len(calls) == 1, f"expected exactly 1 proto check call for 3 pipelined edits, got {len(calls)}: {calls}"
+
+        # 2. textDocument/formatting via `proto fmt --stdin` (EXP-15 comma rules).
+        fmt_path = tmp_dir / "fmt_sample.pk"
+        fmt_uri = path_to_uri(fmt_path)
+        unformatted = (
+            "struct Pt {\n"
+            "    x: int,\n"
+            "    y: int,\n"
+            "}\n"
+            "fn main() {\n"
+            "    p := Pt{\n"
+            "        x: 1,\n"
+            "        y: 2\n"
+            "    }\n"
+            "    _ := p\n"
+            "}\n"
+        )
+        proc.stdin.write(
+            encode_frame(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/didOpen",
+                    "params": {
+                        "textDocument": {
+                            "uri": fmt_uri,
+                            "languageId": "proto",
+                            "version": 1,
+                            "text": unformatted,
+                        }
+                    },
+                }
+            )
+        )
+        proc.stdin.flush()
+        _ = read_frame(proc.stdout)  # diagnostics
+
+        proc.stdin.write(
+            encode_frame(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 10,
+                    "method": "textDocument/formatting",
+                    "params": {
+                        "textDocument": {"uri": fmt_uri},
+                        "options": {"tabSize": 4, "insertSpaces": True},
+                    },
+                }
+            )
+        )
+        proc.stdin.flush()
+        fmt_reply = read_frame(proc.stdout)
+        assert fmt_reply["id"] == 10
+        edits = fmt_reply["result"]
+        assert len(edits) == 1, f"expected 1 formatting edit, got: {edits}"
+        formatted = apply_text_edits(unformatted, edits)
+        expected_fmt = (
+            "struct Pt {\n"
+            "    x: int\n"
+            "    y: int\n"
+            "}\n"
+            "fn main() {\n"
+            "    p := Pt{\n"
+            "        x: 1,\n"
+            "        y: 2,\n"
+            "    }\n"
+            "    _ := p\n"
+            "}\n"
+        )
+        assert formatted == expected_fmt, f"formatted mismatch:\n{formatted!r}\nvs\n{expected_fmt!r}"
+
+        # Send formatted text back and verify formatting returns [] (no-op).
+        proc.stdin.write(
+            encode_frame(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/didChange",
+                    "params": {
+                        "textDocument": {"uri": fmt_uri, "version": 2},
+                        "contentChanges": [{"text": formatted}],
+                    },
+                }
+            )
+        )
+        proc.stdin.flush()
+        _ = read_frame(proc.stdout)
+
+        proc.stdin.write(
+            encode_frame(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 11,
+                    "method": "textDocument/formatting",
+                    "params": {
+                        "textDocument": {"uri": fmt_uri},
+                        "options": {"tabSize": 4, "insertSpaces": True},
+                    },
+                }
+            )
+        )
+        proc.stdin.flush()
+        fmt_noop = read_frame(proc.stdout)
+        assert fmt_noop == {"jsonrpc": "2.0", "id": 11, "result": []}, f"expected [] for formatted file: {fmt_noop}"
+
+        # Syntax error -> formatting returns [] without crashing.
+        proc.stdin.write(
+            encode_frame(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/didChange",
+                    "params": {
+                        "textDocument": {"uri": fmt_uri, "version": 3},
+                        "contentChanges": [{"text": "fn main( {\n"}],
+                    },
+                }
+            )
+        )
+        proc.stdin.flush()
+        _ = read_frame(proc.stdout)
+
+        proc.stdin.write(
+            encode_frame(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 12,
+                    "method": "textDocument/formatting",
+                    "params": {
+                        "textDocument": {"uri": fmt_uri},
+                        "options": {"tabSize": 4, "insertSpaces": True},
+                    },
+                }
+            )
+        )
+        proc.stdin.flush()
+        fmt_err = read_frame(proc.stdout)
+        assert fmt_err == {"jsonrpc": "2.0", "id": 12, "result": []}, f"expected [] on syntax error: {fmt_err}"
+
+        # 3. textDocument/documentSymbol from `outline`.
+        sym_path = tmp_dir / "symbols.pk"
+        sym_uri = path_to_uri(sym_path)
+        sym_src = (
+            "const LIMIT: int = 10\n"
+            "type Percent = int in 0..=100\n"
+            "enum Mode {\n"
+            "    Fast\n"
+            "    Safe\n"
+            "}\n"
+            "struct Counter {\n"
+            "    val: int\n"
+            "}\n"
+            "impl Counter {\n"
+            "    fn bump(mut self) {\n"
+            "        self.val += 1\n"
+            "    }\n"
+            "}\n"
+            "fn main() {\n"
+            "    _ := LIMIT\n"
+            "}\n"
+        )
+        # Pipeline didOpen + documentSymbol together to also test on-demand check flush.
+        proc.stdin.write(
+            encode_frame(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/didOpen",
+                    "params": {
+                        "textDocument": {
+                            "uri": sym_uri,
+                            "languageId": "proto",
+                            "version": 1,
+                            "text": sym_src,
+                        }
+                    },
+                }
+            )
+            + encode_frame(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 20,
+                    "method": "textDocument/documentSymbol",
+                    "params": {"textDocument": {"uri": sym_uri}},
+                }
+            )
+        )
+        proc.stdin.flush()
+
+        # On-demand check publishes diagnostics first, then documentSymbol reply follows.
+        sym_diag = read_frame(proc.stdout)
+        assert sym_diag["method"] == "textDocument/publishDiagnostics"
+        assert sym_diag["params"]["uri"] == sym_uri
+        sym_reply = read_frame(proc.stdout)
+        assert sym_reply["id"] == 20
+        syms = sym_reply["result"]
+        got_names_kinds = [(s["name"], s["kind"]) for s in syms]
+        assert got_names_kinds == [
+            ("LIMIT", 14),
+            ("Percent", 26),
+            ("Mode", 10),
+            ("Counter", 23),
+            ("Counter.bump", 6),
+            ("main", 12),
+        ], f"unexpected documentSymbol list: {got_names_kinds}"
+        for s in syms:
+            r = s["range"]
+            sr = s["selectionRange"]
+            assert (r["start"]["line"], r["start"]["character"]) <= (sr["start"]["line"], sr["start"]["character"])
+            assert (sr["end"]["line"], sr["end"]["character"]) <= (r["end"]["line"], r["end"]["character"])
+
+        # 4. textDocument/codeAction quick fixes from `fixes`.
+        ca_path = tmp_dir / "quickfix.pk"
+        ca_uri = path_to_uri(ca_path)
+        ca_src = "fn main() {\n    x := 1\n    x = 2\n    _ := x\n}\n"
+        proc.stdin.write(
+            encode_frame(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/didOpen",
+                    "params": {
+                        "textDocument": {
+                            "uri": ca_uri,
+                            "languageId": "proto",
+                            "version": 1,
+                            "text": ca_src,
+                        }
+                    },
+                }
+            )
+        )
+        proc.stdin.flush()
+        ca_diag = read_frame(proc.stdout)
+        assert len(ca_diag["params"]["diagnostics"]) == 1
+
+        # Cursor on diagnostic line 2 (`x = 2`) -> returns quickfix editing line 1 (`    mut x := 1`).
+        proc.stdin.write(
+            encode_frame(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 30,
+                    "method": "textDocument/codeAction",
+                    "params": {
+                        "textDocument": {"uri": ca_uri},
+                        "range": {
+                            "start": {"line": 2, "character": 4},
+                            "end": {"line": 2, "character": 5},
+                        },
+                        "context": {"diagnostics": [], "only": ["quickfix"]},
+                    },
+                }
+            )
+        )
+        proc.stdin.flush()
+        ca_reply = read_frame(proc.stdout)
+        assert ca_reply["id"] == 30
+        actions = ca_reply["result"]
+        assert len(actions) == 1, f"expected 1 quickfix action, got: {actions}"
+        act = actions[0]
+        assert act["kind"] == "quickfix"
+        assert act["title"] == "Fix: mut x := 1", f"unexpected title: {act}"
+        changes = act["edit"]["changes"][ca_uri]
+        fixed_src = apply_text_edits(ca_src, changes)
+        assert fixed_src == "fn main() {\n    mut x := 1\n    x = 2\n    _ := x\n}\n", f"bad quickfix result: {fixed_src!r}"
+
+        # Non-overlapping range (line 0) -> [].
+        proc.stdin.write(
+            encode_frame(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 31,
+                    "method": "textDocument/codeAction",
+                    "params": {
+                        "textDocument": {"uri": ca_uri},
+                        "range": {
+                            "start": {"line": 0, "character": 0},
+                            "end": {"line": 0, "character": 2},
+                        },
+                        "context": {"diagnostics": []},
+                    },
+                }
+            )
+        )
+        proc.stdin.flush()
+        ca_none = read_frame(proc.stdout)
+        assert ca_none == {"jsonrpc": "2.0", "id": 31, "result": []}
+
+        # Filtered out by context.only = ["refactor"] -> [].
+        proc.stdin.write(
+            encode_frame(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 32,
+                    "method": "textDocument/codeAction",
+                    "params": {
+                        "textDocument": {"uri": ca_uri},
+                        "range": {
+                            "start": {"line": 2, "character": 4},
+                            "end": {"line": 2, "character": 5},
+                        },
+                        "context": {"diagnostics": [], "only": ["refactor"]},
+                    },
+                }
+            )
+        )
+        proc.stdin.flush()
+        ca_filtered = read_frame(proc.stdout)
+        assert ca_filtered == {"jsonrpc": "2.0", "id": 32, "result": []}
+
+        # Applying the quickfix via didChange clears the diagnostic.
+        proc.stdin.write(
+            encode_frame(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/didChange",
+                    "params": {
+                        "textDocument": {"uri": ca_uri, "version": 2},
+                        "contentChanges": [{"text": fixed_src}],
+                    },
+                }
+            )
+        )
+        proc.stdin.flush()
+        ca_fixed_diag = read_frame(proc.stdout)
+        assert ca_fixed_diag["params"]["diagnostics"] == [], f"expected clean check after quickfix: {ca_fixed_diag}"
+
+        proc.stdin.write(encode_frame({"jsonrpc": "2.0", "id": 99, "method": "shutdown"}))
+        proc.stdin.flush()
+        _ = read_frame(proc.stdout)
+        proc.stdin.write(encode_frame({"jsonrpc": "2.0", "method": "exit"}))
+        proc.stdin.flush()
+        stderr_text = proc.stderr.read().decode("utf-8", errors="replace")
+        assert proc.wait(timeout=5) == 0
+        assert stderr_text == "", f"unexpected stderr: {stderr_text}"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+
+def test_step3_hover_and_completion(lsp_bin: Path, tmp_dir: Path) -> None:
+    proc = subprocess.Popen(
+        [str(lsp_bin)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        bufsize=0,
+    )
+    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+    try:
+        proc.stdin.write(
+            encode_frame(
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {}}}
+            )
+            + encode_frame({"jsonrpc": "2.0", "method": "initialized", "params": {}})
+        )
+        proc.stdin.flush()
+        init_reply = read_frame(proc.stdout)
+        assert init_reply["id"] == 1
+
+        # 1. Single-file hover on proved check, unproved check (known + missing), outline items,
+        #    and null on empty/non-matching positions.
+        src_path = tmp_dir / "step3_hover.pk"
+        src_uri = path_to_uri(src_path)
+        src = (
+            "const LIMIT: int = 10\n"                        # line 0
+            "struct Counter {\n"                             # line 1
+            "    val: int\n"                                 # line 2
+            "}\n"                                            # line 3
+            "impl Counter {\n"                               # line 4
+            "    fn bump(mut self) {\n"                      # line 5
+            "        self.val += 1\n"                        # line 6
+            "    }\n"                                        # line 7
+            "}\n"                                            # line 8
+            "fn get_unchecked(a: []int, idx: int) -> int {\n"  # line 9
+            "    return a[idx]\n"                            # line 10 (bounds: runtime, known + missing)
+            "}\n"                                            # line 11
+            "fn proved_add() -> int {\n"                     # line 12
+            "    mut s := 0\n"                               # line 13
+            "    for i in 0..5 {\n"                          # line 14
+            "        s += i\n"                               # line 15 (overflow: proved)
+            "    }\n"                                        # line 16
+            "    return s\n"                                 # line 17
+            "}\n"                                            # line 18
+            "fn main() {\n"                                  # line 19
+            "    mut c := Counter{ val: LIMIT }\n"           # line 20
+            "    c.bump()\n"                                 # line 21
+            "    xs := [1, 2, 3]\n"                           # line 22
+            "    _ := get_unchecked(xs, proved_add())\n"     # line 23
+            "}\n"                                            # line 24
+            'test "smoke" {\n'                               # line 25
+            "    assert(1 == 1)\n"                           # line 26
+            "}\n"                                            # line 27
+        )
+        proc.stdin.write(
+            encode_frame(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/didOpen",
+                    "params": {
+                        "textDocument": {
+                            "uri": src_uri,
+                            "languageId": "proto",
+                            "version": 1,
+                            "text": src,
+                        }
+                    },
+                }
+            )
+        )
+        proc.stdin.flush()
+        step3_diag = read_frame(proc.stdout)  # diagnostics
+        assert step3_diag["params"]["diagnostics"] == [], f"unexpected step3 test diagnostics: {step3_diag}"
+
+        def request_hover(req_id: int, uri: str, line: int, ch: int):
+            proc.stdin.write(
+                encode_frame(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "method": "textDocument/hover",
+                        "params": {
+                            "textDocument": {"uri": uri},
+                            "position": {"line": line, "character": ch},
+                        },
+                    }
+                )
+            )
+            proc.stdin.flush()
+            reply = read_frame(proc.stdout)
+            assert reply["id"] == req_id
+            return reply["result"]
+
+        # 1a. Hover on unproved bounds check `a[idx]` (line 10, on `idx` at char 14).
+        h_bounds = request_hover(10, src_uri, 10, 14)
+        assert h_bounds is not None, "expected hover on bounds check"
+        val_bounds = h_bounds["contents"]["value"]
+        assert "bounds check: runtime" in val_bounds, f"bad bounds hover: {val_bounds!r}"
+        assert "- known: a.len >= 0" in val_bounds, f"missing known fact: {val_bounds!r}"
+        assert "- missing: idx >= 0, and idx < a.len" in val_bounds, f"missing fact absent: {val_bounds!r}"
+
+        # 1b. Hover on proved overflow check `s += i` (line 15, char 10).
+        h_proved = request_hover(11, src_uri, 15, 10)
+        assert h_proved is not None, "expected hover on proved overflow check"
+        val_proved = h_proved["contents"]["value"]
+        assert "overflow check: proved" in val_proved, f"bad proved hover: {val_proved!r}"
+        assert "missing:" not in val_proved, f"proved check should not show missing: {val_proved!r}"
+
+        # 1c. Hover on outline struct `Counter` (line 20, char 15).
+        h_struct = request_hover(12, src_uri, 20, 15)
+        assert h_struct is not None, "expected hover on Counter"
+        val_struct = h_struct["contents"]["value"]
+        assert "struct Counter" in val_struct and ":2)" in val_struct, f"bad struct hover: {val_struct!r}"
+
+        # 1d. Hover on outline method `c.bump()` (line 21, on `bump` at char 7).
+        h_method = request_hover(13, src_uri, 21, 7)
+        assert h_method is not None, "expected hover on c.bump()"
+        val_method = h_method["contents"]["value"]
+        assert "fn bump(mut self)" in val_method and "method Counter.bump" in val_method, (
+            f"bad method hover: {val_method!r}"
+        )
+
+        # 1e. Hover on outline function `get_unchecked` (line 23, char 12).
+        h_fn = request_hover(14, src_uri, 23, 12)
+        assert h_fn is not None, "expected hover on get_unchecked"
+        val_fn = h_fn["contents"]["value"]
+        assert "fn get_unchecked(a: []int, idx: int) -> int" in val_fn, f"bad fn hover: {val_fn!r}"
+
+        # 1f. Hover on leading whitespace of line 10 (`return` before check) -> null.
+        h_none = request_hover(15, src_uri, 10, 1)
+        assert h_none is None, f"expected null hover on whitespace, got: {h_none}"
+
+        # 2. Completion from `outline` (general, prefix-filtered, dot on type, dot on var,
+        #    and preserved outline during transient syntax error mid-typing).
+        def request_comp(req_id: int, uri: str, line: int, ch: int):
+            proc.stdin.write(
+                encode_frame(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "method": "textDocument/completion",
+                        "params": {
+                            "textDocument": {"uri": uri},
+                            "position": {"line": line, "character": ch},
+                        },
+                    }
+                )
+            )
+            proc.stdin.flush()
+            reply = read_frame(proc.stdout)
+            assert reply["id"] == req_id
+            return reply["result"]
+
+        # 2a. General completion at start of line 20 (empty prefix): includes top-level items, builtins, keywords; excludes tests & methods.
+        comp_all = request_comp(20, src_uri, 20, 0)
+        labels_all = [item["label"] for item in comp_all]
+        for expected in ("LIMIT", "Counter", "get_unchecked", "proved_add", "main", "print", "assert", "int", "return"):
+            assert expected in labels_all, f"missing {expected} in completions: {labels_all}"
+        assert "smoke" not in labels_all, f"test item must not appear in completions: {labels_all}"
+        assert "Counter.bump" not in labels_all and "bump" not in labels_all, (
+            f"methods should not appear in non-dot completions: {labels_all}"
+        )
+
+        # 2b. Prefix completion after `get` on line 23 (`    _ := get_unchecked...`, char 13 = after `get`).
+        comp_pref = request_comp(21, src_uri, 23, 13)
+        assert [item["label"] for item in comp_pref] == ["get_unchecked"], f"bad prefix completion: {comp_pref}"
+        assert comp_pref[0]["kind"] == 3  # Function
+
+        # 2c. Dot completion after `c.` on line 21 (`    c.bump()`, char 6 = right after `.`): field `val` + method `bump`.
+        comp_dot = request_comp(22, src_uri, 21, 6)
+        dot_labels = [item["label"] for item in comp_dot]
+        assert "val" in dot_labels and "bump" in dot_labels, f"expected field val and method bump: {comp_dot}"
+        bump_item = next(item for item in comp_dot if item["label"] == "bump")
+        val_item = next(item for item in comp_dot if item["label"] == "val")
+        assert bump_item["kind"] == 2  # Method
+        assert val_item["kind"] == 5   # Field
+
+        # 2d. Mid-typing transient syntax error (`    c.`) returns exact Counter members (val + bump).
+        typing_src = src.replace("    c.bump()\n", "    c.\n")
+        proc.stdin.write(
+            encode_frame(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/didChange",
+                    "params": {
+                        "textDocument": {"uri": src_uri, "version": 2},
+                        "contentChanges": [{"text": typing_src}],
+                    },
+                }
+            )
+        )
+        proc.stdin.flush()
+        _ = read_frame(proc.stdout)  # syntax error diagnostics
+
+        comp_typing = request_comp(23, src_uri, 21, 6)
+        typing_labels = [item["label"] for item in comp_typing]
+        assert "val" in typing_labels and "bump" in typing_labels, (
+            f"completion failed during transient syntax error: {comp_typing}"
+        )
+
+        # 2e. `use std.`, `io.`, `mem.`, `mem.Arena.`, `io.Error.`, and `s.` (`io.Stream` value) completions.
+        std_path = tmp_dir / "std_comp.pk"
+        std_uri = path_to_uri(std_path)
+        std_src = (
+            "use std.\n"            # line 0: `use std.`
+            "use std.io\n"          # line 1
+            "use std.mem\n"         # line 2
+            "fn main() {\n"         # line 3
+            "    s := io.stdout()\n"  # line 4
+            "    io.\n"             # line 5
+            "    mem.\n"            # line 6
+            "    mem.Arena.\n"      # line 7
+            "    io.Error.\n"       # line 8
+            "    s.\n"              # line 9
+            "}\n"
+        )
+        proc.stdin.write(
+            encode_frame(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/didOpen",
+                    "params": {
+                        "textDocument": {
+                            "uri": std_uri,
+                            "languageId": "proto",
+                            "version": 1,
+                            "text": std_src,
+                        }
+                    },
+                }
+            )
+        )
+        proc.stdin.flush()
+        _ = read_frame(proc.stdout)
+
+        std_mods = [i["label"] for i in request_comp(24, std_uri, 0, 8)]
+        for mod in ("fs", "io", "mem", "os", "path", "proc", "sim", "strings", "utf8"):
+            assert mod in std_mods, f"missing std.{mod} in use std. completion: {std_mods}"
+        assert "core" not in std_mods, f"internal core must not appear in use std.: {std_mods}"
+
+        io_syms = [i["label"] for i in request_comp(25, std_uri, 5, 7)]
+        for sym in ("stdout", "stderr", "stdin", "Stream", "Error"):
+            assert sym in io_syms, f"missing io.{sym}: {io_syms}"
+
+        mem_syms = [i["label"] for i in request_comp(26, std_uri, 6, 8)]
+        for sym in ("heap", "Arena", "FixedBuf", "Limit"):
+            assert sym in mem_syms, f"missing mem.{sym}: {mem_syms}"
+
+        arena_static = [i["label"] for i in request_comp(27, std_uri, 7, 14)]
+        assert arena_static == ["new"], f"expected mem.Arena.new, got: {arena_static}"
+
+        io_err = [i["label"] for i in request_comp(28, std_uri, 8, 13)]
+        for variant in ("Io", "Closed", "Invalid"):
+            assert variant in io_err, f"missing io.Error.{variant}: {io_err}"
+
+        # Clean file (without incomplete `use std.` and dot lines) so sema types `s := io.stdout()`.
+        stream_src = (
+            "use std.io\n"
+            "fn main() {\n"
+            "    s := io.stdout()\n"
+            "    s.\n"
+            "}\n"
+        )
+        proc.stdin.write(
+            encode_frame(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/didChange",
+                    "params": {
+                        "textDocument": {"uri": std_uri, "version": 2},
+                        "contentChanges": [{"text": stream_src}],
+                    },
+                }
+            )
+        )
+        proc.stdin.flush()
+        _ = read_frame(proc.stdout)
+        stream_members = [i["label"] for i in request_comp(29, std_uri, 3, 6)]
+        for m in ("write", "read", "close"):
+            assert m in stream_members, f"missing Stream.{m}: {stream_members}"
+
+        # 3. Multi-file package: sibling-file hover + completion, and file-local `known` line numbers (I15).
+        mf_dir = tmp_dir / "mf_step3"
+        (mf_dir / "src").mkdir(parents=True, exist_ok=True)
+        (mf_dir / "package.toml").write_text(
+            '[package]\nname = "mf_step3"\nversion = "0.1.0"\n',
+            encoding="utf-8",
+        )
+        a_path = mf_dir / "src" / "a.pk"
+        b_path = mf_dir / "src" / "b.pk"
+        a_src = (
+            "// pad 1\n"
+            "// pad 2\n"
+            "// pad 3\n"
+            "// pad 4\n"
+            "// pad 5\n"
+            "fn pad() -> int {\n"
+            "    return 1\n"
+            "}\n"
+        )
+        b_src = (
+            "use std.os\n"                               # line 0 (1-based 1)
+            "fn check_it(x: int) {\n"                    # line 1 (1-based 2)
+            "    y := x\n"                               # line 2 (1-based 3)
+            "    assert(y > 10)\n"                       # line 3 (1-based 4)
+            "}\n"                                        # line 4 (1-based 5)
+            "fn main() {\n"                              # line 5 (1-based 6)
+            "    check_it(os.args().len + pad())\n"      # line 6 (1-based 7)
+            "}\n"                                        # line 7 (1-based 8)
+        )
+        a_path.write_text(a_src, encoding="utf-8")
+        b_path.write_text(b_src, encoding="utf-8")
+        b_uri = path_to_uri(b_path)
+
+        proc.stdin.write(
+            encode_frame(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/didOpen",
+                    "params": {
+                        "textDocument": {
+                            "uri": b_uri,
+                            "languageId": "proto",
+                            "version": 1,
+                            "text": b_src,
+                        }
+                    },
+                }
+            )
+        )
+        proc.stdin.flush()
+        _ = read_frame(proc.stdout)  # diagnostics
+
+        # 3a. Hover on `os.args().len + pad()` (line 6, char 16): known fact must say `(line 7)`, not `(line 15)`.
+        h_mf_chk = request_hover(30, b_uri, 6, 16)
+        assert h_mf_chk is not None, "expected multi-file check hover"
+        val_mf_chk = h_mf_chk["contents"]["value"]
+        assert "overflow check: runtime" in val_mf_chk, f"bad mf check hover: {val_mf_chk!r}"
+        assert "pad() == 1 (line 7)" in val_mf_chk and "line 15" not in val_mf_chk, (
+            f"known fact line was not file-local: {val_mf_chk!r}"
+        )
+
+        # 3b. Hover on sibling function `pad` (line 6, char 31): shows signature from `src/a.pk`.
+        h_mf_pad = request_hover(31, b_uri, 6, 31)
+        assert h_mf_pad is not None, "expected sibling-file hover on pad"
+        val_mf_pad = h_mf_pad["contents"]["value"]
+        assert "fn pad() -> int" in val_mf_pad and "a.pk:6)" in val_mf_pad, (
+            f"bad sibling-file hover: {val_mf_pad!r}"
+        )
+
+        # 3c. Completion in `b.pk` includes sibling-file `pad`.
+        comp_mf = request_comp(32, b_uri, 6, 32)  # after `pa` in `pad()`
+        assert [item["label"] for item in comp_mf] == ["pad"], f"missing sibling completion: {comp_mf}"
+
+        proc.stdin.write(encode_frame({"jsonrpc": "2.0", "id": 99, "method": "shutdown"}))
+        proc.stdin.flush()
+        _ = read_frame(proc.stdout)
+        proc.stdin.write(encode_frame({"jsonrpc": "2.0", "method": "exit"}))
+        proc.stdin.flush()
+        stderr_text = proc.stderr.read().decode("utf-8", errors="replace")
+        assert proc.wait(timeout=5) == 0
+        assert stderr_text == "", f"unexpected stderr: {stderr_text}"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+
+def test_custom_proto_path(lsp_bin: Path, tmp_dir: Path) -> None:
+    real_proto = shutil.which("proto")
+    assert real_proto is not None, "proto not found on PATH"
+    marker = tmp_dir / "wrapper_used.txt"
+    wrapper = tmp_dir / "custom-proto"
+    wrapper.write_text(
+        f"#!/bin/sh\necho invoked > {marker}\nexec {real_proto} \"$@\"\n",
+        encoding="utf-8",
+    )
+    wrapper.chmod(wrapper.stat().st_mode | stat.S_IXUSR)
+
+    proc = subprocess.Popen(
+        [str(lsp_bin)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        bufsize=0,
+    )
+    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+    try:
+        proc.stdin.write(
+            encode_frame(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "capabilities": {},
+                        "initializationOptions": {"protoPath": str(wrapper)},
+                    },
+                }
+            )
+        )
+        proc.stdin.flush()
+        reply = read_frame(proc.stdout)
+        assert reply["id"] == 1 and "result" in reply
+
+        doc_path = tmp_dir / "custom_path_test.pk"
+        doc_uri = path_to_uri(doc_path)
+        proc.stdin.write(
+            encode_frame(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/didOpen",
+                    "params": {
+                        "textDocument": {
+                            "uri": doc_uri,
+                            "languageId": "proto",
+                            "version": 1,
+                            "text": "fn main() {}\n",
+                        }
+                    },
+                }
+            )
+        )
+        proc.stdin.flush()
+        diag = read_frame(proc.stdout)
+        assert diag["method"] == "textDocument/publishDiagnostics"
+        assert diag["params"]["diagnostics"] == []
+        assert marker.is_file(), "initializationOptions.protoPath wrapper was not invoked"
+
+        proc.stdin.write(encode_frame({"jsonrpc": "2.0", "id": 2, "method": "shutdown"}))
+        proc.stdin.flush()
+        _ = read_frame(proc.stdout)
+        proc.stdin.write(encode_frame({"jsonrpc": "2.0", "method": "exit"}))
+        proc.stdin.flush()
+        assert proc.wait(timeout=5) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+
+def run_failure_case(lsp_bin: Path, doc_path: Path, doc_text: str, proto_path) -> tuple:
+    proc = subprocess.Popen(
+        [str(lsp_bin)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        bufsize=0,
+    )
+    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+    try:
+        init_params: dict = {"capabilities": {}}
+        if proto_path is not None:
+            init_params["initializationOptions"] = {"protoPath": proto_path}
+        proc.stdin.write(
+            encode_frame({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": init_params})
+            + encode_frame({"jsonrpc": "2.0", "method": "initialized", "params": {}})
+        )
+        proc.stdin.flush()
+        init_reply = read_frame(proc.stdout)
+        assert init_reply["id"] == 1
+
+        doc_uri = path_to_uri(doc_path)
+        proc.stdin.write(
+            encode_frame(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/didOpen",
+                    "params": {
+                        "textDocument": {
+                            "uri": doc_uri,
+                            "languageId": "proto",
+                            "version": 1,
+                            "text": doc_text,
+                        }
+                    },
+                }
+            )
+        )
+        proc.stdin.flush()
+        diag_msg = read_frame(proc.stdout)
+        assert diag_msg["method"] == "textDocument/publishDiagnostics"
+        assert diag_msg["params"]["uri"] == doc_uri
+
+        proc.stdin.write(encode_frame({"jsonrpc": "2.0", "id": 2, "method": "shutdown"}))
+        proc.stdin.flush()
+        _ = read_frame(proc.stdout)
+        proc.stdin.write(encode_frame({"jsonrpc": "2.0", "method": "exit"}))
+        proc.stdin.flush()
+        stderr_text = proc.stderr.read().decode("utf-8", errors="replace")
+        assert proc.wait(timeout=5) == 0
+        return diag_msg, stderr_text
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+
+def test_check_failure_reporting(lsp_bin: Path, tmp_dir: Path) -> None:
+    sample_path = tmp_dir / "fail_case.pk"
+    sample_src = "fn main() {}\n"
+
+    # 1. Repro: package layout error with stray pathprobe.pk at package root (reported via JSON).
+    walker_pkg = tmp_dir / "walker_repro"
+    (walker_pkg / "src").mkdir(parents=True)
+    (walker_pkg / "package.toml").write_text(
+        '[package]\nname = "walker"\nversion = "0.1.0"\n',
+        encoding="utf-8",
+    )
+    walker_main = walker_pkg / "src" / "main.pk"
+    walker_src = "fn main() {}\n"
+    walker_main.write_text(walker_src, encoding="utf-8")
+    (walker_pkg / "pathprobe.pk").write_text("fn main() {}\n", encoding="utf-8")
+    walker_diag, _walker_err = run_failure_case(lsp_bin, walker_main, walker_src, None)
+    diags = walker_diag["params"]["diagnostics"]
+    assert len(diags) == 1, f"expected 1 line-1 diagnostic for walker repro: {diags}"
+    assert diags[0]["range"]["start"]["line"] == 0 and diags[0]["severity"] == 1
+    assert (
+        "the package does not build:" in diags[0]["message"]
+        and "pathprobe.pk" in diags[0]["message"]
+        and "src/" in diags[0]["message"]
+    ), f"expected package build error naming pathprobe.pk and src/: {diags[0]}"
+
+    # 1b. Multiple errors in another file: line-1 summary names the first and counts the rest.
+    multi_pkg = tmp_dir / "other_errs_pkg"
+    (multi_pkg / "src").mkdir(parents=True)
+    (multi_pkg / "package.toml").write_text(
+        '[package]\nname = "other_errs"\nversion = "0.1.0"\n',
+        encoding="utf-8",
+    )
+    multi_main = multi_pkg / "src" / "main.pk"
+    multi_src = "fn main() {}\n"
+    multi_main.write_text(multi_src, encoding="utf-8")
+    (multi_pkg / "src" / "bad.pk").write_text(
+        "fn f() -> int {\n    a: int = \"x\"\n    b: int = \"y\"\n    return a + b\n}\n",
+        encoding="utf-8",
+    )
+    multi_diag, _ = run_failure_case(lsp_bin, multi_main, multi_src, None)
+    mdiags = multi_diag["params"]["diagnostics"]
+    assert len(mdiags) == 1, f"expected 1 line-1 diagnostic for other-file errors: {mdiags}"
+    assert mdiags[0]["range"]["start"]["line"] == 0 and mdiags[0]["severity"] == 1
+    assert (
+        "the package does not build:" in mdiags[0]["message"]
+        and "bad.pk:2)" in mdiags[0]["message"]
+        and "and 1 more in other files" in mdiags[0]["message"]
+    ), f"expected summary with bad.pk:2 and remaining count: {mdiags[0]}"
+
+    # 2. Could not start binary: names the tried path in both stderr and line-1 diagnostic.
+    missing_bin = str(tmp_dir / "no-such-proto-binary")
+    start_diag, start_err = run_failure_case(lsp_bin, sample_path, sample_src, missing_bin)
+    diags = start_diag["params"]["diagnostics"]
+    assert len(diags) == 1, f"expected 1 diagnostic for missing binary: {diags}"
+    assert diags[0]["range"]["start"]["line"] == 0 and diags[0]["severity"] == 1
+    assert "could not start" in diags[0]["message"] and missing_bin in diags[0]["message"], (
+        f"bad start-failure diagnostic: {diags[0]}"
+    )
+    assert "could not start" in start_err and missing_bin in start_err, (
+        f"bad start-failure stderr log: {start_err!r}"
+    )
+
+    # 3. Empty stdout with multi-line stderr (including leading blank line).
+    empty_wrapper = tmp_dir / "proto-empty-stdout"
+    empty_wrapper.write_text(
+        "#!/bin/sh\n"
+        "printf '\\nfirst error line from proto\\nsecond detail line\\n' >&2\n"
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    empty_wrapper.chmod(empty_wrapper.stat().st_mode | stat.S_IXUSR)
+    empty_diag, empty_err = run_failure_case(lsp_bin, sample_path, sample_src, str(empty_wrapper))
+    diags = empty_diag["params"]["diagnostics"]
+    assert len(diags) == 1, f"expected 1 diagnostic for empty stdout: {diags}"
+    assert diags[0]["range"]["start"]["line"] == 0 and diags[0]["severity"] == 1
+    assert diags[0]["message"] == "first error line from proto", f"bad empty-stdout diag: {diags[0]}"
+    assert (
+        "empty stdout" in empty_err
+        and "first error line from proto" in empty_err
+        and "second detail line" in empty_err
+    ), f"bad empty-stdout stderr log: {empty_err!r}"
+
+    # 4a. Bad JSON with stderr: stderr logs where JSON failed, line-1 diagnostic holds first stderr line.
+    bad_json_wrapper = tmp_dir / "proto-bad-json"
+    bad_json_wrapper.write_text(
+        "#!/bin/sh\n"
+        "printf '{\\n  \"version\": oops\\n}'\n"
+        "printf 'compiler panic on stdout\\nmore details\\n' >&2\n"
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    bad_json_wrapper.chmod(bad_json_wrapper.stat().st_mode | stat.S_IXUSR)
+    bj_diag, bj_err = run_failure_case(lsp_bin, sample_path, sample_src, str(bad_json_wrapper))
+    diags = bj_diag["params"]["diagnostics"]
+    assert len(diags) == 1, f"expected 1 diagnostic for bad JSON: {diags}"
+    assert diags[0]["range"]["start"]["line"] == 0 and diags[0]["severity"] == 1
+    assert diags[0]["message"] == "compiler panic on stdout", f"bad JSON diag with stderr: {diags[0]}"
+    assert "bad JSON" in bj_err and "line 2, col 14" in bj_err and "byte 15" in bj_err, (
+        f"expected bad JSON location in stderr log: {bj_err!r}"
+    )
+
+    # 4b. Bad JSON with empty stderr: line-1 diagnostic reports where JSON parsing failed.
+    bad_json_quiet = tmp_dir / "proto-bad-json-quiet"
+    bad_json_quiet.write_text(
+        "#!/bin/sh\n"
+        "printf '{\"version\": 1, \"diagnostics\": ['\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    bad_json_quiet.chmod(bad_json_quiet.stat().st_mode | stat.S_IXUSR)
+    bjq_diag, bjq_err = run_failure_case(lsp_bin, sample_path, sample_src, str(bad_json_quiet))
+    diags = bjq_diag["params"]["diagnostics"]
+    assert len(diags) == 1, f"expected 1 diagnostic for bad JSON (quiet stderr): {diags}"
+    assert diags[0]["range"]["start"]["line"] == 0 and diags[0]["severity"] == 1
+    assert "bad JSON" in diags[0]["message"] and "line 1, col 32" in diags[0]["message"], (
+        f"expected bad JSON location in diagnostic: {diags[0]}"
+    )
+    assert "bad JSON" in bjq_err and "line 1, col 32" in bjq_err, (
+        f"expected bad JSON location in stderr log: {bjq_err!r}"
+    )
+
+
+def test_exit_without_shutdown(lsp_bin: Path) -> None:
+    proc = subprocess.Popen(
+        [str(lsp_bin)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        bufsize=0,
+    )
+    assert proc.stdin is not None
+    try:
+        proc.stdin.write(encode_frame({"jsonrpc": "2.0", "method": "exit"}))
+        proc.stdin.flush()
+        rc = proc.wait(timeout=5)
+        assert rc == 1, f"expected exit code 1 when exiting without shutdown, got {rc}"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+
+def main() -> int:
+    prebuilt = None
+    if len(sys.argv) == 3 and sys.argv[1] == "--bin":
+        prebuilt = Path(sys.argv[2])
+    elif len(sys.argv) != 1:
+        sys.stderr.write("usage: test_lsp.py [--bin <path>]\n")
+        return 2
+
+    with tempfile.TemporaryDirectory(prefix="proto_lsp_test_") as td:
+        tmp_dir = Path(td)
+        if prebuilt is not None:
+            lsp_bin = prebuilt
+            print(f"Testing prebuilt binary {lsp_bin} ...")
+        else:
+            lsp_bin = tmp_dir / "proto-lsp"
+            print(f"Building {LSP_DIR} -> {lsp_bin} ...")
+            build_lsp(lsp_bin)
+
+        print("Running lifecycle + diagnostics + UTF-8 + multi-file + reject-295 + context pipe tests ...")
+        test_full_lifecycle_and_diagnostics(lsp_bin, tmp_dir)
+
+        print("Running Step 2 tests (stale skip, formatting, documentSymbol, codeAction) ...")
+        test_step2_features_and_stale_skip(lsp_bin, tmp_dir)
+
+        print("Running Step 3 tests (hover on checks, completion and hover from outline) ...")
+        test_step3_hover_and_completion(lsp_bin, tmp_dir)
+
+        print("Running initializationOptions.protoPath test ...")
+        test_custom_proto_path(lsp_bin, tmp_dir)
+
+        print("Running check failure reporting tests (walker repro, missing bin, empty stdout, bad JSON) ...")
+        test_check_failure_reporting(lsp_bin, tmp_dir)
+
+        print("Running exit-without-shutdown test ...")
+        test_exit_without_shutdown(lsp_bin)
+
+    print("ALL LSP PIPE TESTS PASSED")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

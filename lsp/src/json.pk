@@ -1,0 +1,543 @@
+// Flat-arena JSON parser over []u8 and JSON serializer into [..]u8.
+
+enum JsonKind {
+    Null
+    Bool
+    Number
+    String
+    Array
+    Object
+}
+
+struct JsonNode {
+    kind: JsonKind
+    start: int
+    end: int
+    first_child: int
+    next_sibling: int
+}
+
+struct JsonDoc {
+    nodes: [..]JsonNode
+}
+
+enum JsonError {
+    UnexpectedEof(pos: int)
+    InvalidSyntax(pos: int)
+    TooDeep(pos: int)
+}
+
+fn json_error_pos(err: JsonError) -> int {
+    switch err {
+        case JsonError.UnexpectedEof(p): return p
+        case JsonError.InvalidSyntax(p): return p
+        case JsonError.TooDeep(p): return p
+    }
+}
+
+fn json_error_desc(err: JsonError) -> []u8 {
+    switch err {
+        case JsonError.UnexpectedEof(_): return "unexpected end of input"
+        case JsonError.InvalidSyntax(_): return "invalid syntax"
+        case JsonError.TooDeep(_): return "nesting too deep"
+    }
+}
+
+struct JsonParser {
+    pos: int
+    depth: int
+    nodes: [..]JsonNode
+}
+
+const JSON_MAX_DEPTH: int = 128
+
+impl JsonParser {
+    fn new() -> JsonParser {
+        return JsonParser{
+            pos: 0,
+            depth: 0,
+            nodes: [..]JsonNode{},
+        }
+    }
+
+    fn skip_ws(mut self, src: []u8) {
+        for self.pos < src.len {
+            c := src[self.pos]
+            if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+                self.pos += 1
+            } else {
+                break
+            }
+        }
+    }
+
+    fn push_node(mut self, kind: JsonKind, start: int, end: int) -> int {
+        idx := self.nodes.len
+        self.nodes.push(JsonNode{
+            kind: kind,
+            start: start,
+            end: end,
+            first_child: -1,
+            next_sibling: -1,
+        })
+        return idx
+    }
+
+    fn parse_value(mut self, src: []u8) -> Result[int, JsonError] {
+        self.skip_ws(src)
+        if self.pos >= src.len {
+            return Err(JsonError.UnexpectedEof(self.pos))
+        }
+        c := src[self.pos]
+        switch c {
+            case '{': return self.parse_object(src)
+            case '[': return self.parse_array(src)
+            case '"': return self.parse_string(src)
+            case 't': return self.parse_literal(src, "true", JsonKind.Bool)
+            case 'f': return self.parse_literal(src, "false", JsonKind.Bool)
+            case 'n': return self.parse_literal(src, "null", JsonKind.Null)
+            case '-', '0'..='9': return self.parse_number(src)
+            default: return Err(JsonError.InvalidSyntax(self.pos))
+        }
+    }
+
+    fn parse_literal(mut self, src: []u8, lit: []u8, kind: JsonKind) -> Result[int, JsonError] {
+        start := self.pos
+        if self.pos + lit.len > src.len {
+            return Err(JsonError.UnexpectedEof(self.pos))
+        }
+        for i in 0..lit.len {
+            if src[self.pos + i] != lit[i] {
+                return Err(JsonError.InvalidSyntax(self.pos + i))
+            }
+        }
+        self.pos += lit.len
+        return Ok(self.push_node(kind, start, self.pos))
+    }
+
+    fn parse_string(mut self, src: []u8) -> Result[int, JsonError] {
+        if self.pos >= src.len || src[self.pos] != '"' {
+            return Err(JsonError.InvalidSyntax(self.pos))
+        }
+        start := self.pos + 1
+        self.pos += 1
+        for self.pos < src.len {
+            c := src[self.pos]
+            if c == '"' {
+                end := self.pos
+                self.pos += 1
+                return Ok(self.push_node(JsonKind.String, start, end))
+            }
+            if c == '\\' {
+                self.pos += 1
+                if self.pos >= src.len {
+                    return Err(JsonError.UnexpectedEof(self.pos))
+                }
+                esc := src[self.pos]
+                if esc == 'u' {
+                    if self.pos + 4 >= src.len {
+                        return Err(JsonError.UnexpectedEof(self.pos))
+                    }
+                    self.pos += 5
+                } else {
+                    self.pos += 1
+                }
+                continue
+            }
+            if c < 0x20 {
+                return Err(JsonError.InvalidSyntax(self.pos))
+            }
+            self.pos += 1
+        }
+        return Err(JsonError.UnexpectedEof(self.pos))
+    }
+
+    fn parse_number(mut self, src: []u8) -> Result[int, JsonError] {
+        start := self.pos
+        if self.pos < src.len && src[self.pos] == '-' {
+            self.pos += 1
+        }
+        if self.pos >= src.len {
+            return Err(JsonError.UnexpectedEof(self.pos))
+        }
+        if src[self.pos] == '0' {
+            self.pos += 1
+        } else if src[self.pos] >= '1' && src[self.pos] <= '9' {
+            for self.pos < src.len && src[self.pos] >= '0' && src[self.pos] <= '9' {
+                self.pos += 1
+            }
+        } else {
+            return Err(JsonError.InvalidSyntax(self.pos))
+        }
+        if self.pos < src.len && src[self.pos] == '.' {
+            self.pos += 1
+            if self.pos >= src.len || src[self.pos] < '0' || src[self.pos] > '9' {
+                return Err(JsonError.InvalidSyntax(self.pos))
+            }
+            for self.pos < src.len && src[self.pos] >= '0' && src[self.pos] <= '9' {
+                self.pos += 1
+            }
+        }
+        if self.pos < src.len && (src[self.pos] == 'e' || src[self.pos] == 'E') {
+            self.pos += 1
+            if self.pos < src.len && (src[self.pos] == '+' || src[self.pos] == '-') {
+                self.pos += 1
+            }
+            if self.pos >= src.len || src[self.pos] < '0' || src[self.pos] > '9' {
+                return Err(JsonError.InvalidSyntax(self.pos))
+            }
+            for self.pos < src.len && src[self.pos] >= '0' && src[self.pos] <= '9' {
+                self.pos += 1
+            }
+        }
+        return Ok(self.push_node(JsonKind.Number, start, self.pos))
+    }
+
+    fn parse_array(mut self, src: []u8) -> Result[int, JsonError] {
+        if self.depth >= JSON_MAX_DEPTH {
+            return Err(JsonError.TooDeep(self.pos))
+        }
+        self.depth += 1
+        start := self.pos
+        self.pos += 1
+        arr_idx := self.push_node(JsonKind.Array, start, start)
+        self.skip_ws(src)
+        if self.pos < src.len && src[self.pos] == ']' {
+            self.pos += 1
+            self.nodes[arr_idx].end = self.pos
+            self.depth -= 1
+            return Ok(arr_idx)
+        }
+        mut last_child := -1
+        for {
+            child := self.parse_value(src)?
+            if last_child == -1 {
+                self.nodes[arr_idx].first_child = child
+            } else {
+                self.nodes[last_child].next_sibling = child
+            }
+            last_child = child
+            self.skip_ws(src)
+            if self.pos >= src.len {
+                return Err(JsonError.UnexpectedEof(self.pos))
+            }
+            if src[self.pos] == ']' {
+                self.pos += 1
+                self.nodes[arr_idx].end = self.pos
+                self.depth -= 1
+                return Ok(arr_idx)
+            }
+            if src[self.pos] != ',' {
+                return Err(JsonError.InvalidSyntax(self.pos))
+            }
+            self.pos += 1
+        }
+    }
+
+    fn parse_object(mut self, src: []u8) -> Result[int, JsonError] {
+        if self.depth >= JSON_MAX_DEPTH {
+            return Err(JsonError.TooDeep(self.pos))
+        }
+        self.depth += 1
+        start := self.pos
+        self.pos += 1
+        obj_idx := self.push_node(JsonKind.Object, start, start)
+        self.skip_ws(src)
+        if self.pos < src.len && src[self.pos] == '}' {
+            self.pos += 1
+            self.nodes[obj_idx].end = self.pos
+            self.depth -= 1
+            return Ok(obj_idx)
+        }
+        mut last_child := -1
+        for {
+            self.skip_ws(src)
+            if self.pos >= src.len {
+                return Err(JsonError.UnexpectedEof(self.pos))
+            }
+            if src[self.pos] != '"' {
+                return Err(JsonError.InvalidSyntax(self.pos))
+            }
+            key_idx := self.parse_string(src)?
+            self.skip_ws(src)
+            if self.pos >= src.len || src[self.pos] != ':' {
+                return Err(JsonError.InvalidSyntax(self.pos))
+            }
+            self.pos += 1
+            val_idx := self.parse_value(src)?
+            if last_child == -1 {
+                self.nodes[obj_idx].first_child = key_idx
+            } else {
+                self.nodes[last_child].next_sibling = key_idx
+            }
+            self.nodes[key_idx].next_sibling = val_idx
+            last_child = val_idx
+
+            self.skip_ws(src)
+            if self.pos >= src.len {
+                return Err(JsonError.UnexpectedEof(self.pos))
+            }
+            if src[self.pos] == '}' {
+                self.pos += 1
+                self.nodes[obj_idx].end = self.pos
+                self.depth -= 1
+                return Ok(obj_idx)
+            }
+            if src[self.pos] != ',' {
+                return Err(JsonError.InvalidSyntax(self.pos))
+            }
+            self.pos += 1
+        }
+    }
+}
+
+fn json_parse(src: []u8) -> Result[JsonDoc, JsonError] {
+    mut p := JsonParser.new()
+    _ := p.parse_value(src)?
+    p.skip_ws(src)
+    if p.pos != src.len {
+        return Err(JsonError.InvalidSyntax(p.pos))
+    }
+    return Ok(JsonDoc{nodes: p.nodes})
+}
+
+fn parse_hex4(src: []u8, pos: int) -> Option[int] {
+    if pos < 0 || pos + 4 > src.len {
+        return None
+    }
+    d0 := hex_val(src[pos])?
+    d1 := hex_val(src[pos + 1])?
+    d2 := hex_val(src[pos + 2])?
+    d3 := hex_val(src[pos + 3])?
+    return Some(d0 * 4096 + d1 * 256 + d2 * 16 + d3)
+}
+
+fn json_unescape_slice(raw: []u8) -> Option[[..]u8] {
+    mut out := [..]u8{}
+    out.reserve(raw.len)
+    mut i := 0
+    for i < raw.len {
+        c := raw[i]
+        if c != '\\' {
+            out.push(c)
+            i += 1
+            continue
+        }
+        i += 1
+        if i >= raw.len {
+            return None
+        }
+        esc := raw[i]
+        i += 1
+        switch esc {
+            case '"': out.push('"')
+            case '\\': out.push('\\')
+            case '/': out.push('/')
+            case 'b': out.push(u8(8))
+            case 'f': out.push(u8(12))
+            case 'n': out.push('\n')
+            case 'r': out.push('\r')
+            case 't': out.push('\t')
+            case 'u':
+                cu := parse_hex4(raw, i)?
+                i += 4
+                if cu >= 0xD800 && cu <= 0xDBFF {
+                    if i + 6 <= raw.len && raw[i] == '\\' && raw[i + 1] == 'u' {
+                        low := parse_hex4(raw, i + 2)?
+                        if low >= 0xDC00 && low <= 0xDFFF {
+                            i += 6
+                            cp := 0x10000 + (cu - 0xD800) * 1024 + (low - 0xDC00)
+                            push_utf8_codepoint(mut out, cp)
+                            continue
+                        }
+                    }
+                    push_utf8_codepoint(mut out, 0xFFFD)
+                } else if cu >= 0xDC00 && cu <= 0xDFFF {
+                    push_utf8_codepoint(mut out, 0xFFFD)
+                } else {
+                    push_utf8_codepoint(mut out, cu)
+                }
+            default:
+                return None
+        }
+    }
+    return Some(own out)
+}
+
+impl JsonDoc {
+    fn node_raw_slice(self, src: []u8, idx: int) -> []u8 {
+        if idx < 0 || idx >= self.nodes.len {
+            return src[0..0]
+        }
+        n := self.nodes[idx]
+        if n.start < 0 || n.end < n.start || n.end > src.len {
+            return src[0..0]
+        }
+        return src[n.start..n.end]
+    }
+
+    // Returns exact JSON token bytes for `id` (including quotes for string ids).
+    fn node_json_token(self, src: []u8, idx: int) -> []u8 {
+        if idx < 0 || idx >= self.nodes.len {
+            return src[0..0]
+        }
+        n := self.nodes[idx]
+        switch n.kind {
+            case JsonKind.String:
+                lo := n.start - 1
+                hi := n.end + 1
+                if lo >= 0 && hi >= lo && hi <= src.len {
+                    return src[lo..hi]
+                }
+                return src[0..0]
+            default:
+                return self.node_raw_slice(src, idx)
+        }
+    }
+
+    fn node_string_bytes(self, src: []u8, idx: int) -> Option[[..]u8] {
+        if idx < 0 || idx >= self.nodes.len {
+            return None
+        }
+        if self.nodes[idx].kind != JsonKind.String {
+            return None
+        }
+        raw := self.node_raw_slice(src, idx)
+        return json_unescape_slice(raw)
+    }
+
+    fn node_string_eq(self, src: []u8, idx: int, target: []u8) -> bool {
+        if idx < 0 || idx >= self.nodes.len {
+            return false
+        }
+        if self.nodes[idx].kind != JsonKind.String {
+            return false
+        }
+        raw := self.node_raw_slice(src, idx)
+        mut has_bs := false
+        for b in raw {
+            if b == '\\' {
+                has_bs = true
+                break
+            }
+        }
+        if !has_bs {
+            return bytes_eq(raw, target)
+        }
+        decoded := json_unescape_slice(raw) or { return false }
+        return bytes_eq(decoded, target)
+    }
+
+    fn node_int(self, src: []u8, idx: int) -> Option[int] {
+        if idx < 0 || idx >= self.nodes.len {
+            return None
+        }
+        if self.nodes[idx].kind != JsonKind.Number {
+            return None
+        }
+        return parse_signed_int(self.node_raw_slice(src, idx))
+    }
+
+    fn node_bool(self, src: []u8, idx: int) -> Option[bool] {
+        if idx < 0 || idx >= self.nodes.len {
+            return None
+        }
+        if self.nodes[idx].kind != JsonKind.Bool {
+            return None
+        }
+        raw := self.node_raw_slice(src, idx)
+        if bytes_eq(raw, "true") {
+            return Some(true)
+        }
+        if bytes_eq(raw, "false") {
+            return Some(false)
+        }
+        return None
+    }
+
+    fn obj_get(self, src: []u8, obj_idx: int, key: []u8) -> Option[int] {
+        if obj_idx < 0 || obj_idx >= self.nodes.len {
+            return None
+        }
+        if self.nodes[obj_idx].kind != JsonKind.Object {
+            return None
+        }
+        mut k := self.nodes[obj_idx].first_child
+        for k >= 0 && k < self.nodes.len {
+            val := self.nodes[k].next_sibling
+            if val < 0 || val >= self.nodes.len {
+                break
+            }
+            if self.node_string_eq(src, k, key) {
+                return Some(val)
+            }
+            k = self.nodes[val].next_sibling
+        }
+        return None
+    }
+
+    fn arr_last(self, arr_idx: int) -> Option[int] {
+        if arr_idx < 0 || arr_idx >= self.nodes.len {
+            return None
+        }
+        if self.nodes[arr_idx].kind != JsonKind.Array {
+            return None
+        }
+        mut cur := self.nodes[arr_idx].first_child
+        mut last := -1
+        for cur >= 0 && cur < self.nodes.len {
+            last = cur
+            cur = self.nodes[cur].next_sibling
+        }
+        if last == -1 {
+            return None
+        }
+        return Some(last)
+    }
+}
+
+fn hex_digit_u8(v: int) -> u8 {
+    if v < 10 {
+        return u8(int('0') + v)
+    }
+    return u8(int('a') + v - 10)
+}
+
+fn json_push_str(mut out: [..]u8, raw: []u8) {
+    out.push('"')
+    for b in raw {
+        switch b {
+            case '"':
+                out.push('\\')
+                out.push('"')
+            case '\\':
+                out.push('\\')
+                out.push('\\')
+            case 8:
+                out.push('\\')
+                out.push('b')
+            case 12:
+                out.push('\\')
+                out.push('f')
+            case '\n':
+                out.push('\\')
+                out.push('n')
+            case '\r':
+                out.push('\\')
+                out.push('r')
+            case '\t':
+                out.push('\\')
+                out.push('t')
+            default:
+                if b < 0x20 {
+                    buf_push_bytes(mut out, "\\u00")
+                    v := int(b)
+                    out.push(hex_digit_u8(v / 16))
+                    out.push(hex_digit_u8(v % 16))
+                } else {
+                    out.push(b)
+                }
+        }
+    }
+    out.push('"')
+}

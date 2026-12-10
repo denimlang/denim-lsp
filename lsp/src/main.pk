@@ -1,0 +1,1067 @@
+// Proto Language Server (proto-lsp)
+// Step 1: JSON-RPC 2.0 over stdin/stdout with Content-Length framing,
+// lifecycle (initialize, initialized, shutdown, exit), full text sync
+// (didOpen, didChange, didClose), diagnostics with context, relatedInformation,
+// fix lines, and hint from `proto check --json --stdin <path>`.
+// Step 2: skip stale checks when newer edits are buffered, textDocument/formatting
+// via `proto fmt --stdin`, textDocument/documentSymbol from `outline`, and
+// textDocument/codeAction quick fixes from `fixes`.
+// Step 3: textDocument/hover on `checks` and `outline`, and textDocument/completion
+// from `outline`.
+
+use std.io
+
+struct OpenDoc {
+    uri: [..]u8
+    path: [..]u8
+    text: [..]u8
+    needs_check: bool
+    fixes: [..]LspFix
+    symbols: [..]LspSymbol
+    checks: [..]LspCheck
+    outline: [..]LspOutlineItem
+}
+
+enum DispatchAction {
+    Continue
+    Exit(code: int)
+}
+
+struct Server {
+    initialized: bool
+    shutdown_requested: bool
+    proto_bin: [..]u8
+    out: io.Stream
+    docs: [..]OpenDoc
+}
+
+fn pos_le(l1: int, c1: int, l2: int, c2: int) -> bool {
+    return l1 < l2 || (l1 == l2 && c1 <= c2)
+}
+
+fn ranges_overlap(
+    s1l: int, s1c: int, e1l: int, e1c: int
+    s2l: int, s2c: int, e2l: int, e2c: int
+) -> bool {
+    return pos_le(s1l, s1c, e2l, e2c) && pos_le(s2l, s2c, e1l, e1c)
+}
+
+fn find_dot(bs: []u8) -> int {
+    for i in 0..bs.len {
+        if bs[i] == '.' {
+            return i
+        }
+    }
+    return -1
+}
+
+fn append_check_hover(mut md: [..]u8, chk: LspCheck) {
+    if md.len > 0 {
+        buf_push_bytes(mut md, "\n\n")
+    }
+    if chk.kind.len > 0 {
+        buf_push_bytes(mut md, chk.kind)
+        buf_push_bytes(mut md, " check: ")
+    } else {
+        buf_push_bytes(mut md, "check: ")
+    }
+    if chk.proved {
+        buf_push_bytes(mut md, "proved")
+        return
+    }
+    buf_push_bytes(mut md, "runtime")
+    has_details := chk.known.len > 0 || chk.missing.len > 0
+    if has_details {
+        md.push('\n')
+    }
+    for i in 0..chk.known.len {
+        buf_push_bytes(mut md, "\n- known: ")
+        buf_push_bytes(mut md, chk.known[i])
+    }
+    if chk.missing.len > 0 {
+        buf_push_bytes(mut md, "\n- missing: ")
+        buf_push_bytes(mut md, chk.missing)
+    }
+}
+
+fn append_outline_hover(mut md: [..]u8, item: LspOutlineItem) {
+    if md.len > 0 {
+        buf_push_bytes(mut md, "\n\n")
+    }
+    buf_push_bytes(mut md, "```proto\n")
+    if item.signature.len > 0 {
+        buf_push_bytes(mut md, item.signature)
+    } else {
+        buf_push_bytes(mut md, item.kind)
+        md.push(' ')
+        buf_push_bytes(mut md, item.name)
+    }
+    buf_push_bytes(mut md, "\n```\n\n")
+    buf_push_bytes(mut md, item.kind)
+    md.push(' ')
+    buf_push_bytes(mut md, item.name)
+    if item.file.len > 0 {
+        buf_push_bytes(mut md, " (")
+        buf_push_bytes(mut md, item.file)
+        md.push(':')
+        buf_push_int(mut md, item.line_1)
+        md.push(')')
+    }
+}
+
+fn push_completion_item(
+    mut out: [..]u8
+    emitted: int
+    label: []u8
+    kind: int
+    detail: []u8
+    sort_text: []u8
+) {
+    if emitted > 0 {
+        out.push(',')
+    }
+    buf_push_bytes(mut out, `{"label":`)
+    json_push_str(mut out, label)
+    buf_push_bytes(mut out, `,"kind":`)
+    buf_push_int(mut out, kind)
+    if detail.len > 0 {
+        buf_push_bytes(mut out, `,"detail":`)
+        json_push_str(mut out, detail)
+    }
+    if sort_text.len > 0 {
+        buf_push_bytes(mut out, `,"sortText":`)
+        json_push_str(mut out, sort_text)
+    }
+    out.push('}')
+}
+
+fn code_action_wants_quickfix(doc: JsonDoc, src: []u8, params_idx: int) -> bool {
+    ctx_idx := doc.obj_get(src, params_idx, "context") or { return true }
+    only_idx := doc.obj_get(src, ctx_idx, "only") or { return true }
+    if doc.nodes[only_idx].kind != JsonKind.Array {
+        return true
+    }
+    mut cur := doc.nodes[only_idx].first_child
+    if cur < 0 {
+        return true
+    }
+    for cur >= 0 && cur < doc.nodes.len {
+        next := doc.nodes[cur].next_sibling
+        if doc.node_string_eq(src, cur, "quickfix") || doc.node_string_eq(src, cur, "") {
+            return true
+        }
+        switch doc.node_string_bytes(src, cur) {
+            case Some(kind_str):
+                if bytes_starts_with(kind_str, "quickfix.") {
+                    return true
+                }
+            case None:
+        }
+        cur = next
+    }
+    return false
+}
+
+impl Server {
+    fn new(own out: io.Stream) -> Server {
+        return Server{
+            initialized: false,
+            shutdown_requested: false,
+            proto_bin: bytes_clone("proto"),
+            out: out,
+            docs: [..]OpenDoc{},
+        }
+    }
+
+    fn find_doc(self, uri: []u8) -> Option[int] {
+        for i in 0..self.docs.len {
+            if bytes_eq(self.docs[i].uri, uri) {
+                return Some(i)
+            }
+        }
+        return None
+    }
+
+    fn upsert_doc(mut self, own uri: [..]u8, own path: [..]u8, own text: [..]u8) {
+        switch self.find_doc(uri) {
+            case Some(idx):
+                self.docs[idx].path = path
+                self.docs[idx].text = text
+                self.docs[idx].needs_check = true
+                self.docs[idx].fixes.clear()
+                self.docs[idx].symbols.clear()
+                self.docs[idx].checks.clear()
+            case None:
+                doc := OpenDoc{
+                    uri: uri,
+                    path: path,
+                    text: text,
+                    needs_check: true,
+                    fixes: [..]LspFix{},
+                    symbols: [..]LspSymbol{},
+                    checks: [..]LspCheck{},
+                    outline: [..]LspOutlineItem{},
+                }
+                self.docs.push(own doc)
+        }
+    }
+
+    fn remove_doc(mut self, uri: []u8) {
+        switch self.find_doc(uri) {
+            case Some(idx):
+                switch self.docs.pop() {
+                    case Some(last_doc):
+                        if idx < self.docs.len {
+                            self.docs[idx] = last_doc
+                        }
+                    case None:
+                }
+            case None:
+        }
+    }
+
+    fn send_result(self, id_raw: []u8, result_json: []u8) {
+        mut body := [..]u8{}
+        buf_push_bytes(mut body, `{"jsonrpc":"2.0","id":`)
+        buf_push_bytes(mut body, id_raw)
+        buf_push_bytes(mut body, `,"result":`)
+        buf_push_bytes(mut body, result_json)
+        body.push('}')
+        _ := write_message(self.out, body)
+    }
+
+    fn send_error(self, id_raw: []u8, code: int, message: []u8) {
+        mut body := [..]u8{}
+        buf_push_bytes(mut body, `{"jsonrpc":"2.0","id":`)
+        buf_push_bytes(mut body, id_raw)
+        buf_push_bytes(mut body, `,"error":{"code":`)
+        buf_push_int(mut body, code)
+        buf_push_bytes(mut body, `,"message":`)
+        json_push_str(mut body, message)
+        buf_push_bytes(mut body, `}}`)
+        _ := write_message(self.out, body)
+    }
+
+    fn publish_diagnostics(self, uri: []u8, diags: []LspDiag) {
+        mut body := [..]u8{}
+        buf_push_bytes(mut body, `{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":`)
+        json_push_str(mut body, uri)
+        buf_push_bytes(mut body, `,"diagnostics":[`)
+        for i in 0..diags.len {
+            if i > 0 {
+                body.push(',')
+            }
+            with d := diags[i] {
+                buf_push_bytes(mut body, `{"range":{"start":{"line":`)
+                buf_push_int(mut body, d.start_line)
+                buf_push_bytes(mut body, `,"character":`)
+                buf_push_int(mut body, d.start_char)
+                buf_push_bytes(mut body, `},"end":{"line":`)
+                buf_push_int(mut body, d.end_line)
+                buf_push_bytes(mut body, `,"character":`)
+                buf_push_int(mut body, d.end_char)
+                buf_push_bytes(mut body, `}},"severity":`)
+                buf_push_int(mut body, d.severity)
+                buf_push_bytes(mut body, `,"source":"proto","message":`)
+                json_push_str(mut body, d.message)
+                if d.related.len > 0 {
+                    buf_push_bytes(mut body, `,"relatedInformation":[`)
+                    for j in 0..d.related.len {
+                        if j > 0 {
+                            body.push(',')
+                        }
+                        with r := d.related[j] {
+                            buf_push_bytes(mut body, `{"location":{"uri":`)
+                            json_push_str(mut body, r.uri)
+                            buf_push_bytes(mut body, `,"range":{"start":{"line":`)
+                            buf_push_int(mut body, r.start_line)
+                            buf_push_bytes(mut body, `,"character":`)
+                            buf_push_int(mut body, r.start_char)
+                            buf_push_bytes(mut body, `},"end":{"line":`)
+                            buf_push_int(mut body, r.end_line)
+                            buf_push_bytes(mut body, `,"character":`)
+                            buf_push_int(mut body, r.end_char)
+                            buf_push_bytes(mut body, `}}},"message":`)
+                            json_push_str(mut body, r.message)
+                            body.push('}')
+                        }
+                    }
+                    body.push(']')
+                }
+                body.push('}')
+            }
+        }
+        buf_push_bytes(mut body, `]}}`)
+        _ := write_message(self.out, body)
+    }
+
+    fn publish_line1_error(self, idx: int, message: []u8) {
+        mut diags := [..]LspDiag{}
+        end_char := line_utf16_len(self.docs[idx].text, 1)
+        d := LspDiag{
+            start_line: 0,
+            start_char: 0,
+            end_line: 0,
+            end_char: end_char,
+            severity: 1,
+            message: bytes_clone(message),
+            related: [..]LspRelated{},
+        }
+        diags.push(own d)
+        self.publish_diagnostics(self.docs[idx].uri, diags)
+    }
+
+    fn run_check_for_index(mut self, idx: int) {
+        if idx < 0 || idx >= self.docs.len {
+            return
+        }
+        self.docs[idx].needs_check = false
+        switch check_document(self.proto_bin, self.docs[idx].uri, self.docs[idx].path, self.docs[idx].text) {
+            case Ok(res):
+                self.docs[idx].fixes = res.fixes
+                self.docs[idx].symbols = res.symbols
+                self.docs[idx].checks = res.checks
+                if res.outline.len > 0 || res.diags.len == 0 {
+                    self.docs[idx].outline = res.outline
+                }
+                self.publish_diagnostics(self.docs[idx].uri, res.diags)
+            case Err(CheckError.BytesToString):
+                _ := io.stderr().write("proto-lsp: invalid UTF-8; skipping check\n")
+                self.publish_line1_error(idx, "proto-lsp: invalid UTF-8 in document or path")
+            case Err(CheckError.Proc(perr)):
+                mut msg := [..]u8{}
+                buf_push_bytes(mut msg, `could not start "`)
+                buf_push_bytes(mut msg, self.proto_bin)
+                buf_push_bytes(mut msg, `": `)
+                buf_push_bytes(mut msg, proc_error_desc(perr))
+                mut log := [..]u8{}
+                buf_push_bytes(mut log, "proto-lsp: ")
+                buf_push_bytes(mut log, msg)
+                log.push('\n')
+                _ := io.stderr().write(log)
+                self.publish_line1_error(idx, msg)
+            case Err(CheckError.EmptyStdout(exit, stderr)):
+                exit_desc := proc_exit_desc(exit)
+                preview := first_nonempty_lines(stderr, 4)
+                mut log := [..]u8{}
+                buf_push_bytes(mut log, "proto-lsp: `proto check --json --stdin` produced empty stdout (")
+                buf_push_bytes(mut log, exit_desc)
+                buf_push_bytes(mut log, ")")
+                if preview.len > 0 {
+                    buf_push_bytes(mut log, ":\n")
+                    buf_push_bytes(mut log, preview)
+                }
+                log.push('\n')
+                _ := io.stderr().write(log)
+                first := first_nonempty_line(stderr)
+                if first.len > 0 {
+                    self.publish_line1_error(idx, first)
+                } else {
+                    mut fallback := [..]u8{}
+                    buf_push_bytes(mut fallback, "proto check produced empty stdout (")
+                    buf_push_bytes(mut fallback, exit_desc)
+                    fallback.push(')')
+                    self.publish_line1_error(idx, fallback)
+                }
+            case Err(CheckError.BadJson(jerr, line, col, pos, stderr)):
+                mut detail := [..]u8{}
+                buf_push_bytes(mut detail, "bad JSON from proto check at line ")
+                buf_push_int(mut detail, line)
+                buf_push_bytes(mut detail, ", col ")
+                buf_push_int(mut detail, col)
+                buf_push_bytes(mut detail, " (byte ")
+                buf_push_int(mut detail, pos)
+                buf_push_bytes(mut detail, "): ")
+                buf_push_bytes(mut detail, json_error_desc(jerr))
+                mut log := [..]u8{}
+                buf_push_bytes(mut log, "proto-lsp: ")
+                buf_push_bytes(mut log, detail)
+                preview := first_nonempty_lines(stderr, 4)
+                if preview.len > 0 {
+                    buf_push_bytes(mut log, "\n")
+                    buf_push_bytes(mut log, preview)
+                }
+                log.push('\n')
+                _ := io.stderr().write(log)
+                first := first_nonempty_line(stderr)
+                if first.len > 0 {
+                    self.publish_line1_error(idx, first)
+                } else {
+                    self.publish_line1_error(idx, detail)
+                }
+            case Err(CheckError.BadShape(reason, stderr)):
+                mut detail := [..]u8{}
+                buf_push_bytes(mut detail, "bad JSON from proto check: ")
+                buf_push_bytes(mut detail, reason)
+                mut log := [..]u8{}
+                buf_push_bytes(mut log, "proto-lsp: ")
+                buf_push_bytes(mut log, detail)
+                preview := first_nonempty_lines(stderr, 4)
+                if preview.len > 0 {
+                    buf_push_bytes(mut log, "\n")
+                    buf_push_bytes(mut log, preview)
+                }
+                log.push('\n')
+                _ := io.stderr().write(log)
+                first := first_nonempty_line(stderr)
+                if first.len > 0 {
+                    self.publish_line1_error(idx, first)
+                } else {
+                    self.publish_line1_error(idx, detail)
+                }
+        }
+    }
+
+    fn ensure_doc_checked(mut self, uri: []u8) -> Option[int] {
+        idx := self.find_doc(uri)?
+        if self.docs[idx].needs_check {
+            self.run_check_for_index(idx)
+        }
+        return Some(idx)
+    }
+
+    fn flush_pending_checks(mut self) {
+        if self.shutdown_requested {
+            return
+        }
+        for i in 0..self.docs.len {
+            if self.docs[i].needs_check {
+                self.run_check_for_index(i)
+            }
+        }
+    }
+
+    fn handle_did_open(mut self, doc: JsonDoc, src: []u8, params_idx: int) {
+        td := doc.obj_get(src, params_idx, "textDocument") or { return }
+        uri_idx := doc.obj_get(src, td, "uri") or { return }
+        text_idx := doc.obj_get(src, td, "text") or { return }
+        uri := doc.node_string_bytes(src, uri_idx) or { return }
+        text := doc.node_string_bytes(src, text_idx) or { return }
+        path := uri_to_path(uri) or { return }
+
+        self.upsert_doc(own uri, own path, own text)
+    }
+
+    fn handle_did_change(mut self, doc: JsonDoc, src: []u8, params_idx: int) {
+        td := doc.obj_get(src, params_idx, "textDocument") or { return }
+        uri_idx := doc.obj_get(src, td, "uri") or { return }
+        uri := doc.node_string_bytes(src, uri_idx) or { return }
+        changes_idx := doc.obj_get(src, params_idx, "contentChanges") or { return }
+        last_change := doc.arr_last(changes_idx) or { return }
+        text_idx := doc.obj_get(src, last_change, "text") or { return }
+        text := doc.node_string_bytes(src, text_idx) or { return }
+
+        path := switch self.find_doc(uri) {
+            case Some(idx): bytes_clone(self.docs[idx].path)
+            case None: uri_to_path(uri) or { return }
+        }
+
+        self.upsert_doc(own uri, own path, own text)
+    }
+
+    fn handle_did_close(mut self, doc: JsonDoc, src: []u8, params_idx: int) {
+        td := doc.obj_get(src, params_idx, "textDocument") or { return }
+        uri_idx := doc.obj_get(src, td, "uri") or { return }
+        uri := doc.node_string_bytes(src, uri_idx) or { return }
+        self.remove_doc(uri)
+        empty := [..]LspDiag{}
+        self.publish_diagnostics(uri, empty)
+    }
+
+    fn handle_formatting(self, doc: JsonDoc, src: []u8, id_raw: []u8, params_idx: int) {
+        td := doc.obj_get(src, params_idx, "textDocument") or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        uri_idx := doc.obj_get(src, td, "uri") or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        uri := doc.node_string_bytes(src, uri_idx) or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        idx := self.find_doc(uri) or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        switch format_document(self.proto_bin, self.docs[idx].text) {
+            case Ok(Some(formatted)):
+                end := text_end_pos(self.docs[idx].text)
+                mut out := [..]u8{}
+                buf_push_bytes(mut out, `[{"range":{"start":{"line":0,"character":0},"end":{"line":`)
+                buf_push_int(mut out, end.line)
+                buf_push_bytes(mut out, `,"character":`)
+                buf_push_int(mut out, end.character)
+                buf_push_bytes(mut out, `}},"newText":`)
+                json_push_str(mut out, formatted)
+                buf_push_bytes(mut out, `}]`)
+                self.send_result(id_raw, out)
+            case Ok(None):
+                self.send_result(id_raw, "[]")
+            case Err(FormatError.BytesToString):
+                _ := io.stderr().write("proto-lsp: invalid UTF-8; skipping format\n")
+                self.send_result(id_raw, "[]")
+            case Err(FormatError.Signaled(sig)):
+                _ := io.stderr().write("proto-lsp: `proto fmt --stdin` killed by signal {sig}\n")
+                self.send_result(id_raw, "[]")
+            case Err(FormatError.Proc(perr)):
+                _ := io.stderr().write("proto-lsp: failed to run `proto fmt --stdin`: {proc_error_desc(perr)}\n")
+                self.send_result(id_raw, "[]")
+        }
+    }
+
+    fn handle_document_symbol(mut self, doc: JsonDoc, src: []u8, id_raw: []u8, params_idx: int) {
+        td := doc.obj_get(src, params_idx, "textDocument") or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        uri_idx := doc.obj_get(src, td, "uri") or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        uri := doc.node_string_bytes(src, uri_idx) or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        idx := self.ensure_doc_checked(uri) or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        mut out := [..]u8{}
+        out.push('[')
+        for i in 0..self.docs[idx].symbols.len {
+            if i > 0 {
+                out.push(',')
+            }
+            with s := self.docs[idx].symbols[i] {
+                buf_push_bytes(mut out, `{"name":`)
+                json_push_str(mut out, s.name)
+                buf_push_bytes(mut out, `,"kind":`)
+                buf_push_int(mut out, s.kind)
+                buf_push_bytes(mut out, `,"range":{"start":{"line":`)
+                buf_push_int(mut out, s.start_line)
+                buf_push_bytes(mut out, `,"character":`)
+                buf_push_int(mut out, s.start_char)
+                buf_push_bytes(mut out, `},"end":{"line":`)
+                buf_push_int(mut out, s.end_line)
+                buf_push_bytes(mut out, `,"character":`)
+                buf_push_int(mut out, s.end_char)
+                buf_push_bytes(mut out, `}},"selectionRange":{"start":{"line":`)
+                buf_push_int(mut out, s.start_line)
+                buf_push_bytes(mut out, `,"character":`)
+                buf_push_int(mut out, s.start_char)
+                buf_push_bytes(mut out, `},"end":{"line":`)
+                buf_push_int(mut out, s.start_line)
+                buf_push_bytes(mut out, `,"character":`)
+                buf_push_int(mut out, s.sel_end_char)
+                buf_push_bytes(mut out, `}}}`)
+            }
+        }
+        out.push(']')
+        self.send_result(id_raw, out)
+    }
+
+    fn handle_code_action(mut self, doc: JsonDoc, src: []u8, id_raw: []u8, params_idx: int) {
+        if !code_action_wants_quickfix(doc, src, params_idx) {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        td := doc.obj_get(src, params_idx, "textDocument") or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        uri_idx := doc.obj_get(src, td, "uri") or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        uri := doc.node_string_bytes(src, uri_idx) or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        range_idx := doc.obj_get(src, params_idx, "range") or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        start_idx := doc.obj_get(src, range_idx, "start") or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        end_idx := doc.obj_get(src, range_idx, "end") or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        rsl := switch doc.obj_get(src, start_idx, "line") {
+            case Some(i): doc.node_int(src, i) or 0
+            case None: 0
+        }
+        rsc := switch doc.obj_get(src, start_idx, "character") {
+            case Some(i): doc.node_int(src, i) or 0
+            case None: 0
+        }
+        rel := switch doc.obj_get(src, end_idx, "line") {
+            case Some(i): doc.node_int(src, i) or rsl
+            case None: rsl
+        }
+        rec := switch doc.obj_get(src, end_idx, "character") {
+            case Some(i): doc.node_int(src, i) or rsc
+            case None: rsc
+        }
+
+        idx := self.ensure_doc_checked(uri) or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        mut out := [..]u8{}
+        out.push('[')
+        mut emitted := 0
+        for i in 0..self.docs[idx].fixes.len {
+            with fx := self.docs[idx].fixes[i] {
+                if ranges_overlap(
+                    fx.diag_start_line,
+                    fx.diag_start_char,
+                    fx.diag_end_line,
+                    fx.diag_end_char,
+                    rsl,
+                    rsc,
+                    rel,
+                    rec,
+                ) {
+                    if emitted > 0 {
+                        out.push(',')
+                    }
+                    emitted += 1
+                    buf_push_bytes(mut out, `{"title":`)
+                    json_push_str(mut out, fx.title)
+                    buf_push_bytes(mut out, `,"kind":"quickfix","edit":{"changes":{`)
+                    json_push_str(mut out, fx.target_uri)
+                    buf_push_bytes(mut out, `:[{"range":{"start":{"line":`)
+                    buf_push_int(mut out, fx.edit_start_line)
+                    buf_push_bytes(mut out, `,"character":`)
+                    buf_push_int(mut out, fx.edit_start_char)
+                    buf_push_bytes(mut out, `},"end":{"line":`)
+                    buf_push_int(mut out, fx.edit_end_line)
+                    buf_push_bytes(mut out, `,"character":`)
+                    buf_push_int(mut out, fx.edit_end_char)
+                    buf_push_bytes(mut out, `}},"newText":`)
+                    json_push_str(mut out, fx.new_text)
+                    buf_push_bytes(mut out, `}]}}}`)
+                }
+            }
+        }
+        out.push(']')
+        self.send_result(id_raw, out)
+    }
+
+    fn handle_hover(mut self, doc: JsonDoc, src: []u8, id_raw: []u8, params_idx: int) {
+        td := doc.obj_get(src, params_idx, "textDocument") or {
+            self.send_result(id_raw, "null")
+            return
+        }
+        uri_idx := doc.obj_get(src, td, "uri") or {
+            self.send_result(id_raw, "null")
+            return
+        }
+        uri := doc.node_string_bytes(src, uri_idx) or {
+            self.send_result(id_raw, "null")
+            return
+        }
+        pos_idx := doc.obj_get(src, params_idx, "position") or {
+            self.send_result(id_raw, "null")
+            return
+        }
+        pos_line := switch doc.obj_get(src, pos_idx, "line") {
+            case Some(i): doc.node_int(src, i) or 0
+            case None: 0
+        }
+        pos_char := switch doc.obj_get(src, pos_idx, "character") {
+            case Some(i): doc.node_int(src, i) or 0
+            case None: 0
+        }
+        idx := self.ensure_doc_checked(uri) or {
+            self.send_result(id_raw, "null")
+            return
+        }
+
+        mut md := [..]u8{}
+
+        // 1. Check hover: match the check(s) on `pos_line` closest to `pos_char` at or left of cursor.
+        mut best_col := -1
+        for i in 0..self.docs[idx].checks.len {
+            with c := self.docs[idx].checks[i] {
+                if c.line == pos_line && c.character <= pos_char && c.character > best_col {
+                    best_col = c.character
+                }
+            }
+        }
+        if best_col >= 0 {
+            for i in 0..self.docs[idx].checks.len {
+                with c := self.docs[idx].checks[i] {
+                    if c.line == pos_line && c.character == best_col {
+                        append_check_hover(mut md, c)
+                    }
+                }
+            }
+        }
+
+        // 2. Outline hover: look up identifier under cursor (with optional `recv.` prefix).
+        with open_doc := self.docs[idx] {
+            byte_off := line_utf16_to_byte_offset(open_doc.text, pos_line, pos_char)
+            mut ws := byte_off
+            mut we := byte_off
+            for ws > 0 && is_ident_byte(open_doc.text[ws - 1]) {
+                ws -= 1
+            }
+            for we < open_doc.text.len && is_ident_byte(open_doc.text[we]) {
+                we += 1
+            }
+            if we > ws {
+                word := open_doc.text[ws..we]
+                after_dot := ws > 0 && open_doc.text[ws - 1] == '.'
+                mut recv_s := ws
+                mut recv_e := ws
+                if after_dot {
+                    recv_e = ws - 1
+                    recv_s = recv_e
+                    for recv_s > 0 && is_ident_byte(open_doc.text[recv_s - 1]) {
+                        recv_s -= 1
+                    }
+                }
+
+                if after_dot {
+                    mut matched_exact := false
+                    if recv_e > recv_s {
+                        recv := open_doc.text[recv_s..recv_e]
+                        mut full_name := [..]u8{}
+                        buf_push_bytes(mut full_name, recv)
+                        full_name.push('.')
+                        buf_push_bytes(mut full_name, word)
+                        for i in 0..open_doc.outline.len {
+                            with item := open_doc.outline[i] {
+                                if bytes_eq(item.kind, "method") && bytes_eq(item.name, full_name) {
+                                    append_outline_hover(mut md, item)
+                                    matched_exact = true
+                                }
+                            }
+                        }
+                    }
+                    if !matched_exact {
+                        for i in 0..open_doc.outline.len {
+                            with item := open_doc.outline[i] {
+                                if bytes_eq(item.kind, "method") {
+                                    dot := find_dot(item.name)
+                                    if dot >= 0 {
+                                        meth := item.name[dot + 1..item.name.len]
+                                        if bytes_eq(meth, word) {
+                                            append_outline_hover(mut md, item)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for i in 0..open_doc.outline.len {
+                        with item := open_doc.outline[i] {
+                            if bytes_eq(item.kind, "test") {
+                                continue
+                            }
+                            if bytes_eq(item.name, word) {
+                                append_outline_hover(mut md, item)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if md.len == 0 {
+            self.send_result(id_raw, "null")
+            return
+        }
+        mut out := [..]u8{}
+        buf_push_bytes(mut out, `{"contents":{"kind":"markdown","value":`)
+        json_push_str(mut out, md)
+        buf_push_bytes(mut out, `}}`)
+        self.send_result(id_raw, out)
+    }
+
+    fn handle_completion(mut self, doc: JsonDoc, src: []u8, id_raw: []u8, params_idx: int) {
+        td := doc.obj_get(src, params_idx, "textDocument") or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        uri_idx := doc.obj_get(src, td, "uri") or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        uri := doc.node_string_bytes(src, uri_idx) or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        pos_idx := doc.obj_get(src, params_idx, "position") or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        pos_line := switch doc.obj_get(src, pos_idx, "line") {
+            case Some(i): doc.node_int(src, i) or 0
+            case None: 0
+        }
+        pos_char := switch doc.obj_get(src, pos_idx, "character") {
+            case Some(i): doc.node_int(src, i) or 0
+            case None: 0
+        }
+        idx := self.find_doc(uri) or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        line_1 := pos_line + 1
+        col_1 := utf16_char_to_utf8_col(self.docs[idx].text, pos_line, pos_char)
+        switch complete_document(self.proto_bin, self.docs[idx].path, self.docs[idx].text, line_1, col_1) {
+            case Ok(items):
+                mut out := [..]u8{}
+                out.push('[')
+                for i in 0..items.len {
+                    with item := items[i] {
+                        push_completion_item(mut out, i, item.label, item.kind, item.detail, item.sort_text)
+                    }
+                }
+                out.push(']')
+                self.send_result(id_raw, out)
+            case Err(_):
+                self.send_result(id_raw, "[]")
+        }
+    }
+
+    fn dispatch(mut self, src: []u8) -> DispatchAction {
+        doc := json_parse(src) or _ {
+            self.send_error("null", -32700, "parse error")
+            return DispatchAction.Continue
+        }
+        if doc.nodes.len == 0 || doc.nodes[0].kind != JsonKind.Object {
+            self.send_error("null", -32600, "invalid request")
+            return DispatchAction.Continue
+        }
+
+        id_opt := doc.obj_get(src, 0, "id")
+        method_idx := doc.obj_get(src, 0, "method") or {
+            // Do not reply to messages without a method (e.g. client responses).
+            return DispatchAction.Continue
+        }
+
+        if doc.node_string_eq(src, method_idx, "exit") {
+            code := if self.shutdown_requested then 0 else 1
+            return DispatchAction.Exit(code)
+        }
+
+        if self.shutdown_requested {
+            switch id_opt {
+                case Some(id_i):
+                    self.send_error(doc.node_json_token(src, id_i), -32600, "server is shutting down")
+                case None:
+            }
+            return DispatchAction.Continue
+        }
+
+        if !self.initialized {
+            if doc.node_string_eq(src, method_idx, "initialize") {
+                switch doc.obj_get(src, 0, "params") {
+                    case Some(p_idx):
+                        switch doc.obj_get(src, p_idx, "initializationOptions") {
+                            case Some(opts_idx):
+                                switch doc.obj_get(src, opts_idx, "protoPath") {
+                                    case Some(pp_idx):
+                                        switch doc.node_string_bytes(src, pp_idx) {
+                                            case Some(pp):
+                                                if pp.len > 0 {
+                                                    self.proto_bin = pp
+                                                }
+                                            case None:
+                                        }
+                                    case None:
+                                }
+                            case None:
+                        }
+                    case None:
+                }
+                self.initialized = true
+                switch id_opt {
+                    case Some(id_i):
+                        self.send_result(
+                            doc.node_json_token(src, id_i),
+                            `{"capabilities":{"textDocumentSync":{"openClose":true,"change":1},"documentFormattingProvider":true,"documentSymbolProvider":true,"codeActionProvider":{"codeActionKinds":["quickfix"]},"hoverProvider":true,"completionProvider":{"triggerCharacters":["."]}},"serverInfo":{"name":"proto-lsp","version":"0.1.0"}}`,
+                        )
+                    case None:
+                }
+                return DispatchAction.Continue
+            }
+            switch id_opt {
+                case Some(id_i):
+                    self.send_error(doc.node_json_token(src, id_i), -32002, "server not initialized")
+                case None:
+            }
+            return DispatchAction.Continue
+        }
+
+        if doc.node_string_eq(src, method_idx, "initialize") {
+            switch id_opt {
+                case Some(id_i):
+                    self.send_error(doc.node_json_token(src, id_i), -32600, "already initialized")
+                case None:
+            }
+            return DispatchAction.Continue
+        }
+
+        if doc.node_string_eq(src, method_idx, "initialized") {
+            return DispatchAction.Continue
+        }
+
+        if doc.node_string_eq(src, method_idx, "shutdown") {
+            self.shutdown_requested = true
+            switch id_opt {
+                case Some(id_i):
+                    self.send_result(doc.node_json_token(src, id_i), "null")
+                case None:
+            }
+            return DispatchAction.Continue
+        }
+
+        if doc.node_string_eq(src, method_idx, "textDocument/didOpen") {
+            switch doc.obj_get(src, 0, "params") {
+                case Some(p_idx): self.handle_did_open(doc, src, p_idx)
+                case None:
+            }
+            return DispatchAction.Continue
+        }
+
+        if doc.node_string_eq(src, method_idx, "textDocument/didChange") {
+            switch doc.obj_get(src, 0, "params") {
+                case Some(p_idx): self.handle_did_change(doc, src, p_idx)
+                case None:
+            }
+            return DispatchAction.Continue
+        }
+
+        if doc.node_string_eq(src, method_idx, "textDocument/didClose") {
+            switch doc.obj_get(src, 0, "params") {
+                case Some(p_idx): self.handle_did_close(doc, src, p_idx)
+                case None:
+            }
+            return DispatchAction.Continue
+        }
+
+        if doc.node_string_eq(src, method_idx, "textDocument/formatting") {
+            switch id_opt {
+                case Some(id_i):
+                    id_raw := doc.node_json_token(src, id_i)
+                    switch doc.obj_get(src, 0, "params") {
+                        case Some(p_idx): self.handle_formatting(doc, src, id_raw, p_idx)
+                        case None: self.send_result(id_raw, "[]")
+                    }
+                case None:
+            }
+            return DispatchAction.Continue
+        }
+
+        if doc.node_string_eq(src, method_idx, "textDocument/documentSymbol") {
+            switch id_opt {
+                case Some(id_i):
+                    id_raw := doc.node_json_token(src, id_i)
+                    switch doc.obj_get(src, 0, "params") {
+                        case Some(p_idx): self.handle_document_symbol(doc, src, id_raw, p_idx)
+                        case None: self.send_result(id_raw, "[]")
+                    }
+                case None:
+            }
+            return DispatchAction.Continue
+        }
+
+        if doc.node_string_eq(src, method_idx, "textDocument/codeAction") {
+            switch id_opt {
+                case Some(id_i):
+                    id_raw := doc.node_json_token(src, id_i)
+                    switch doc.obj_get(src, 0, "params") {
+                        case Some(p_idx): self.handle_code_action(doc, src, id_raw, p_idx)
+                        case None: self.send_result(id_raw, "[]")
+                    }
+                case None:
+            }
+            return DispatchAction.Continue
+        }
+
+        if doc.node_string_eq(src, method_idx, "textDocument/hover") {
+            switch id_opt {
+                case Some(id_i):
+                    id_raw := doc.node_json_token(src, id_i)
+                    switch doc.obj_get(src, 0, "params") {
+                        case Some(p_idx): self.handle_hover(doc, src, id_raw, p_idx)
+                        case None: self.send_result(id_raw, "null")
+                    }
+                case None:
+            }
+            return DispatchAction.Continue
+        }
+
+        if doc.node_string_eq(src, method_idx, "textDocument/completion") {
+            switch id_opt {
+                case Some(id_i):
+                    id_raw := doc.node_json_token(src, id_i)
+                    switch doc.obj_get(src, 0, "params") {
+                        case Some(p_idx): self.handle_completion(doc, src, id_raw, p_idx)
+                        case None: self.send_result(id_raw, "[]")
+                    }
+                case None:
+            }
+            return DispatchAction.Continue
+        }
+
+        // Unknown request -> MethodNotFound; unknown notification -> ignore.
+        switch id_opt {
+            case Some(id_i):
+                self.send_error(doc.node_json_token(src, id_i), -32601, "method not found")
+            case None:
+        }
+        return DispatchAction.Continue
+    }
+}
+
+fn main() -> int {
+    mut reader := FrameReader.new(own io.stdin())
+    mut server := Server.new(own io.stdout())
+
+    for {
+        msg_opt := reader.read_message() or _ {
+            return if server.shutdown_requested then 0 else 1
+        }
+        switch msg_opt {
+            case None:
+                return if server.shutdown_requested then 0 else 1
+            case Some(body):
+                switch server.dispatch(body) {
+                    case DispatchAction.Continue:
+                    case DispatchAction.Exit(code):
+                        return code
+                }
+        }
+
+        // Drain any additional complete messages already buffered in FrameReader
+        // so stale didChange checks for the same URI are skipped.
+        for {
+            next_opt := reader.try_read_buffered_message() or _ {
+                return if server.shutdown_requested then 0 else 1
+            }
+            switch next_opt {
+                case None:
+                    break
+                case Some(next_body):
+                    switch server.dispatch(next_body) {
+                        case DispatchAction.Continue:
+                        case DispatchAction.Exit(code):
+                            return code
+                    }
+            }
+        }
+
+        server.flush_pending_checks()
+    }
+}

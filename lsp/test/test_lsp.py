@@ -238,6 +238,7 @@ def test_full_lifecycle_and_diagnostics(lsp_bin: Path, tmp_dir: Path) -> None:
         assert caps["documentSymbolProvider"] is True, f"missing documentSymbol cap: {caps}"
         assert caps["codeActionProvider"] == {"codeActionKinds": ["quickfix"]}, f"bad codeAction cap: {caps}"
         assert caps["hoverProvider"] is True, f"missing hover cap: {caps}"
+        assert caps["definitionProvider"] is True, f"missing definition cap: {caps}"
         assert caps["completionProvider"] == {"triggerCharacters": ["."]}, f"bad completion cap: {caps}"
 
         # 3. Initialized notification + unknown notification + methodless response message
@@ -1640,6 +1641,201 @@ def test_check_failure_reporting(lsp_bin: Path, tmp_dir: Path) -> None:
     )
 
 
+def utf16_col_of(source: str, line_0: int, needle: str) -> tuple[int, int]:
+    """Return (start_utf16, end_utf16) of `needle` on 0-based `line_0`."""
+    line = source.splitlines()[line_0]
+    idx = line.index(needle)
+    start_u16 = len(line[:idx].encode("utf-16-le")) // 2
+    end_u16 = len(line[: idx + len(needle)].encode("utf-16-le")) // 2
+    return start_u16, end_u16
+
+
+def test_definition(lsp_bin: Path, tmp_dir: Path) -> None:
+    pkg_dir = tmp_dir / "defpkg"
+    (pkg_dir / "src").mkdir(parents=True, exist_ok=True)
+    (pkg_dir / "package.toml").write_text(
+        '[package]\nname = "defpkg"\nversion = "0.1.0"\n',
+        encoding="utf-8",
+    )
+    helper_path = pkg_dir / "src" / "helper.pk"
+    helper_src = (
+        '/* café 😀 */ fn remote_add(tag: string, x: int) -> int {\n'
+        "    return tag.len + x\n"
+        "}\n"
+    )
+    helper_path.write_text(helper_src, encoding="utf-8")
+
+    main_path = pkg_dir / "src" / "main.pk"
+    main_src = (
+        "use std.fs\n"                                                  # line 0
+        "\n"                                                            # line 1
+        "fn main() {\n"                                                 # line 2
+        '    /* café 😀 */ local_val := 41\n'                           # line 3
+        '    sum := remote_add("café 😀", local_val)\n'                 # line 4
+        '    if "café 😀".len > 0 { _ := remote_add("ok", sum) }\n'     # line 5
+        '    if "café 😀".len > 0 { _ := fs.read("café 😀") }\n'        # line 6
+        "}\n"                                                           # line 7
+    )
+    main_path.write_text(main_src, encoding="utf-8")
+    main_uri = path_to_uri(main_path)
+
+    proc = subprocess.Popen(
+        [str(lsp_bin)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        bufsize=0,
+    )
+    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+    try:
+        proc.stdin.write(
+            encode_frame(
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {}}}
+            )
+            + encode_frame({"jsonrpc": "2.0", "method": "initialized", "params": {}})
+        )
+        proc.stdin.flush()
+        init_reply = read_frame(proc.stdout)
+        assert init_reply["id"] == 1
+        assert init_reply["result"]["capabilities"]["definitionProvider"] is True
+
+        proc.stdin.write(
+            encode_frame(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/didOpen",
+                    "params": {
+                        "textDocument": {
+                            "uri": main_uri,
+                            "languageId": "proto",
+                            "version": 1,
+                            "text": main_src,
+                        }
+                    },
+                }
+            )
+        )
+        proc.stdin.flush()
+        diag = read_frame(proc.stdout)
+        assert diag["params"]["diagnostics"] == [], f"unexpected defpkg diagnostics: {diag}"
+
+        def request_def(req_id: int, uri: str, line: int, ch: int):
+            proc.stdin.write(
+                encode_frame(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "method": "textDocument/definition",
+                        "params": {
+                            "textDocument": {"uri": uri},
+                            "position": {"line": line, "character": ch},
+                        },
+                    }
+                )
+            )
+            proc.stdin.flush()
+            reply = read_frame(proc.stdout)
+            assert reply["id"] == req_id, f"unexpected definition reply id: {reply}"
+            return reply["result"]
+
+        # 1. Local variable on a line containing non-ASCII text (2-byte UTF-8 + 4-byte emoji),
+        #    whose declaration is also after non-ASCII text on line 3.
+        use_local_s, _ = utf16_col_of(main_src, 4, "local_val")
+        def_local_s, def_local_e = utf16_col_of(main_src, 3, "local_val")
+        local_loc = request_def(2, main_uri, 4, use_local_s + 2)
+        assert local_loc == {
+            "uri": main_uri,
+            "range": {
+                "start": {"line": 3, "character": def_local_s},
+                "end": {"line": 3, "character": def_local_e},
+            },
+        }, f"bad local definition: {local_loc}"
+
+        # 2. Function in another file, queried after non-ASCII text on line 5,
+        #    and declared after non-ASCII text on helper.pk line 0.
+        use_remote_s, _ = utf16_col_of(main_src, 5, "remote_add")
+        def_remote_s, def_remote_e = utf16_col_of(helper_src, 0, "remote_add")
+        remote_loc = request_def(3, main_uri, 5, use_remote_s + 3)
+        assert remote_loc is not None, "expected cross-file function definition"
+        remote_file = Path(urllib.parse.unquote(remote_loc["uri"].removeprefix("file://")))
+        assert remote_file.resolve() == helper_path.resolve(), (
+            f"expected helper.pk URI, got {remote_loc}"
+        )
+        assert remote_loc["range"] == {
+            "start": {"line": 0, "character": def_remote_s},
+            "end": {"line": 0, "character": def_remote_e},
+        }, f"bad cross-file range (UTF-16 check): {remote_loc}"
+
+        # 3. Std member (`fs.read`) queried after non-ASCII text on line 6.
+        use_read_s, _ = utf16_col_of(main_src, 6, "read")
+        std_loc = request_def(4, main_uri, 6, use_read_s + 1)
+        assert std_loc is not None, "expected std member definition"
+        std_file = Path(urllib.parse.unquote(std_loc["uri"].removeprefix("file://")))
+        assert std_file.is_file(), f"std definition file missing: {std_loc}"
+        assert std_file.as_posix().endswith("std/fs/fs.pk"), f"unexpected std file: {std_loc}"
+        std_text = std_file.read_text(encoding="utf-8")
+        std_line_0 = std_loc["range"]["start"]["line"]
+        std_s, std_e = utf16_col_of(std_text, std_line_0, "read")
+        assert std_loc["range"] == {
+            "start": {"line": std_line_0, "character": std_s},
+            "end": {"line": std_line_0, "character": std_e},
+        }, f"bad std definition range: {std_loc}"
+
+        # 4. Null positions (keyword, literal, whitespace, unknown doc).
+        kw_s, _ = utf16_col_of(main_src, 5, "if")
+        assert request_def(5, main_uri, 5, kw_s) is None
+        lit_s, _ = utf16_col_of(main_src, 3, "41")
+        assert request_def(6, main_uri, 3, lit_s) is None
+        assert request_def(7, main_uri, 1, 0) is None
+        assert request_def(8, path_to_uri(pkg_dir / "src" / "missing.pk"), 0, 0) is None
+
+        # 5. Unsaved buffer edit via didChange (not written to disk) resolves via --stdin.
+        unsaved_src = main_src.replace(
+            '    /* café 😀 */ local_val := 41\n',
+            '    /* café 😀 */ unsaved_local := 41\n    local_val := unsaved_local\n',
+        )
+        proc.stdin.write(
+            encode_frame(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/didChange",
+                    "params": {
+                        "textDocument": {"uri": main_uri, "version": 2},
+                        "contentChanges": [{"text": unsaved_src}],
+                    },
+                }
+            )
+        )
+        proc.stdin.flush()
+        diag2 = read_frame(proc.stdout)
+        assert diag2["params"]["diagnostics"] == [], f"unexpected unsaved diagnostics: {diag2}"
+
+        use_u_s, _ = utf16_col_of(unsaved_src, 4, "unsaved_local")
+        def_u_s, def_u_e = utf16_col_of(unsaved_src, 3, "unsaved_local")
+        unsaved_loc = request_def(9, main_uri, 4, use_u_s + 2)
+        assert unsaved_loc == {
+            "uri": main_uri,
+            "range": {
+                "start": {"line": 3, "character": def_u_s},
+                "end": {"line": 3, "character": def_u_e},
+            },
+        }, f"bad unsaved definition: {unsaved_loc}"
+
+        proc.stdin.write(
+            encode_frame({"jsonrpc": "2.0", "id": 99, "method": "shutdown"})
+            + encode_frame({"jsonrpc": "2.0", "method": "exit"})
+        )
+        proc.stdin.flush()
+        shut = read_frame(proc.stdout)
+        assert shut["id"] == 99 and shut["result"] is None
+        rc = proc.wait(timeout=5)
+        assert rc == 0, f"expected clean exit 0, got {rc}"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+
 def test_exit_without_shutdown(lsp_bin: Path) -> None:
     proc = subprocess.Popen(
         [str(lsp_bin)],
@@ -1686,6 +1882,9 @@ def main() -> int:
 
         print("Running Step 3 tests (hover on checks, completion and hover from outline) ...")
         test_step3_hover_and_completion(lsp_bin, tmp_dir)
+
+        print("Running definition tests (local, cross-file, std, null, UTF-16) ...")
+        test_definition(lsp_bin, tmp_dir)
 
         print("Running initializationOptions.protoPath test ...")
         test_custom_proto_path(lsp_bin, tmp_dir)

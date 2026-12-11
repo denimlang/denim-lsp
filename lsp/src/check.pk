@@ -72,6 +72,14 @@ struct LspCompItem {
     sort_text: [..]u8
 }
 
+struct DefLocation {
+    file: [..]u8
+    line_1: int
+    col_1: int
+    end_line_1: int
+    end_col_1: int
+}
+
 struct CheckResult {
     diags: [..]LspDiag
     fixes: [..]LspFix
@@ -1001,4 +1009,104 @@ fn complete_document(
         cur = next
     }
     return Ok(own items)
+}
+
+fn has_macos_private_prefix(full: []u8, short: []u8) -> bool {
+    prefix := "/private"
+    if full.len != prefix.len + short.len {
+        return false
+    }
+    if !bytes_starts_with(full, prefix) {
+        return false
+    }
+    if !bytes_starts_with(short, "/var/") && !bytes_starts_with(short, "/tmp/") && !bytes_starts_with(short, "/etc/") {
+        return false
+    }
+    return bytes_eq(full[prefix.len..full.len], short)
+}
+
+fn paths_same_file(a: []u8, b: []u8) -> bool {
+    if bytes_eq(a, b) {
+        return true
+    }
+    return has_macos_private_prefix(a, b) || has_macos_private_prefix(b, a)
+}
+
+fn definition_document(
+    proto_bin_bytes: []u8
+    path_bytes: []u8
+    text_bytes: []u8
+    line_1: int
+    col_1: int
+) -> Result[Option[DefLocation], CheckError] {
+    proto_bin_str := proto_bin_bytes.utf8() or _ {
+        return Err(CheckError.BytesToString)
+    }
+    path_str := path_bytes.utf8() or _ {
+        return Err(CheckError.BytesToString)
+    }
+    text_str := text_bytes.utf8() or _ {
+        return Err(CheckError.BytesToString)
+    }
+    pos_arg := "{line_1}:{col_1}"
+    out := proc.run(proc.Cmd{
+        bin: proto_bin_str,
+        args: list("check", "--json", "--definition", own pos_arg, "--stdin", own path_str),
+        dir: None,
+        input: text_str,
+    }) or e {
+        return Err(CheckError.Proc(e))
+    }
+    if out.stdout.len == 0 {
+        return Err(CheckError.EmptyStdout(out.exit, out.stderr))
+    }
+    doc := json_parse(out.stdout) or e {
+        pos := json_error_pos(e)
+        lc := byte_offset_to_line_col_1based(out.stdout, pos)
+        return Err(CheckError.BadJson(e, lc.line, lc.character, pos, out.stderr))
+    }
+    if doc.nodes.len == 0 || doc.nodes[0].kind != JsonKind.Object {
+        return Err(CheckError.BadShape("root value is not an object", out.stderr))
+    }
+    def_idx := doc.obj_get(out.stdout, 0, "definition") or {
+        return Err(CheckError.BadShape("missing `definition` field", out.stderr))
+    }
+    if doc.nodes[def_idx].kind == JsonKind.Null {
+        return Ok(None)
+    }
+    if doc.nodes[def_idx].kind != JsonKind.Object {
+        return Err(CheckError.BadShape("`definition` is not an object or null", out.stderr))
+    }
+    file_idx := doc.obj_get(out.stdout, def_idx, "file") or {
+        return Ok(None)
+    }
+    file := doc.node_string_bytes(out.stdout, file_idx) or {
+        return Ok(None)
+    }
+    if file.len == 0 {
+        return Ok(None)
+    }
+    res_line_1 := switch doc.obj_get(out.stdout, def_idx, "line") {
+        case Some(l_idx): doc.node_int(out.stdout, l_idx) or 1
+        case None: 1
+    }
+    res_col_1 := switch doc.obj_get(out.stdout, def_idx, "col") {
+        case Some(c_idx): doc.node_int(out.stdout, c_idx) or 1
+        case None: 1
+    }
+    res_end_line_1 := switch doc.obj_get(out.stdout, def_idx, "end_line") {
+        case Some(el_idx): doc.node_int(out.stdout, el_idx) or res_line_1
+        case None: res_line_1
+    }
+    res_end_col_1 := switch doc.obj_get(out.stdout, def_idx, "end_col") {
+        case Some(ec_idx): doc.node_int(out.stdout, ec_idx) or res_col_1
+        case None: res_col_1
+    }
+    return Ok(Some(DefLocation{
+        file: file,
+        line_1: res_line_1,
+        col_1: res_col_1,
+        end_line_1: res_end_line_1,
+        end_col_1: res_end_col_1,
+    }))
 }

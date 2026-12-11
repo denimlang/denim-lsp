@@ -182,6 +182,15 @@ impl Server {
         return None
     }
 
+    fn find_doc_by_path(self, path: []u8) -> Option[int] {
+        for i in 0..self.docs.len {
+            if paths_same_file(self.docs[i].path, path) {
+                return Some(i)
+            }
+        }
+        return None
+    }
+
     fn upsert_doc(mut self, own uri: [..]u8, own path: [..]u8, own text: [..]u8) {
         switch self.find_doc(uri) {
             case Some(idx):
@@ -833,6 +842,96 @@ impl Server {
         }
     }
 
+    fn handle_definition(self, doc: JsonDoc, src: []u8, id_raw: []u8, params_idx: int) {
+        td := doc.obj_get(src, params_idx, "textDocument") or {
+            self.send_result(id_raw, "null")
+            return
+        }
+        uri_idx := doc.obj_get(src, td, "uri") or {
+            self.send_result(id_raw, "null")
+            return
+        }
+        uri := doc.node_string_bytes(src, uri_idx) or {
+            self.send_result(id_raw, "null")
+            return
+        }
+        pos_idx := doc.obj_get(src, params_idx, "position") or {
+            self.send_result(id_raw, "null")
+            return
+        }
+        pos_line := switch doc.obj_get(src, pos_idx, "line") {
+            case Some(i): doc.node_int(src, i) or -1
+            case None: -1
+        }
+        pos_char := switch doc.obj_get(src, pos_idx, "character") {
+            case Some(i): doc.node_int(src, i) or -1
+            case None: -1
+        }
+        if pos_line < 0 || pos_char < 0 {
+            self.send_result(id_raw, "null")
+            return
+        }
+        idx := self.find_doc(uri) or {
+            self.send_result(id_raw, "null")
+            return
+        }
+        line_1 := pos_line + 1
+        col_1 := utf16_char_to_utf8_col(self.docs[idx].text, pos_line, pos_char)
+        switch definition_document(self.proto_bin, self.docs[idx].path, self.docs[idx].text, line_1, col_1) {
+            case Ok(Some(loc)):
+                sl := if loc.line_1 > 0 then loc.line_1 - 1 else 0
+                mut el := if loc.end_line_1 > 0 then loc.end_line_1 - 1 else sl
+                mut sc := 0
+                mut ec := 0
+                mut target_uri := [..]u8{}
+                if paths_same_file(self.docs[idx].path, loc.file) {
+                    target_uri = bytes_clone(self.docs[idx].uri)
+                    sc = utf8_col_to_utf16(self.docs[idx].text, loc.line_1, loc.col_1)
+                    ec = utf8_col_to_utf16(self.docs[idx].text, loc.end_line_1, loc.end_col_1)
+                } else {
+                    switch self.find_doc_by_path(loc.file) {
+                        case Some(target_idx):
+                            target_uri = bytes_clone(self.docs[target_idx].uri)
+                            sc = utf8_col_to_utf16(self.docs[target_idx].text, loc.line_1, loc.col_1)
+                            ec = utf8_col_to_utf16(self.docs[target_idx].text, loc.end_line_1, loc.end_col_1)
+                        case None:
+                            target_uri = path_to_uri(loc.file)
+                            switch read_external_file(loc.file) {
+                                case Some(ext_text):
+                                    sc = utf8_col_to_utf16(ext_text, loc.line_1, loc.col_1)
+                                    ec = utf8_col_to_utf16(ext_text, loc.end_line_1, loc.end_col_1)
+                                case None:
+                                    sc = if loc.col_1 > 0 then loc.col_1 - 1 else 0
+                                    ec = if loc.end_col_1 > 0 then loc.end_col_1 - 1 else sc
+                            }
+                    }
+                }
+                if el < sl {
+                    el = sl
+                    ec = sc
+                } else if el == sl && ec < sc {
+                    ec = sc
+                }
+                mut out := [..]u8{}
+                buf_push_bytes(mut out, `{"uri":`)
+                json_push_str(mut out, target_uri)
+                buf_push_bytes(mut out, `,"range":{"start":{"line":`)
+                buf_push_int(mut out, sl)
+                buf_push_bytes(mut out, `,"character":`)
+                buf_push_int(mut out, sc)
+                buf_push_bytes(mut out, `},"end":{"line":`)
+                buf_push_int(mut out, el)
+                buf_push_bytes(mut out, `,"character":`)
+                buf_push_int(mut out, ec)
+                buf_push_bytes(mut out, `}}}`)
+                self.send_result(id_raw, out)
+            case Ok(None):
+                self.send_result(id_raw, "null")
+            case Err(_):
+                self.send_result(id_raw, "null")
+        }
+    }
+
     fn dispatch(mut self, src: []u8) -> DispatchAction {
         doc := json_parse(src) or _ {
             self.send_error("null", -32700, "parse error")
@@ -889,7 +988,7 @@ impl Server {
                     case Some(id_i):
                         self.send_result(
                             doc.node_json_token(src, id_i),
-                            `{"capabilities":{"textDocumentSync":{"openClose":true,"change":1},"documentFormattingProvider":true,"documentSymbolProvider":true,"codeActionProvider":{"codeActionKinds":["quickfix"]},"hoverProvider":true,"completionProvider":{"triggerCharacters":["."]}},"serverInfo":{"name":"proto-lsp","version":"0.1.0"}}`,
+                            `{"capabilities":{"textDocumentSync":{"openClose":true,"change":1},"documentFormattingProvider":true,"documentSymbolProvider":true,"codeActionProvider":{"codeActionKinds":["quickfix"]},"hoverProvider":true,"definitionProvider":true,"completionProvider":{"triggerCharacters":["."]}},"serverInfo":{"name":"proto-lsp","version":"0.1.0"}}`,
                         )
                     case None:
                 }
@@ -1009,6 +1108,19 @@ impl Server {
                     switch doc.obj_get(src, 0, "params") {
                         case Some(p_idx): self.handle_completion(doc, src, id_raw, p_idx)
                         case None: self.send_result(id_raw, "[]")
+                    }
+                case None:
+            }
+            return DispatchAction.Continue
+        }
+
+        if doc.node_string_eq(src, method_idx, "textDocument/definition") {
+            switch id_opt {
+                case Some(id_i):
+                    id_raw := doc.node_json_token(src, id_i)
+                    switch doc.obj_get(src, 0, "params") {
+                        case Some(p_idx): self.handle_definition(doc, src, id_raw, p_idx)
+                        case None: self.send_result(id_raw, "null")
                     }
                 case None:
             }

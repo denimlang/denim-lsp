@@ -243,24 +243,12 @@ impl FrameReader {
     }
 }
 
-fn write_all(stream: io.Stream, data: []u8) -> Result[void, io.Error] {
-    mut written := 0
-    for written < data.len {
-        n := stream.write(data[written..data.len])?
-        if n <= 0 {
-            return Err(io.Error.Closed)
-        }
-        written += n
-    }
-    return Ok()
-}
-
 fn write_message(stream: io.Stream, body: []u8) -> Result[void, io.Error] {
     mut hdr := [..]u8{}
     buf_push_bytes(mut hdr, "Content-Length: ")
     buf_push_int(mut hdr, body.len)
     buf_push_bytes(mut hdr, "\r\n\r\n")
-    write_all(stream, hdr)?
-    write_all(stream, body)?
+    stream.write_all(hdr)?
+    stream.write_all(body)?
     return Ok()
 }

@@ -19,7 +19,6 @@ struct OpenDoc {
     fixes: [..]LspFix
     symbols: [..]LspSymbol
     checks: [..]LspCheck
-    outline: [..]LspOutlineItem
 }
 
 enum DispatchAction {
@@ -44,15 +43,6 @@ fn ranges_overlap(
     s2l: int, s2c: int, e2l: int, e2c: int
 ) -> bool {
     return pos_le(s1l, s1c, e2l, e2c) && pos_le(s2l, s2c, e1l, e1c)
-}
-
-fn find_dot(bs: []u8) -> int {
-    for i in 0..bs.len {
-        if bs[i] == '.' {
-            return i
-        }
-    }
-    return -1
 }
 
 fn append_check_hover(mut md: [..]u8, chk: LspCheck) {
@@ -84,28 +74,34 @@ fn append_check_hover(mut md: [..]u8, chk: LspCheck) {
     }
 }
 
-fn append_outline_hover(mut md: [..]u8, item: LspOutlineItem) {
-    if md.len > 0 {
-        buf_push_bytes(mut md, "\n\n")
+fn append_sema_hover(mut md: [..]u8, info: HoverInfo) {
+    if info.code.len > 0 {
+        buf_push_bytes(mut md, "```proto\n")
+        buf_push_bytes(mut md, info.code)
+        buf_push_bytes(mut md, "\n```")
     }
-    buf_push_bytes(mut md, "```proto\n")
-    if item.signature.len > 0 {
-        buf_push_bytes(mut md, item.signature)
-    } else {
-        buf_push_bytes(mut md, item.kind)
-        md.push(' ')
-        buf_push_bytes(mut md, item.name)
+    if info.doc.len > 0 {
+        if md.len > 0 {
+            buf_push_bytes(mut md, "\n\n")
+        }
+        buf_push_bytes(mut md, info.doc)
     }
-    buf_push_bytes(mut md, "\n```\n\n")
-    buf_push_bytes(mut md, item.kind)
-    md.push(' ')
-    buf_push_bytes(mut md, item.name)
-    if item.file.len > 0 {
-        buf_push_bytes(mut md, " (")
-        buf_push_bytes(mut md, item.file)
-        md.push(':')
-        buf_push_int(mut md, item.line_1)
-        md.push(')')
+    if info.package.len > 0 {
+        if md.len > 0 {
+            buf_push_bytes(mut md, "\n\n")
+        }
+        buf_push_bytes(mut md, "· ")
+        buf_push_bytes(mut md, info.package)
+    }
+    if info.facts.len > 0 {
+        if md.len > 0 {
+            buf_push_bytes(mut md, "\n\n")
+        }
+        buf_push_bytes(mut md, "known")
+        for i in 0..info.facts.len {
+            md.push('\n')
+            buf_push_bytes(mut md, info.facts[i])
+        }
     }
 }
 
@@ -184,7 +180,7 @@ impl Server {
 
     fn find_doc_by_path(self, path: []u8) -> Option[int] {
         for i in 0..self.docs.len {
-            if paths_same_file(self.docs[i].path, path) {
+            if bytes_eq(self.docs[i].path, path) {
                 return Some(i)
             }
         }
@@ -209,7 +205,6 @@ impl Server {
                     fixes: [..]LspFix{},
                     symbols: [..]LspSymbol{},
                     checks: [..]LspCheck{},
-                    outline: [..]LspOutlineItem{},
                 }
                 self.docs.push(own doc)
         }
@@ -330,9 +325,6 @@ impl Server {
                 self.docs[idx].fixes = res.fixes
                 self.docs[idx].symbols = res.symbols
                 self.docs[idx].checks = res.checks
-                if res.outline.len > 0 || res.diags.len == 0 {
-                    self.docs[idx].outline = res.outline
-                }
                 self.publish_diagnostics(self.docs[idx].uri, res.diags)
             case Err(CheckError.BytesToString):
                 _ := io.stderr().write("proto-lsp: invalid UTF-8; skipping check\n")
@@ -680,12 +672,16 @@ impl Server {
             return
         }
         pos_line := switch doc.obj_get(src, pos_idx, "line") {
-            case Some(i): doc.node_int(src, i) or 0
-            case None: 0
+            case Some(i): doc.node_int(src, i) or -1
+            case None: -1
         }
         pos_char := switch doc.obj_get(src, pos_idx, "character") {
-            case Some(i): doc.node_int(src, i) or 0
-            case None: 0
+            case Some(i): doc.node_int(src, i) or -1
+            case None: -1
+        }
+        if pos_line < 0 || pos_char < 0 {
+            self.send_result(id_raw, "null")
+            return
         }
         idx := self.ensure_doc_checked(uri) or {
             self.send_result(id_raw, "null")
@@ -693,8 +689,36 @@ impl Server {
         }
 
         mut md := [..]u8{}
+        mut has_range := false
+        mut sl := 0
+        mut sc := 0
+        mut el := 0
+        mut ec := 0
 
-        // 1. Check hover: match the check(s) on `pos_line` closest to `pos_char` at or left of cursor.
+        // 1. Sema/prover hover from `proto check --json --hover`.
+        line_1 := pos_line + 1
+        col_1 := utf16_char_to_utf8_col(self.docs[idx].text, pos_line, pos_char)
+        switch hover_document(self.proto_bin, self.docs[idx].path, self.docs[idx].text, line_1, col_1) {
+            case Ok(Some(info)):
+                append_sema_hover(mut md, info)
+                if info.has_range {
+                    sl = if info.line_1 > 0 then info.line_1 - 1 else 0
+                    el = if info.end_line_1 > 0 then info.end_line_1 - 1 else sl
+                    sc = utf8_col_to_utf16(self.docs[idx].text, info.line_1, info.col_1)
+                    ec = utf8_col_to_utf16(self.docs[idx].text, info.end_line_1, info.end_col_1)
+                    if el < sl {
+                        el = sl
+                        ec = sc
+                    } else if el == sl && ec < sc {
+                        ec = sc
+                    }
+                    has_range = true
+                }
+            case Ok(None):
+            case Err(_):
+        }
+
+        // 2. Check hover from diagnostics, appended after sema hover.
         mut best_col := -1
         for i in 0..self.docs[idx].checks.len {
             with c := self.docs[idx].checks[i] {
@@ -713,77 +737,6 @@ impl Server {
             }
         }
 
-        // 2. Outline hover: look up identifier under cursor (with optional `recv.` prefix).
-        with open_doc := self.docs[idx] {
-            byte_off := line_utf16_to_byte_offset(open_doc.text, pos_line, pos_char)
-            mut ws := byte_off
-            mut we := byte_off
-            for ws > 0 && is_ident_byte(open_doc.text[ws - 1]) {
-                ws -= 1
-            }
-            for we < open_doc.text.len && is_ident_byte(open_doc.text[we]) {
-                we += 1
-            }
-            if we > ws {
-                word := open_doc.text[ws..we]
-                after_dot := ws > 0 && open_doc.text[ws - 1] == '.'
-                mut recv_s := ws
-                mut recv_e := ws
-                if after_dot {
-                    recv_e = ws - 1
-                    recv_s = recv_e
-                    for recv_s > 0 && is_ident_byte(open_doc.text[recv_s - 1]) {
-                        recv_s -= 1
-                    }
-                }
-
-                if after_dot {
-                    mut matched_exact := false
-                    if recv_e > recv_s {
-                        recv := open_doc.text[recv_s..recv_e]
-                        mut full_name := [..]u8{}
-                        buf_push_bytes(mut full_name, recv)
-                        full_name.push('.')
-                        buf_push_bytes(mut full_name, word)
-                        for i in 0..open_doc.outline.len {
-                            with item := open_doc.outline[i] {
-                                if bytes_eq(item.kind, "method") && bytes_eq(item.name, full_name) {
-                                    append_outline_hover(mut md, item)
-                                    matched_exact = true
-                                }
-                            }
-                        }
-                    }
-                    if !matched_exact {
-                        for i in 0..open_doc.outline.len {
-                            with item := open_doc.outline[i] {
-                                if bytes_eq(item.kind, "method") {
-                                    dot := find_dot(item.name)
-                                    if dot >= 0 {
-                                        meth := item.name[dot + 1..item.name.len]
-                                        if bytes_eq(meth, word) {
-                                            append_outline_hover(mut md, item)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    for i in 0..open_doc.outline.len {
-                        with item := open_doc.outline[i] {
-                            if bytes_eq(item.kind, "test") {
-                                continue
-                            }
-                            if bytes_eq(item.name, word) {
-                                append_outline_hover(mut md, item)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
         if md.len == 0 {
             self.send_result(id_raw, "null")
             return
@@ -791,7 +744,19 @@ impl Server {
         mut out := [..]u8{}
         buf_push_bytes(mut out, `{"contents":{"kind":"markdown","value":`)
         json_push_str(mut out, md)
-        buf_push_bytes(mut out, `}}`)
+        out.push('}')
+        if has_range {
+            buf_push_bytes(mut out, `,"range":{"start":{"line":`)
+            buf_push_int(mut out, sl)
+            buf_push_bytes(mut out, `,"character":`)
+            buf_push_int(mut out, sc)
+            buf_push_bytes(mut out, `},"end":{"line":`)
+            buf_push_int(mut out, el)
+            buf_push_bytes(mut out, `,"character":`)
+            buf_push_int(mut out, ec)
+            buf_push_bytes(mut out, `}}`)
+        }
+        out.push('}')
         self.send_result(id_raw, out)
     }
 
@@ -884,7 +849,7 @@ impl Server {
                 mut sc := 0
                 mut ec := 0
                 mut target_uri := [..]u8{}
-                if paths_same_file(self.docs[idx].path, loc.file) {
+                if bytes_eq(self.docs[idx].path, loc.file) {
                     target_uri = bytes_clone(self.docs[idx].uri)
                     sc = utf8_col_to_utf16(self.docs[idx].text, loc.line_1, loc.col_1)
                     ec = utf8_col_to_utf16(self.docs[idx].text, loc.end_line_1, loc.end_col_1)

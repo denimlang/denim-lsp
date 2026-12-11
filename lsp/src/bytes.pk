@@ -366,13 +366,6 @@ fn utf8_col_to_utf16(text: []u8, line_1based: int, col_1based: int) -> int {
     return utf16
 }
 
-fn is_ident_byte(b: u8) -> bool {
-    if b >= 'A' && b <= 'Z' { return true }
-    if b >= 'a' && b <= 'z' { return true }
-    if b >= '0' && b <= '9' { return true }
-    return b == '_'
-}
-
 fn trim_trailing_ascii_ws(bs: []u8) -> []u8 {
     mut hi := bs.len
     for hi > 0 && (bs[hi - 1] == ' ' || bs[hi - 1] == '\t' || bs[hi - 1] == '\r') {

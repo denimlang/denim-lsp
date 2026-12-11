@@ -1129,19 +1129,19 @@ def test_step3_hover_and_completion(lsp_bin: Path, tmp_dir: Path) -> None:
         assert "overflow check: proved" in val_proved, f"bad proved hover: {val_proved!r}"
         assert "missing:" not in val_proved, f"proved check should not show missing: {val_proved!r}"
 
-        # 1c. Hover on outline struct `Counter` (line 20, char 15).
+        # 1c. Hover on struct `Counter` (line 20, char 15): signature in proto block, no file path.
         h_struct = request_hover(12, src_uri, 20, 15)
         assert h_struct is not None, "expected hover on Counter"
         val_struct = h_struct["contents"]["value"]
-        assert "struct Counter" in val_struct and ":2)" in val_struct, f"bad struct hover: {val_struct!r}"
+        assert "```proto\nstruct Counter" in val_struct, f"bad struct hover: {val_struct!r}"
+        assert "step3_hover.pk" not in val_struct, f"file path leaked into hover: {val_struct!r}"
 
-        # 1d. Hover on outline method `c.bump()` (line 21, on `bump` at char 7).
+        # 1d. Hover on method `c.bump()` (line 21, on `bump` at char 7): signature in proto block, no file path.
         h_method = request_hover(13, src_uri, 21, 7)
         assert h_method is not None, "expected hover on c.bump()"
         val_method = h_method["contents"]["value"]
-        assert "fn bump(mut self)" in val_method and "method Counter.bump" in val_method, (
-            f"bad method hover: {val_method!r}"
-        )
+        assert "fn Counter.bump(mut self)" in val_method, f"bad method hover: {val_method!r}"
+        assert "step3_hover.pk" not in val_method, f"file path leaked into hover: {val_method!r}"
 
         # 1e. Hover on outline function `get_unchecked` (line 23, char 12).
         h_fn = request_hover(14, src_uri, 23, 12)
@@ -1367,7 +1367,7 @@ def test_step3_hover_and_completion(lsp_bin: Path, tmp_dir: Path) -> None:
         h_mf_pad = request_hover(31, b_uri, 6, 31)
         assert h_mf_pad is not None, "expected sibling-file hover on pad"
         val_mf_pad = h_mf_pad["contents"]["value"]
-        assert "fn pad() -> int" in val_mf_pad and "a.pk:6)" in val_mf_pad, (
+        assert "```proto\nfn pad() -> int\n```" in val_mf_pad and "a.pk" not in val_mf_pad, (
             f"bad sibling-file hover: {val_mf_pad!r}"
         )
 
@@ -1677,7 +1677,10 @@ def test_definition(lsp_bin: Path, tmp_dir: Path) -> None:
         "}\n"                                                           # line 7
     )
     main_path.write_text(main_src, encoding="utf-8")
+    if sys.platform == "darwin":
+        assert str(main_path).startswith("/var/"), f"expected /var/... path on macOS, got {main_path}"
     main_uri = path_to_uri(main_path)
+    helper_uri = path_to_uri(helper_path)
 
     proc = subprocess.Popen(
         [str(lsp_bin)],
@@ -1756,15 +1759,13 @@ def test_definition(lsp_bin: Path, tmp_dir: Path) -> None:
         use_remote_s, _ = utf16_col_of(main_src, 5, "remote_add")
         def_remote_s, def_remote_e = utf16_col_of(helper_src, 0, "remote_add")
         remote_loc = request_def(3, main_uri, 5, use_remote_s + 3)
-        assert remote_loc is not None, "expected cross-file function definition"
-        remote_file = Path(urllib.parse.unquote(remote_loc["uri"].removeprefix("file://")))
-        assert remote_file.resolve() == helper_path.resolve(), (
-            f"expected helper.pk URI, got {remote_loc}"
-        )
-        assert remote_loc["range"] == {
-            "start": {"line": 0, "character": def_remote_s},
-            "end": {"line": 0, "character": def_remote_e},
-        }, f"bad cross-file range (UTF-16 check): {remote_loc}"
+        assert remote_loc == {
+            "uri": helper_uri,
+            "range": {
+                "start": {"line": 0, "character": def_remote_s},
+                "end": {"line": 0, "character": def_remote_e},
+            },
+        }, f"bad cross-file definition (caller path + UTF-16 check): {remote_loc}"
 
         # 3. Std member (`fs.read`) queried after non-ASCII text on line 6.
         use_read_s, _ = utf16_col_of(main_src, 6, "read")
@@ -1836,6 +1837,155 @@ def test_definition(lsp_bin: Path, tmp_dir: Path) -> None:
             proc.wait()
 
 
+def test_hover_sema(lsp_bin: Path, tmp_dir: Path) -> None:
+    pkg_dir = tmp_dir / "hoverpkg"
+    (pkg_dir / "src").mkdir(parents=True, exist_ok=True)
+    (pkg_dir / "package.toml").write_text(
+        '[package]\nname = "hoverpkg"\nversion = "0.1.0"\n',
+        encoding="utf-8",
+    )
+    main_path = pkg_dir / "src" / "main.pk"
+    main_src = (
+        "use std.io\n"                                                   # line 0
+        "\n"                                                             # line 1
+        "// Adds one to x.\n"                                            # line 2
+        "fn add_one(x: int) -> int {\n"                                  # line 3
+        "    return x + 1\n"                                             # line 4
+        "}\n"                                                            # line 5
+        "\n"                                                             # line 6
+        "fn sum_items(items: []int) -> int {\n"                          # line 7
+        "    mut total := 0\n"                                           # line 8
+        "    for i in 0..items.len {\n"                                  # line 9
+        "        total += items[i]\n"                                    # line 10
+        "    }\n"                                                        # line 11
+        "    return total\n"                                             # line 12
+        "}\n"                                                            # line 13
+        "\n"                                                             # line 14
+        "fn main() {\n"                                                  # line 15
+        '    /* café 😀 */ v := add_one(41)\n'                           # line 16
+        "    _ := io.stdout().write_all(\"hi\")\n"                       # line 17
+        "    xs := [1, 2, 3]\n"                                          # line 18
+        "    _ := sum_items(xs) + v\n"                                   # line 19
+        "}\n"                                                            # line 20
+    )
+    main_path.write_text(main_src, encoding="utf-8")
+    main_uri = path_to_uri(main_path)
+
+    proc = subprocess.Popen(
+        [str(lsp_bin)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        bufsize=0,
+    )
+    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+    try:
+        proc.stdin.write(
+            encode_frame(
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {}}}
+            )
+            + encode_frame({"jsonrpc": "2.0", "method": "initialized", "params": {}})
+        )
+        proc.stdin.flush()
+        init_reply = read_frame(proc.stdout)
+        assert init_reply["id"] == 1
+
+        proc.stdin.write(
+            encode_frame(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/didOpen",
+                    "params": {
+                        "textDocument": {
+                            "uri": main_uri,
+                            "languageId": "proto",
+                            "version": 1,
+                            "text": main_src,
+                        }
+                    },
+                }
+            )
+        )
+        proc.stdin.flush()
+        diag = read_frame(proc.stdout)
+        assert diag["params"]["diagnostics"] == [], f"unexpected hoverpkg diagnostics: {diag}"
+
+        def request_hover(req_id: int, line: int, ch: int):
+            proc.stdin.write(
+                encode_frame(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "method": "textDocument/hover",
+                        "params": {
+                            "textDocument": {"uri": main_uri},
+                            "position": {"line": line, "character": ch},
+                        },
+                    }
+                )
+            )
+            proc.stdin.flush()
+            reply = read_frame(proc.stdout)
+            assert reply["id"] == req_id, f"unexpected hover reply id: {reply}"
+            return reply["result"]
+
+        # 1. Hover on a fn with doc comment after non-ASCII text (2-byte UTF-8 + 4-byte emoji),
+        #    checking both UTF-16 query column and returned UTF-16 range, with no file path.
+        fn_s, fn_e = utf16_col_of(main_src, 16, "add_one")
+        h_fn = request_hover(2, 16, fn_s + 2)
+        assert h_fn is not None, "expected hover on add_one"
+        val_fn = h_fn["contents"]["value"]
+        assert val_fn.startswith("```proto\nfn add_one(x: int) -> int\n```\n\nAdds one to x."), (
+            f"bad fn+doc hover: {val_fn!r}"
+        )
+        assert ".pk" not in val_fn, f"file path leaked into fn hover: {val_fn!r}"
+        assert h_fn.get("range") == {
+            "start": {"line": 16, "character": fn_s},
+            "end": {"line": 16, "character": fn_e},
+        }, f"bad UTF-16 hover range: {h_fn}"
+
+        # 2. Hover on a std method (`write_all`) showing `· io` and no file path.
+        wa_s, _ = utf16_col_of(main_src, 17, "write_all")
+        h_std = request_hover(3, 17, wa_s + 2)
+        assert h_std is not None, "expected hover on io.Stream.write_all"
+        val_std = h_std["contents"]["value"]
+        assert "```proto\n" in val_std and "write_all" in val_std, f"bad std method hover: {val_std!r}"
+        assert "\n\n· std.io" in val_std, f"missing package tag in std hover: {val_std!r}"
+        assert ".pk" not in val_std, f"file path leaked into std hover: {val_std!r}"
+
+        # 3. Hover on a local with prover facts (`i` inside `for i in 0..items.len`).
+        i_s, _ = utf16_col_of(main_src, 10, "[i]")
+        h_local = request_hover(4, 10, i_s + 1)
+        assert h_local is not None, "expected hover on loop local i"
+        val_local = h_local["contents"]["value"]
+        assert "```proto\n" in val_local and "i:" in val_local, f"bad local hover: {val_local!r}"
+        assert "\n\nknown\n" in val_local, f"missing known facts section: {val_local!r}"
+        known_section = val_local.split("\n\nknown\n", 1)[1].split("\n\n", 1)[0]
+        fact_lines = known_section.splitlines()
+        assert any("i" in line and "items.len" in line for line in fact_lines), (
+            f"expected prover fact for i in 0..items.len, got: {val_local!r}"
+        )
+        assert ".pk" not in val_local, f"file path leaked into local hover: {val_local!r}"
+
+        # 4. Hover on a keyword (`return` on line 4) returns null.
+        kw_s, _ = utf16_col_of(main_src, 4, "return")
+        assert request_hover(5, 4, kw_s + 1) is None
+
+        proc.stdin.write(
+            encode_frame({"jsonrpc": "2.0", "id": 99, "method": "shutdown"})
+            + encode_frame({"jsonrpc": "2.0", "method": "exit"})
+        )
+        proc.stdin.flush()
+        shut = read_frame(proc.stdout)
+        assert shut["id"] == 99 and shut["result"] is None
+        rc = proc.wait(timeout=5)
+        assert rc == 0, f"expected clean exit 0, got {rc}"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+
 def test_exit_without_shutdown(lsp_bin: Path) -> None:
     proc = subprocess.Popen(
         [str(lsp_bin)],
@@ -1885,6 +2035,9 @@ def main() -> int:
 
         print("Running definition tests (local, cross-file, std, null, UTF-16) ...")
         test_definition(lsp_bin, tmp_dir)
+
+        print("Running hover tests (fn+doc, std package, prover facts, keyword null, UTF-16) ...")
+        test_hover_sema(lsp_bin, tmp_dir)
 
         print("Running initializationOptions.protoPath test ...")
         test_custom_proto_path(lsp_bin, tmp_dir)

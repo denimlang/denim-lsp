@@ -29,17 +29,17 @@ enum JsonError {
 
 fn json_error_pos(err: JsonError) -> int {
     switch err {
-        case JsonError.UnexpectedEof(p): return p
-        case JsonError.InvalidSyntax(p): return p
-        case JsonError.TooDeep(p): return p
+        case .UnexpectedEof(p): return p
+        case .InvalidSyntax(p): return p
+        case .TooDeep(p): return p
     }
 }
 
 fn json_error_desc(err: JsonError) -> []u8 {
     switch err {
-        case JsonError.UnexpectedEof(_): return "unexpected end of input"
-        case JsonError.InvalidSyntax(_): return "invalid syntax"
-        case JsonError.TooDeep(_): return "nesting too deep"
+        case .UnexpectedEof(_): return "unexpected end of input"
+        case .InvalidSyntax(_): return "invalid syntax"
+        case .TooDeep(_): return "nesting too deep"
     }
 }
 
@@ -86,29 +86,29 @@ impl JsonParser {
     fn parse_value(mut self, src: []u8) -> Result[int, JsonError] {
         self.skip_ws(src)
         if self.pos >= src.len {
-            return Err(JsonError.UnexpectedEof(self.pos))
+            return Err(.UnexpectedEof(self.pos))
         }
         c := src[self.pos]
         switch c {
             case '{': return self.parse_object(src)
             case '[': return self.parse_array(src)
             case '"': return self.parse_string(src)
-            case 't': return self.parse_literal(src, "true", JsonKind.Bool)
-            case 'f': return self.parse_literal(src, "false", JsonKind.Bool)
-            case 'n': return self.parse_literal(src, "null", JsonKind.Null)
+            case 't': return self.parse_literal(src, "true", .Bool)
+            case 'f': return self.parse_literal(src, "false", .Bool)
+            case 'n': return self.parse_literal(src, "null", .Null)
             case '-', '0'..='9': return self.parse_number(src)
-            default: return Err(JsonError.InvalidSyntax(self.pos))
+            default: return Err(.InvalidSyntax(self.pos))
         }
     }
 
     fn parse_literal(mut self, src: []u8, lit: []u8, kind: JsonKind) -> Result[int, JsonError] {
         start := self.pos
         if self.pos + lit.len > src.len {
-            return Err(JsonError.UnexpectedEof(self.pos))
+            return Err(.UnexpectedEof(self.pos))
         }
         for i in 0..lit.len {
             if src[self.pos + i] != lit[i] {
-                return Err(JsonError.InvalidSyntax(self.pos + i))
+                return Err(.InvalidSyntax(self.pos + i))
             }
         }
         self.pos += lit.len
@@ -117,7 +117,7 @@ impl JsonParser {
 
     fn parse_string(mut self, src: []u8) -> Result[int, JsonError] {
         if self.pos >= src.len || src[self.pos] != '"' {
-            return Err(JsonError.InvalidSyntax(self.pos))
+            return Err(.InvalidSyntax(self.pos))
         }
         start := self.pos + 1
         self.pos += 1
@@ -126,17 +126,17 @@ impl JsonParser {
             if c == '"' {
                 end := self.pos
                 self.pos += 1
-                return self.push_node(JsonKind.String, start, end)
+                return self.push_node(.String, start, end)
             }
             if c == '\\' {
                 self.pos += 1
                 if self.pos >= src.len {
-                    return Err(JsonError.UnexpectedEof(self.pos))
+                    return Err(.UnexpectedEof(self.pos))
                 }
                 esc := src[self.pos]
                 if esc == 'u' {
                     if self.pos + 4 >= src.len {
-                        return Err(JsonError.UnexpectedEof(self.pos))
+                        return Err(.UnexpectedEof(self.pos))
                     }
                     self.pos += 5
                 } else {
@@ -145,11 +145,11 @@ impl JsonParser {
                 continue
             }
             if c < 0x20 {
-                return Err(JsonError.InvalidSyntax(self.pos))
+                return Err(.InvalidSyntax(self.pos))
             }
             self.pos += 1
         }
-        return Err(JsonError.UnexpectedEof(self.pos))
+        return Err(.UnexpectedEof(self.pos))
     }
 
     fn parse_number(mut self, src: []u8) -> Result[int, JsonError] {
@@ -158,7 +158,7 @@ impl JsonParser {
             self.pos += 1
         }
         if self.pos >= src.len {
-            return Err(JsonError.UnexpectedEof(self.pos))
+            return Err(.UnexpectedEof(self.pos))
         }
         if src[self.pos] == '0' {
             self.pos += 1
@@ -167,12 +167,12 @@ impl JsonParser {
                 self.pos += 1
             }
         } else {
-            return Err(JsonError.InvalidSyntax(self.pos))
+            return Err(.InvalidSyntax(self.pos))
         }
         if self.pos < src.len && src[self.pos] == '.' {
             self.pos += 1
             if self.pos >= src.len || src[self.pos] < '0' || src[self.pos] > '9' {
-                return Err(JsonError.InvalidSyntax(self.pos))
+                return Err(.InvalidSyntax(self.pos))
             }
             for self.pos < src.len && src[self.pos] >= '0' && src[self.pos] <= '9' {
                 self.pos += 1
@@ -184,23 +184,23 @@ impl JsonParser {
                 self.pos += 1
             }
             if self.pos >= src.len || src[self.pos] < '0' || src[self.pos] > '9' {
-                return Err(JsonError.InvalidSyntax(self.pos))
+                return Err(.InvalidSyntax(self.pos))
             }
             for self.pos < src.len && src[self.pos] >= '0' && src[self.pos] <= '9' {
                 self.pos += 1
             }
         }
-        return self.push_node(JsonKind.Number, start, self.pos)
+        return self.push_node(.Number, start, self.pos)
     }
 
     fn parse_array(mut self, src: []u8) -> Result[int, JsonError] {
         if self.depth >= JSON_MAX_DEPTH {
-            return Err(JsonError.TooDeep(self.pos))
+            return Err(.TooDeep(self.pos))
         }
         self.depth += 1
         start := self.pos
         self.pos += 1
-        arr_idx := self.push_node(JsonKind.Array, start, start)
+        arr_idx := self.push_node(.Array, start, start)
         self.skip_ws(src)
         if self.pos < src.len && src[self.pos] == ']' {
             self.pos += 1
@@ -219,7 +219,7 @@ impl JsonParser {
             last_child = child
             self.skip_ws(src)
             if self.pos >= src.len {
-                return Err(JsonError.UnexpectedEof(self.pos))
+                return Err(.UnexpectedEof(self.pos))
             }
             if src[self.pos] == ']' {
                 self.pos += 1
@@ -228,7 +228,7 @@ impl JsonParser {
                 return arr_idx
             }
             if src[self.pos] != ',' {
-                return Err(JsonError.InvalidSyntax(self.pos))
+                return Err(.InvalidSyntax(self.pos))
             }
             self.pos += 1
         }
@@ -236,12 +236,12 @@ impl JsonParser {
 
     fn parse_object(mut self, src: []u8) -> Result[int, JsonError] {
         if self.depth >= JSON_MAX_DEPTH {
-            return Err(JsonError.TooDeep(self.pos))
+            return Err(.TooDeep(self.pos))
         }
         self.depth += 1
         start := self.pos
         self.pos += 1
-        obj_idx := self.push_node(JsonKind.Object, start, start)
+        obj_idx := self.push_node(.Object, start, start)
         self.skip_ws(src)
         if self.pos < src.len && src[self.pos] == '}' {
             self.pos += 1
@@ -253,15 +253,15 @@ impl JsonParser {
         for {
             self.skip_ws(src)
             if self.pos >= src.len {
-                return Err(JsonError.UnexpectedEof(self.pos))
+                return Err(.UnexpectedEof(self.pos))
             }
             if src[self.pos] != '"' {
-                return Err(JsonError.InvalidSyntax(self.pos))
+                return Err(.InvalidSyntax(self.pos))
             }
             key_idx := self.parse_string(src)?
             self.skip_ws(src)
             if self.pos >= src.len || src[self.pos] != ':' {
-                return Err(JsonError.InvalidSyntax(self.pos))
+                return Err(.InvalidSyntax(self.pos))
             }
             self.pos += 1
             val_idx := self.parse_value(src)?
@@ -275,7 +275,7 @@ impl JsonParser {
 
             self.skip_ws(src)
             if self.pos >= src.len {
-                return Err(JsonError.UnexpectedEof(self.pos))
+                return Err(.UnexpectedEof(self.pos))
             }
             if src[self.pos] == '}' {
                 self.pos += 1
@@ -284,7 +284,7 @@ impl JsonParser {
                 return obj_idx
             }
             if src[self.pos] != ',' {
-                return Err(JsonError.InvalidSyntax(self.pos))
+                return Err(.InvalidSyntax(self.pos))
             }
             self.pos += 1
         }
@@ -296,7 +296,7 @@ fn json_parse(src: []u8) -> Result[JsonDoc, JsonError] {
     _ := p.parse_value(src)?
     p.skip_ws(src)
     if p.pos != src.len {
-        return Err(JsonError.InvalidSyntax(p.pos))
+        return Err(.InvalidSyntax(p.pos))
     }
     return JsonDoc{nodes: p.nodes}
 }
@@ -383,7 +383,7 @@ impl JsonDoc {
         }
         n := self.nodes[idx]
         switch n.kind {
-            case JsonKind.String:
+            case .String:
                 lo := n.start - 1
                 hi := n.end + 1
                 if lo >= 0 && hi >= lo && hi <= src.len {
@@ -399,7 +399,7 @@ impl JsonDoc {
         if idx < 0 || idx >= self.nodes.len {
             return None
         }
-        if self.nodes[idx].kind != JsonKind.String {
+        if self.nodes[idx].kind != .String {
             return None
         }
         raw := self.node_raw_slice(src, idx)
@@ -410,7 +410,7 @@ impl JsonDoc {
         if idx < 0 || idx >= self.nodes.len {
             return false
         }
-        if self.nodes[idx].kind != JsonKind.String {
+        if self.nodes[idx].kind != .String {
             return false
         }
         raw := self.node_raw_slice(src, idx)
@@ -432,7 +432,7 @@ impl JsonDoc {
         if idx < 0 || idx >= self.nodes.len {
             return None
         }
-        if self.nodes[idx].kind != JsonKind.Number {
+        if self.nodes[idx].kind != .Number {
             return None
         }
         return parse_signed_int(self.node_raw_slice(src, idx))
@@ -442,7 +442,7 @@ impl JsonDoc {
         if idx < 0 || idx >= self.nodes.len {
             return None
         }
-        if self.nodes[idx].kind != JsonKind.Bool {
+        if self.nodes[idx].kind != .Bool {
             return None
         }
         raw := self.node_raw_slice(src, idx)
@@ -459,7 +459,7 @@ impl JsonDoc {
         if obj_idx < 0 || obj_idx >= self.nodes.len {
             return None
         }
-        if self.nodes[obj_idx].kind != JsonKind.Object {
+        if self.nodes[obj_idx].kind != .Object {
             return None
         }
         mut k := self.nodes[obj_idx].first_child
@@ -480,7 +480,7 @@ impl JsonDoc {
         if arr_idx < 0 || arr_idx >= self.nodes.len {
             return None
         }
-        if self.nodes[arr_idx].kind != JsonKind.Array {
+        if self.nodes[arr_idx].kind != .Array {
             return None
         }
         mut cur := self.nodes[arr_idx].first_child

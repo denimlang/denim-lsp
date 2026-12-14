@@ -43,14 +43,14 @@ impl FrameReader {
 
         for {
             maybe_line := self.reader.read_line() or e {
-                return Err(FrameError.Io(e))
+                return Err(.Io(e))
             }
             switch maybe_line {
                 case None:
                     if !saw_header {
                         return None
                     }
-                    return Err(FrameError.UnexpectedEof)
+                    return Err(.UnexpectedEof)
                 case Some(line):
                     if line.len == 0 {
                         if !saw_header {
@@ -68,13 +68,13 @@ impl FrameReader {
                         }
                     }
                     if colon < 0 {
-                        return Err(FrameError.InvalidHeader)
+                        return Err(.InvalidHeader)
                     }
                     name := trim_ascii_ws(line[0..colon])
                     val := trim_ascii_ws(line[colon + 1..line.len])
                     if bytes_eq_ascii_ci(name, "content-length") {
                         parsed := parse_nonneg_int(val) or {
-                            return Err(FrameError.InvalidHeader)
+                            return Err(.InvalidHeader)
                         }
                         content_len = parsed
                     }
@@ -82,10 +82,10 @@ impl FrameReader {
         }
 
         if content_len < 0 {
-            return Err(FrameError.MissingContentLength)
+            return Err(.MissingContentLength)
         }
         if content_len > MAX_CONTENT_LENGTH {
-            return Err(FrameError.BodyTooLarge)
+            return Err(.BodyTooLarge)
         }
         mut body := list()
         body.reserve(content_len)
@@ -96,10 +96,10 @@ impl FrameReader {
         }
         self.reader.read_exact(mut body) or e {
             switch e {
-                case io.Error.UnexpectedEof:
-                    return Err(FrameError.UnexpectedEof)
+                case .UnexpectedEof:
+                    return Err(.UnexpectedEof)
                 default:
-                    return Err(FrameError.Io(e))
+                    return Err(.Io(e))
             }
         }
         return body

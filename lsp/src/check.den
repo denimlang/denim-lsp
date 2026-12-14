@@ -104,18 +104,18 @@ enum CheckError {
 
 fn proc_error_desc(err: proc.Error) -> string {
     switch err {
-        case proc.Error.NotFound(bin): return "not found: {bin}"
-        case proc.Error.BadDir(dir): return "invalid working directory: {dir}"
-        case proc.Error.NotPermitted: return "permission denied"
-        case proc.Error.FailedToStart: return "failed to start"
-        case proc.Error.OutOfMemory: return "out of memory"
+        case .NotFound(bin): return "not found: {bin}"
+        case .BadDir(dir): return "invalid working directory: {dir}"
+        case .NotPermitted: return "permission denied"
+        case .FailedToStart: return "failed to start"
+        case .OutOfMemory: return "out of memory"
     }
 }
 
 fn proc_exit_desc(exit: proc.Exit) -> string {
     switch exit {
-        case proc.Exit.Code(code): return "exit {code}"
-        case proc.Exit.Signal(signal): return "signal {signal}"
+        case .Code(code): return "exit {code}"
+        case .Signal(signal): return "signal {signal}"
     }
 }
 
@@ -248,14 +248,14 @@ fn collect_related(
     labels_idx := doc.obj_get(src, diag_idx, "labels") or {
         return related
     }
-    if doc.nodes[labels_idx].kind != JsonKind.Array {
+    if doc.nodes[labels_idx].kind != .Array {
         return related
     }
 
     mut cur := doc.nodes[labels_idx].first_child
     for cur >= 0 && cur < doc.nodes.len {
         next := doc.nodes[cur].next_sibling
-        if doc.nodes[cur].kind == JsonKind.Object {
+        if doc.nodes[cur].kind == .Object {
             lbl_text := switch doc.obj_get(src, cur, "text") {
                 case Some(t_idx): doc.node_string_bytes(src, t_idx) or list()
                 case None: list()
@@ -356,11 +356,11 @@ fn append_context_fixes_and_hint(
 
     // 2. Fix lines under message + structured quick-fix edits for codeAction.
     if fixes_idx := doc.obj_get(src, diag_idx, "fixes") {
-        if doc.nodes[fixes_idx].kind == JsonKind.Array {
+        if doc.nodes[fixes_idx].kind == .Array {
             mut cur := doc.nodes[fixes_idx].first_child
             for cur >= 0 && cur < doc.nodes.len {
                 next := doc.nodes[cur].next_sibling
-                if doc.nodes[cur].kind == JsonKind.Object {
+                if doc.nodes[cur].kind == .Object {
                     fix_file := switch doc.obj_get(src, cur, "file") {
                         case Some(ff_idx): doc.node_string_bytes(src, ff_idx) or list()
                         case None: list()
@@ -377,9 +377,9 @@ fn append_context_fixes_and_hint(
                     mut raw_text := list()
                     if t_idx := text_field {
                         switch doc.nodes[t_idx].kind {
-                            case JsonKind.Null:
+                            case .Null:
                                 is_null_delete = true
-                            case JsonKind.String:
+                            case .String:
                                 if rt := doc.node_string_bytes(src, t_idx) {
                                     raw_text = rt
                                     has_text = true
@@ -498,14 +498,14 @@ fn collect_outline_symbols(
     outline_idx := doc.obj_get(src, 0, "outline") or {
         return symbols
     }
-    if doc.nodes[outline_idx].kind != JsonKind.Array {
+    if doc.nodes[outline_idx].kind != .Array {
         return symbols
     }
 
     mut cur := doc.nodes[outline_idx].first_child
     for cur >= 0 && cur < doc.nodes.len {
         next := doc.nodes[cur].next_sibling
-        if doc.nodes[cur].kind == JsonKind.Object {
+        if doc.nodes[cur].kind == .Object {
             item_file := switch doc.obj_get(src, cur, "file") {
                 case Some(f_idx): doc.node_string_bytes(src, f_idx) or list()
                 case None: list()
@@ -580,14 +580,14 @@ fn collect_checks(
     checks_idx := doc.obj_get(src, 0, "checks") or {
         return checks
     }
-    if doc.nodes[checks_idx].kind != JsonKind.Array {
+    if doc.nodes[checks_idx].kind != .Array {
         return checks
     }
 
     mut cur := doc.nodes[checks_idx].first_child
     for cur >= 0 && cur < doc.nodes.len {
         next := doc.nodes[cur].next_sibling
-        if doc.nodes[cur].kind == JsonKind.Object {
+        if doc.nodes[cur].kind == .Object {
             chk_file := switch doc.obj_get(src, cur, "file") {
                 case Some(f_idx): doc.node_string_bytes(src, f_idx) or list()
                 case None: list()
@@ -611,7 +611,7 @@ fn collect_checks(
                 }
                 mut known := list()
                 if ka_idx := doc.obj_get(src, cur, "known") {
-                    if doc.nodes[ka_idx].kind == JsonKind.Array {
+                    if doc.nodes[ka_idx].kind == .Array {
                         mut kc := doc.nodes[ka_idx].first_child
                         for kc >= 0 && kc < doc.nodes.len {
                             knext := doc.nodes[kc].next_sibling
@@ -654,13 +654,13 @@ fn check_document(
     text_bytes: []u8
 ) -> Result[CheckResult, CheckError] {
     denim_bin_str := denim_bin_bytes.utf8() or _ {
-        return Err(CheckError.BytesToString)
+        return Err(.BytesToString)
     }
     path_str := path_bytes.utf8() or _ {
-        return Err(CheckError.BytesToString)
+        return Err(.BytesToString)
     }
     text_str := text_bytes.utf8() or _ {
-        return Err(CheckError.BytesToString)
+        return Err(.BytesToString)
     }
 
     out := proc.run(proc.Cmd{
@@ -669,21 +669,21 @@ fn check_document(
         dir: None,
         input: text_str,
     }) or e {
-        return Err(CheckError.Proc(e))
+        return Err(.Proc(e))
     }
 
     // `denim check --json` prints its JSON object to stdout whether exit status is 0 or 1.
     if out.stdout.len == 0 {
-        return Err(CheckError.EmptyStdout(out.exit, own out.stderr))
+        return Err(.EmptyStdout(out.exit, own out.stderr))
     }
 
     doc := json_parse(out.stdout) or e {
         pos := json_error_pos(e)
         lc := byte_offset_to_line_col_1based(out.stdout, pos)
-        return Err(CheckError.BadJson(e, lc.line, lc.character, pos, own out.stderr))
+        return Err(.BadJson(e, lc.line, lc.character, pos, own out.stderr))
     }
-    if doc.nodes.len == 0 || doc.nodes[0].kind != JsonKind.Object {
-        return Err(CheckError.BadShape("root value is not an object", own out.stderr))
+    if doc.nodes.len == 0 || doc.nodes[0].kind != .Object {
+        return Err(.BadShape("root value is not an object", own out.stderr))
     }
 
     mut top_file := list()
@@ -692,10 +692,10 @@ fn check_document(
     }
 
     diags_arr := doc.obj_get(out.stdout, 0, "diagnostics") or {
-        return Err(CheckError.BadShape("missing `diagnostics` field", own out.stderr))
+        return Err(.BadShape("missing `diagnostics` field", own out.stderr))
     }
-    if doc.nodes[diags_arr].kind != JsonKind.Array {
-        return Err(CheckError.BadShape("`diagnostics` is not an array", own out.stderr))
+    if doc.nodes[diags_arr].kind != .Array {
+        return Err(.BadShape("`diagnostics` is not an array", own out.stderr))
     }
 
     mut out_diags := list()
@@ -707,7 +707,7 @@ fn check_document(
     mut cur := doc.nodes[diags_arr].first_child
     for cur >= 0 && cur < doc.nodes.len {
         next := doc.nodes[cur].next_sibling
-        if doc.nodes[cur].kind == JsonKind.Object {
+        if doc.nodes[cur].kind == .Object {
             mut diag_file := list()
             if df_idx := doc.obj_get(out.stdout, cur, "file") {
                 diag_file = doc.node_string_bytes(out.stdout, df_idx) or list()
@@ -847,10 +847,10 @@ fn check_document(
 
 fn format_document(denim_bin_bytes: []u8, text_bytes: []u8) -> Result[Option[string], FormatError] {
     denim_bin_str := denim_bin_bytes.utf8() or _ {
-        return Err(FormatError.BytesToString)
+        return Err(.BytesToString)
     }
     text_str := text_bytes.utf8() or _ {
-        return Err(FormatError.BytesToString)
+        return Err(.BytesToString)
     }
 
     out := proc.run(proc.Cmd{
@@ -859,16 +859,16 @@ fn format_document(denim_bin_bytes: []u8, text_bytes: []u8) -> Result[Option[str
         dir: None,
         input: text_str,
     }) or e {
-        return Err(FormatError.Proc(e))
+        return Err(.Proc(e))
     }
 
     switch out.exit {
-        case proc.Exit.Code(code):
+        case .Code(code):
             if code != 0 {
                 return None
             }
-        case proc.Exit.Signal(sig):
-            return Err(FormatError.Signaled(sig))
+        case .Signal(sig):
+            return Err(.Signaled(sig))
     }
     if bytes_eq(out.stdout, text_bytes) {
         return None
@@ -884,13 +884,13 @@ fn complete_document(
     col_1: int
 ) -> Result[[..]LspCompItem, CheckError] {
     denim_bin_str := denim_bin_bytes.utf8() or _ {
-        return Err(CheckError.BytesToString)
+        return Err(.BytesToString)
     }
     path_str := path_bytes.utf8() or _ {
-        return Err(CheckError.BytesToString)
+        return Err(.BytesToString)
     }
     text_str := text_bytes.utf8() or _ {
-        return Err(CheckError.BytesToString)
+        return Err(.BytesToString)
     }
     pos_arg := "{line_1}:{col_1}"
     out := proc.run(proc.Cmd{
@@ -899,27 +899,27 @@ fn complete_document(
         dir: None,
         input: text_str,
     }) or e {
-        return Err(CheckError.Proc(e))
+        return Err(.Proc(e))
     }
     if out.stdout.len == 0 {
-        return Err(CheckError.EmptyStdout(out.exit, own out.stderr))
+        return Err(.EmptyStdout(out.exit, own out.stderr))
     }
     doc := json_parse(out.stdout) or e {
         pos := json_error_pos(e)
         lc := byte_offset_to_line_col_1based(out.stdout, pos)
-        return Err(CheckError.BadJson(e, lc.line, lc.character, pos, own out.stderr))
+        return Err(.BadJson(e, lc.line, lc.character, pos, own out.stderr))
     }
     items_arr := doc.obj_get(out.stdout, 0, "items") or {
-        return Err(CheckError.BadShape("missing `items` field", own out.stderr))
+        return Err(.BadShape("missing `items` field", own out.stderr))
     }
-    if doc.nodes[items_arr].kind != JsonKind.Array {
-        return Err(CheckError.BadShape("`items` is not an array", own out.stderr))
+    if doc.nodes[items_arr].kind != .Array {
+        return Err(.BadShape("`items` is not an array", own out.stderr))
     }
     mut items := list()
     mut cur := doc.nodes[items_arr].first_child
     for cur >= 0 && cur < doc.nodes.len {
         next := doc.nodes[cur].next_sibling
-        if doc.nodes[cur].kind == JsonKind.Object {
+        if doc.nodes[cur].kind == .Object {
             label := switch doc.obj_get(out.stdout, cur, "label") {
                 case Some(l_idx): doc.node_string_bytes(out.stdout, l_idx) or list()
                 case None: list()
@@ -965,13 +965,13 @@ fn definition_document(
     col_1: int
 ) -> Result[Option[DefLocation], CheckError] {
     denim_bin_str := denim_bin_bytes.utf8() or _ {
-        return Err(CheckError.BytesToString)
+        return Err(.BytesToString)
     }
     path_str := path_bytes.utf8() or _ {
-        return Err(CheckError.BytesToString)
+        return Err(.BytesToString)
     }
     text_str := text_bytes.utf8() or _ {
-        return Err(CheckError.BytesToString)
+        return Err(.BytesToString)
     }
     pos_arg := "{line_1}:{col_1}"
     out := proc.run(proc.Cmd{
@@ -980,48 +980,48 @@ fn definition_document(
         dir: None,
         input: text_str,
     }) or e {
-        return Err(CheckError.Proc(e))
+        return Err(.Proc(e))
     }
     if out.stdout.len == 0 {
-        return Err(CheckError.EmptyStdout(out.exit, own out.stderr))
+        return Err(.EmptyStdout(out.exit, own out.stderr))
     }
     doc := json_parse(out.stdout) or e {
         pos := json_error_pos(e)
         lc := byte_offset_to_line_col_1based(out.stdout, pos)
-        return Err(CheckError.BadJson(e, lc.line, lc.character, pos, own out.stderr))
+        return Err(.BadJson(e, lc.line, lc.character, pos, own out.stderr))
     }
-    if doc.nodes.len == 0 || doc.nodes[0].kind != JsonKind.Object {
-        return Err(CheckError.BadShape("root value is not an object", own out.stderr))
+    if doc.nodes.len == 0 || doc.nodes[0].kind != .Object {
+        return Err(.BadShape("root value is not an object", own out.stderr))
     }
     def_idx := doc.obj_get(out.stdout, 0, "definition") or {
-        return Err(CheckError.BadShape("missing `definition` field", own out.stderr))
+        return Err(.BadShape("missing `definition` field", own out.stderr))
     }
-    if doc.nodes[def_idx].kind == JsonKind.Null {
+    if doc.nodes[def_idx].kind == .Null {
         return None
     }
-    if doc.nodes[def_idx].kind != JsonKind.Object {
-        return Err(CheckError.BadShape("`definition` is not an object or null", own out.stderr))
+    if doc.nodes[def_idx].kind != .Object {
+        return Err(.BadShape("`definition` is not an object or null", own out.stderr))
     }
     file_idx := doc.obj_get(out.stdout, def_idx, "file") or {
-        return Err(CheckError.BadShape("missing `definition.file` field", own out.stderr))
+        return Err(.BadShape("missing `definition.file` field", own out.stderr))
     }
     file := doc.node_string_bytes(out.stdout, file_idx) or {
-        return Err(CheckError.BadShape("invalid `definition.file` field", own out.stderr))
+        return Err(.BadShape("invalid `definition.file` field", own out.stderr))
     }
     if file.len == 0 {
-        return Err(CheckError.BadShape("empty `definition.file` field", own out.stderr))
+        return Err(.BadShape("empty `definition.file` field", own out.stderr))
     }
     line_idx := doc.obj_get(out.stdout, def_idx, "line") or {
-        return Err(CheckError.BadShape("missing `definition.line` field", own out.stderr))
+        return Err(.BadShape("missing `definition.line` field", own out.stderr))
     }
     res_line_1 := doc.node_int(out.stdout, line_idx) or {
-        return Err(CheckError.BadShape("invalid `definition.line` field", own out.stderr))
+        return Err(.BadShape("invalid `definition.line` field", own out.stderr))
     }
     col_idx := doc.obj_get(out.stdout, def_idx, "col") or {
-        return Err(CheckError.BadShape("missing `definition.col` field", own out.stderr))
+        return Err(.BadShape("missing `definition.col` field", own out.stderr))
     }
     res_col_1 := doc.node_int(out.stdout, col_idx) or {
-        return Err(CheckError.BadShape("invalid `definition.col` field", own out.stderr))
+        return Err(.BadShape("invalid `definition.col` field", own out.stderr))
     }
     res_end_line_1 := switch doc.obj_get(out.stdout, def_idx, "end_line") {
         case Some(el_idx): doc.node_int(out.stdout, el_idx) or res_line_1
@@ -1048,13 +1048,13 @@ fn hover_document(
     col_1: int
 ) -> Result[Option[HoverInfo], CheckError] {
     denim_bin_str := denim_bin_bytes.utf8() or _ {
-        return Err(CheckError.BytesToString)
+        return Err(.BytesToString)
     }
     path_str := path_bytes.utf8() or _ {
-        return Err(CheckError.BytesToString)
+        return Err(.BytesToString)
     }
     text_str := text_bytes.utf8() or _ {
-        return Err(CheckError.BytesToString)
+        return Err(.BytesToString)
     }
     pos_arg := "{line_1}:{col_1}"
     out := proc.run(proc.Cmd{
@@ -1063,33 +1063,33 @@ fn hover_document(
         dir: None,
         input: text_str,
     }) or e {
-        return Err(CheckError.Proc(e))
+        return Err(.Proc(e))
     }
     if out.stdout.len == 0 {
-        return Err(CheckError.EmptyStdout(out.exit, own out.stderr))
+        return Err(.EmptyStdout(out.exit, own out.stderr))
     }
     doc := json_parse(out.stdout) or e {
         pos := json_error_pos(e)
         lc := byte_offset_to_line_col_1based(out.stdout, pos)
-        return Err(CheckError.BadJson(e, lc.line, lc.character, pos, own out.stderr))
+        return Err(.BadJson(e, lc.line, lc.character, pos, own out.stderr))
     }
-    if doc.nodes.len == 0 || doc.nodes[0].kind != JsonKind.Object {
-        return Err(CheckError.BadShape("root value is not an object", own out.stderr))
+    if doc.nodes.len == 0 || doc.nodes[0].kind != .Object {
+        return Err(.BadShape("root value is not an object", own out.stderr))
     }
     hover_idx := doc.obj_get(out.stdout, 0, "hover") or {
-        return Err(CheckError.BadShape("missing `hover` field", own out.stderr))
+        return Err(.BadShape("missing `hover` field", own out.stderr))
     }
-    if doc.nodes[hover_idx].kind == JsonKind.Null {
+    if doc.nodes[hover_idx].kind == .Null {
         return None
     }
-    if doc.nodes[hover_idx].kind != JsonKind.Object {
-        return Err(CheckError.BadShape("`hover` is not an object or null", own out.stderr))
+    if doc.nodes[hover_idx].kind != .Object {
+        return Err(.BadShape("`hover` is not an object or null", own out.stderr))
     }
     code_idx := doc.obj_get(out.stdout, hover_idx, "code") or {
-        return Err(CheckError.BadShape("missing `hover.code` field", own out.stderr))
+        return Err(.BadShape("missing `hover.code` field", own out.stderr))
     }
     code := doc.node_string_bytes(out.stdout, code_idx) or {
-        return Err(CheckError.BadShape("invalid `hover.code` field", own out.stderr))
+        return Err(.BadShape("invalid `hover.code` field", own out.stderr))
     }
     doc_text := switch doc.obj_get(out.stdout, hover_idx, "doc") {
         case Some(d_idx): doc.node_string_bytes(out.stdout, d_idx) or list()
@@ -1101,7 +1101,7 @@ fn hover_document(
     }
     mut facts := list()
     if fa_idx := doc.obj_get(out.stdout, hover_idx, "facts") {
-        if doc.nodes[fa_idx].kind == JsonKind.Array {
+        if doc.nodes[fa_idx].kind == .Array {
             mut cur := doc.nodes[fa_idx].first_child
             for cur >= 0 && cur < doc.nodes.len {
                 next := doc.nodes[cur].next_sibling
@@ -1120,7 +1120,7 @@ fn hover_document(
     mut r_end_line_1 := 1
     mut r_end_col_1 := 1
     if r_idx := doc.obj_get(out.stdout, hover_idx, "range") {
-        if doc.nodes[r_idx].kind == JsonKind.Object {
+        if doc.nodes[r_idx].kind == .Object {
             if li := doc.obj_get(out.stdout, r_idx, "line") {
                 if ci := doc.obj_get(out.stdout, r_idx, "col") {
                     r_line_1 = doc.node_int(out.stdout, li) or 1

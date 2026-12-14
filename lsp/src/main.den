@@ -207,7 +207,7 @@ fn push_completion_item(
 fn code_action_wants_quickfix(doc: JsonDoc, src: []u8, params_idx: int) -> bool {
     ctx_idx := doc.obj_get(src, params_idx, "context") or { return true }
     only_idx := doc.obj_get(src, ctx_idx, "only") or { return true }
-    if doc.nodes[only_idx].kind != JsonKind.Array {
+    if doc.nodes[only_idx].kind != .Array {
         return true
     }
     mut cur := doc.nodes[only_idx].first_child
@@ -393,10 +393,10 @@ impl Server {
                 self.docs[idx].symbols = res.symbols
                 self.docs[idx].checks = res.checks
                 self.publish_diagnostics(self.docs[idx].uri, res.diags)
-            case Err(CheckError.BytesToString):
+            case Err(.BytesToString):
                 eprint("denim-lsp: invalid UTF-8; skipping check")
                 self.publish_line1_error(idx, "denim-lsp: invalid UTF-8 in document or path")
-            case Err(CheckError.Proc(perr)):
+            case Err(.Proc(perr)):
                 mut msg := list()
                 buf_push_bytes(mut msg, `could not start "`)
                 buf_push_bytes(mut msg, self.denim_bin)
@@ -408,7 +408,7 @@ impl Server {
                 log.push('\n')
                 _ := io.stderr().write(log)
                 self.publish_line1_error(idx, msg)
-            case Err(CheckError.EmptyStdout(exit, stderr)):
+            case Err(.EmptyStdout(exit, stderr)):
                 exit_desc := proc_exit_desc(exit)
                 preview := first_nonempty_lines(stderr, 4)
                 mut log := list()
@@ -431,7 +431,7 @@ impl Server {
                     fallback.push(')')
                     self.publish_line1_error(idx, fallback)
                 }
-            case Err(CheckError.BadJson(jerr, line, col, pos, stderr)):
+            case Err(.BadJson(jerr, line, col, pos, stderr)):
                 mut detail := list()
                 buf_push_bytes(mut detail, "bad JSON from denim check at line ")
                 buf_push_int(mut detail, line)
@@ -457,7 +457,7 @@ impl Server {
                 } else {
                     self.publish_line1_error(idx, detail)
                 }
-            case Err(CheckError.BadShape(reason, stderr)):
+            case Err(.BadShape(reason, stderr)):
                 mut detail := list()
                 buf_push_bytes(mut detail, "bad JSON from denim check: ")
                 buf_push_bytes(mut detail, reason)
@@ -567,13 +567,13 @@ impl Server {
                 self.send_result(id_raw, out)
             case Ok(None):
                 self.send_result(id_raw, "[]")
-            case Err(FormatError.BytesToString):
+            case Err(.BytesToString):
                 eprint("denim-lsp: invalid UTF-8; skipping format")
                 self.send_result(id_raw, "[]")
-            case Err(FormatError.Signaled(sig)):
+            case Err(.Signaled(sig)):
                 eprint("denim-lsp: `denim fmt --stdin` killed by signal {sig}")
                 self.send_result(id_raw, "[]")
-            case Err(FormatError.Proc(perr)):
+            case Err(.Proc(perr)):
                 eprint("denim-lsp: failed to run `denim fmt --stdin`: {proc_error_desc(perr)}")
                 self.send_result(id_raw, "[]")
         }
@@ -967,29 +967,29 @@ impl Server {
     fn dispatch(mut self, src: []u8) -> DispatchAction {
         doc := json_parse(src) or _ {
             self.send_error("null", -32700, "parse error")
-            return DispatchAction.Continue
+            return .Continue
         }
-        if doc.nodes.len == 0 || doc.nodes[0].kind != JsonKind.Object {
+        if doc.nodes.len == 0 || doc.nodes[0].kind != .Object {
             self.send_error("null", -32600, "invalid request")
-            return DispatchAction.Continue
+            return .Continue
         }
 
         id_opt := doc.obj_get(src, 0, "id")
         method_idx := doc.obj_get(src, 0, "method") or {
             // Do not reply to messages without a method (e.g. client responses).
-            return DispatchAction.Continue
+            return .Continue
         }
 
         if doc.node_string_eq(src, method_idx, "exit") {
             code := if self.shutdown_requested then 0 else 1
-            return DispatchAction.Exit(code)
+            return .Exit(code)
         }
 
         if self.shutdown_requested {
             if id_i := id_opt {
                 self.send_error(doc.node_json_token(src, id_i), -32600, "server is shutting down")
             }
-            return DispatchAction.Continue
+            return .Continue
         }
 
         if !self.initialized {
@@ -1012,23 +1012,23 @@ impl Server {
                         `{"capabilities":{"textDocumentSync":{"openClose":true,"change":1},"documentFormattingProvider":true,"documentSymbolProvider":true,"codeActionProvider":{"codeActionKinds":["quickfix"]},"hoverProvider":true,"definitionProvider":true,"completionProvider":{"triggerCharacters":["."]}},"serverInfo":{"name":"denim-lsp","version":"0.2.0"}}`,
                     )
                 }
-                return DispatchAction.Continue
+                return .Continue
             }
             if id_i := id_opt {
                 self.send_error(doc.node_json_token(src, id_i), -32002, "server not initialized")
             }
-            return DispatchAction.Continue
+            return .Continue
         }
 
         if doc.node_string_eq(src, method_idx, "initialize") {
             if id_i := id_opt {
                 self.send_error(doc.node_json_token(src, id_i), -32600, "already initialized")
             }
-            return DispatchAction.Continue
+            return .Continue
         }
 
         if doc.node_string_eq(src, method_idx, "initialized") {
-            return DispatchAction.Continue
+            return .Continue
         }
 
         if doc.node_string_eq(src, method_idx, "shutdown") {
@@ -1036,28 +1036,28 @@ impl Server {
             if id_i := id_opt {
                 self.send_result(doc.node_json_token(src, id_i), "null")
             }
-            return DispatchAction.Continue
+            return .Continue
         }
 
         if doc.node_string_eq(src, method_idx, "textDocument/didOpen") {
             if p_idx := doc.obj_get(src, 0, "params") {
                 self.handle_did_open(doc, src, p_idx)
             }
-            return DispatchAction.Continue
+            return .Continue
         }
 
         if doc.node_string_eq(src, method_idx, "textDocument/didChange") {
             if p_idx := doc.obj_get(src, 0, "params") {
                 self.handle_did_change(doc, src, p_idx)
             }
-            return DispatchAction.Continue
+            return .Continue
         }
 
         if doc.node_string_eq(src, method_idx, "textDocument/didClose") {
             if p_idx := doc.obj_get(src, 0, "params") {
                 self.handle_did_close(doc, src, p_idx)
             }
-            return DispatchAction.Continue
+            return .Continue
         }
 
         if doc.node_string_eq(src, method_idx, "textDocument/formatting") {
@@ -1068,7 +1068,7 @@ impl Server {
                     case None: self.send_result(id_raw, "[]")
                 }
             }
-            return DispatchAction.Continue
+            return .Continue
         }
 
         if doc.node_string_eq(src, method_idx, "textDocument/documentSymbol") {
@@ -1079,7 +1079,7 @@ impl Server {
                     case None: self.send_result(id_raw, "[]")
                 }
             }
-            return DispatchAction.Continue
+            return .Continue
         }
 
         if doc.node_string_eq(src, method_idx, "textDocument/codeAction") {
@@ -1090,7 +1090,7 @@ impl Server {
                     case None: self.send_result(id_raw, "[]")
                 }
             }
-            return DispatchAction.Continue
+            return .Continue
         }
 
         if doc.node_string_eq(src, method_idx, "textDocument/hover") {
@@ -1101,7 +1101,7 @@ impl Server {
                     case None: self.send_result(id_raw, "null")
                 }
             }
-            return DispatchAction.Continue
+            return .Continue
         }
 
         if doc.node_string_eq(src, method_idx, "textDocument/completion") {
@@ -1112,7 +1112,7 @@ impl Server {
                     case None: self.send_result(id_raw, "[]")
                 }
             }
-            return DispatchAction.Continue
+            return .Continue
         }
 
         if doc.node_string_eq(src, method_idx, "textDocument/definition") {
@@ -1123,14 +1123,14 @@ impl Server {
                     case None: self.send_result(id_raw, "null")
                 }
             }
-            return DispatchAction.Continue
+            return .Continue
         }
 
         // Unknown request -> MethodNotFound; unknown notification -> ignore.
         if id_i := id_opt {
             self.send_error(doc.node_json_token(src, id_i), -32601, "method not found")
         }
-        return DispatchAction.Continue
+        return .Continue
     }
 }
 
@@ -1147,8 +1147,8 @@ fn main() -> int {
                 return if server.shutdown_requested then 0 else 1
             case Some(body):
                 switch server.dispatch(body) {
-                    case DispatchAction.Continue:
-                    case DispatchAction.Exit(code):
+                    case .Continue:
+                    case .Exit(code):
                         return code
                 }
         }
@@ -1164,8 +1164,8 @@ fn main() -> int {
                     break
                 case Some(next_body):
                     switch server.dispatch(next_body) {
-                        case DispatchAction.Continue:
-                        case DispatchAction.Exit(code):
+                        case .Continue:
+                        case .Exit(code):
                             return code
                     }
             }

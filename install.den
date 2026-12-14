@@ -76,17 +76,17 @@ fn os_name(t: TargetOs) -> string {
 
 fn editor_dot_dir(e: Editor) -> string {
     switch e {
-        case Editor.VsCodium:
+        case .VsCodium:
             return ".vscode-oss"
-        case Editor.VsCode:
+        case .VsCode:
             return ".vscode"
-        case Editor.Antigravity:
+        case .Antigravity:
             return ".antigravity-ide"
-        case Editor.Cursor:
+        case .Cursor:
             return ".cursor"
-        case Editor.Windsurf:
+        case .Windsurf:
             return ".windsurf"
-        case Editor.Custom:
+        case .Custom:
             return ""
     }
 }
@@ -126,13 +126,13 @@ fn trim_ascii(s: string) -> string {
 fn parse_os(raw: string) -> Option[TargetOs] {
     s := to_lower_ascii(raw.trim())
     if s == "1" || s == "macos" || s == "mac" || s == "darwin" || s == "osx" {
-        return TargetOs.MacOs
+        return .MacOs
     }
     if s == "2" || s == "linux" {
-        return TargetOs.Linux
+        return .Linux
     }
     if s == "3" || s == "windows" || s == "win" || s == "win32" {
-        return TargetOs.Windows
+        return .Windows
     }
     return None
 }
@@ -140,22 +140,22 @@ fn parse_os(raw: string) -> Option[TargetOs] {
 fn parse_editor(raw: string) -> Option[Editor] {
     s := to_lower_ascii(raw.trim())
     if s == "1" || s == "vscodium" || s == "codium" {
-        return Editor.VsCodium
+        return .VsCodium
     }
     if s == "2" || s == "vscode" || s == "code" {
-        return Editor.VsCode
+        return .VsCode
     }
     if s == "3" || s == "antigravity" || s == "agy" {
-        return Editor.Antigravity
+        return .Antigravity
     }
     if s == "4" || s == "cursor" {
-        return Editor.Cursor
+        return .Cursor
     }
     if s == "5" || s == "windsurf" {
-        return Editor.Windsurf
+        return .Windsurf
     }
     if s == "6" || s == "custom" {
-        return Editor.Custom
+        return .Custom
     }
     return None
 }
@@ -163,11 +163,11 @@ fn parse_editor(raw: string) -> Option[Editor] {
 fn detect_host_os() -> TargetOs {
     if win_os := os.var("OS") {
         if to_lower_ascii(win_os) == "windows_nt" {
-            return TargetOs.Windows
+            return .Windows
         }
     }
     if os.var("WINDIR") != None {
-        return TargetOs.Windows
+        return .Windows
     }
     cmd := proc.Cmd{
         bin: "uname",
@@ -180,14 +180,14 @@ fn detect_host_os() -> TargetOs {
         case Ok(out):
             name := to_lower_ascii(out.stdout.trim())
             if name == "darwin" {
-                return TargetOs.MacOs
+                return .MacOs
             }
             if name == "linux" {
-                return TargetOs.Linux
+                return .Linux
             }
-            return TargetOs.Linux
+            return .Linux
         case Err(_):
-            return TargetOs.Linux
+            return .Linux
     }
 }
 
@@ -197,7 +197,7 @@ fn os_eq(a: TargetOs, b: TargetOs) -> bool {
 
 fn join_for_os(target: TargetOs, base: string, child: string) -> string {
     switch target {
-        case TargetOs.Windows:
+        case .Windows:
             b := []u8(base)
             mut out := strings.Builder{}
             out.write(base)
@@ -206,9 +206,9 @@ fn join_for_os(target: TargetOs, base: string, child: string) -> string {
             }
             out.write(child)
             return out.finish()
-        case TargetOs.MacOs:
+        case .MacOs:
             return path.join(base, child)
-        case TargetOs.Linux:
+        case .Linux:
             return path.join(base, child)
     }
 }
@@ -359,7 +359,7 @@ fn run_checked(bin: string, args: [..]string, dry_run: bool) -> Result[void, str
     switch proc.run(cmd) {
         case Ok(out):
             switch out.exit {
-                case proc.Exit.Code(code):
+                case .Code(code):
                     if code == 0 {
                         return
                     }
@@ -368,7 +368,7 @@ fn run_checked(bin: string, args: [..]string, dry_run: bool) -> Result[void, str
                         return Err("{bin} exited with {code}: {msg}")
                     }
                     return Err("{bin} exited with {code}")
-                case proc.Exit.Signal(sig):
+                case .Signal(sig):
                     return Err("{bin} terminated by signal {sig}")
             }
         case Err(_):
@@ -393,38 +393,38 @@ fn parse_cli(argv: []string) -> Result[Options, string] {
     mut a := args.of(argv)
     for arg := a.next() or e { return Err("{e}") } {
         switch arg {
-            case args.Arg.Flag("-h"), args.Arg.Flag("--help"):
+            case .Flag("-h"), .Flag("--help"):
                 opts.show_help = true
-            case args.Arg.Flag("--copy"):
+            case .Flag("--copy"):
                 opts.copy_mode = true
-            case args.Arg.Flag("--no-build"):
+            case .Flag("--no-build"):
                 opts.no_build = true
-            case args.Arg.Flag("--dry-run"):
+            case .Flag("--dry-run"):
                 opts.dry_run = true
-            case args.Arg.Flag("--os"):
+            case .Flag("--os"):
                 v := a.value() or e { return Err("{e}") }
                 parsed := parse_os(v) or {
                     return Err("unknown OS `{v}` (use macos, linux, or windows)")
                 }
                 opts.os_arg = parsed
-            case args.Arg.Flag("--editor"):
+            case .Flag("--editor"):
                 v := a.value() or e { return Err("{e}") }
                 parsed := parse_editor(v) or {
                     return Err("unknown editor `{v}` (use vscodium, vscode, antigravity, cursor, windsurf, or custom)")
                 }
                 opts.editor_arg = parsed
-            case args.Arg.Flag("--dest"):
+            case .Flag("--dest"):
                 v := a.value() or e { return Err("{e}") }
                 opts.dest_dir = v.clone()
-            case args.Arg.Flag("--home"):
+            case .Flag("--home"):
                 v := a.value() or e { return Err("{e}") }
                 opts.home_override = v.clone()
-            case args.Arg.Flag("--source"):
+            case .Flag("--source"):
                 v := a.value() or e { return Err("{e}") }
                 opts.source_override = v.clone()
-            case args.Arg.Flag(other):
+            case .Flag(other):
                 return Err("unknown argument `{other}` (run with --help)")
-            case args.Arg.Word(other):
+            case .Word(other):
                 return Err("unknown argument `{other}` (run with --help)")
         }
     }
@@ -436,7 +436,7 @@ fn print_cross_os_instructions(target: TargetOs, src_vscode: string, ext_dir: st
     print("Run these commands on your {os_name(target)} machine:")
     print("")
     switch target {
-        case TargetOs.Windows:
+        case .Windows:
             print("  proto build editor\\lsp -o editor\\lsp\\out\\proto_lsp.exe")
             print("  mkdir \"{ext_dir}\"")
             if copy_mode {
@@ -444,7 +444,7 @@ fn print_cross_os_instructions(target: TargetOs, src_vscode: string, ext_dir: st
             } else {
                 print("  mklink /J \"{dest_path}\" \"{src_vscode}\"")
             }
-        case TargetOs.MacOs:
+        case .MacOs:
             print("  proto build editor/lsp -o editor/lsp/out/proto_lsp")
             print("  mkdir -p \"{ext_dir}\"")
             print("  rm -rf \"{dest_path}\"")
@@ -453,7 +453,7 @@ fn print_cross_os_instructions(target: TargetOs, src_vscode: string, ext_dir: st
             } else {
                 print("  ln -s \"{src_vscode}\" \"{dest_path}\"")
             }
-        case TargetOs.Linux:
+        case .Linux:
             print("  proto build editor/lsp -o editor/lsp/out/proto_lsp")
             print("  mkdir -p \"{ext_dir}\"")
             print("  rm -rf \"{dest_path}\"")
@@ -511,7 +511,7 @@ fn resolve_ext_dir(dest_dir: Option[string], editor_arg: Option[Editor], target_
         }
     }
     switch ed {
-        case Editor.Custom:
+        case .Custom:
             custom := prompt_line(mut r, "Extensions directory path: ")
             if custom.len == 0 {
                 fail(2, "extensions directory cannot be empty")
@@ -570,7 +570,7 @@ fn main() {
         lsp_dir := path.join(editor_root, "lsp")
         if file_exists(path.join(lsp_dir, "package.toml")) {
             lsp_out := switch target_os {
-                case TargetOs.Windows:
+                case .Windows:
                     join_for_os(target_os, lsp_dir, "out\\proto_lsp.exe")
                 default:
                     path.join(lsp_dir, "out/proto_lsp")
@@ -581,7 +581,7 @@ fn main() {
     }
 
     switch target_os {
-        case TargetOs.Windows:
+        case .Windows:
             _ := run_checked("cmd", list("/c", "if", "not", "exist", ext_dir.clone(), "mkdir", ext_dir.clone()), opts.dry_run)
             _ := run_checked("cmd", list("/c", "if", "exist", dest_path.clone(), "rmdir", "/s", "/q", dest_path.clone()), opts.dry_run)
             if opts.copy_mode {

@@ -22,27 +22,27 @@ function resolveLspBin(configuredPath, extensionDir) {
   } catch {
     // Keep extensionDir as passed if it cannot be resolved.
   }
-  const sibling = path.resolve(realExtDir, "..", "lsp", "out", "proto_lsp");
+  const sibling = path.resolve(realExtDir, "..", "lsp", "out", "denim_lsp");
   if (isExecutable(sibling)) {
     return sibling;
   }
-  const localBin = path.join(os.homedir(), ".local", "bin", "proto-lsp");
+  const localBin = path.join(os.homedir(), ".local", "bin", "denim-lsp");
   if (isExecutable(localBin)) {
     return localBin;
   }
-  return "proto-lsp";
+  return "denim-lsp";
 }
 
-function resolveProtoBin(configuredPath) {
+function resolveDenimBin(configuredPath) {
   const raw = configuredPath ? configuredPath.trim() : "";
-  if (raw && raw !== "proto") {
+  if (raw && raw !== "denim") {
     return raw;
   }
-  const localBin = path.join(os.homedir(), ".local", "bin", "proto");
+  const localBin = path.join(os.homedir(), ".local", "bin", "denim");
   if (isExecutable(localBin)) {
     return localBin;
   }
-  return raw || "proto";
+  return raw || "denim";
 }
 
 function encodeFrame(payload) {
@@ -54,7 +54,7 @@ function encodeFrame(payload) {
 class LspClient {
   constructor({
     bin,
-    protoPath,
+    denimPath,
     onNotification,
     onError,
     onExit,
@@ -68,7 +68,7 @@ class LspClient {
     now = () => Date.now(),
   } = {}) {
     this.bin = bin;
-    this.protoPath = protoPath || "proto";
+    this.denimPath = denimPath || "denim";
     this.onNotification = onNotification || (() => {});
     this.onError = onError || (() => {});
     this.onExit = onExit || (() => {});
@@ -160,7 +160,7 @@ class LspClient {
           this.proc = null;
         }
         const stderrLines = this._flushStderr();
-        const err = new Error(`proto-lsp exited (code=${code}, signal=${signal})`);
+        const err = new Error(`denim-lsp exited (code=${code}, signal=${signal})`);
         this._rejectAllPending(err);
         failStart(err);
         if (!wasStopping) {
@@ -185,7 +185,7 @@ class LspClient {
           },
         },
         initializationOptions: {
-          protoPath: this.protoPath,
+          denimPath: this.denimPath,
         },
       })
         .then((result) => {
@@ -206,14 +206,14 @@ class LspClient {
 
   request(method, params, timeoutMs = 15000) {
     if (!this.proc || !this.proc.stdin || this.proc.stdin.destroyed) {
-      return Promise.reject(new Error("proto-lsp is not running"));
+      return Promise.reject(new Error("denim-lsp is not running"));
     }
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         if (this.pending.has(id)) {
           this.pending.delete(id);
-          reject(new Error(`proto-lsp request timed out: ${method}`));
+          reject(new Error(`denim-lsp request timed out: ${method}`));
         }
       }, timeoutMs);
       this.pending.set(id, { resolve, reject, timer });
@@ -257,7 +257,7 @@ class LspClient {
       // Best-effort shutdown.
     }
     this.notify("exit", null);
-    this._rejectAllPending(new Error("proto-lsp stopped"));
+    this._rejectAllPending(new Error("denim-lsp stopped"));
     await new Promise((resolve) => {
       let done = false;
       const finish = () => {
@@ -312,11 +312,11 @@ class LspClient {
 
   _logUnexpectedExit(code, signal, stderrLines) {
     const exitDesc = signal ? `code=${code}, signal=${signal}` : `code=${code}`;
-    this.onLog(`[proto-lsp] exited unexpectedly (${exitDesc})`);
+    this.onLog(`[denim-lsp] exited unexpectedly (${exitDesc})`);
     if (stderrLines.length > 0) {
-      this.onLog(`[proto-lsp] last stderr lines:`);
+      this.onLog(`[denim-lsp] last stderr lines:`);
       for (const line of stderrLines) {
-        this.onLog(`[proto-lsp]   ${line}`);
+        this.onLog(`[denim-lsp]   ${line}`);
       }
     }
   }
@@ -331,14 +331,14 @@ class LspClient {
     );
     if (this._restartTimes.length >= this.maxRestartsPerMinute) {
       this.onLog(
-        `[proto-lsp] stopped restarting after ${this.maxRestartsPerMinute} exits in the last minute`
+        `[denim-lsp] stopped restarting after ${this.maxRestartsPerMinute} exits in the last minute`
       );
       return;
     }
     this._restartTimes.push(nowMs);
     const attempt = this._restartTimes.length;
     this.onLog(
-      `[proto-lsp] restarting (${attempt}/${this.maxRestartsPerMinute} in the last minute)...`
+      `[denim-lsp] restarting (${attempt}/${this.maxRestartsPerMinute} in the last minute)...`
     );
     this._restartTimer = setTimeout(() => {
       this._restartTimer = null;
@@ -350,7 +350,7 @@ class LspClient {
           this.onRestart(caps);
         })
         .catch((err) => {
-          this.onLog(`[proto-lsp] restart failed: ${err.message}`);
+          this.onLog(`[denim-lsp] restart failed: ${err.message}`);
         });
     }, this.restartDelayMs);
   }
@@ -436,5 +436,5 @@ module.exports = {
   LspClient,
   encodeFrame,
   resolveLspBin,
-  resolveProtoBin,
+  resolveDenimBin,
 };

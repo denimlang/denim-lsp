@@ -3,27 +3,27 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const { pathToFileURL } = require("url");
-const { LspClient, resolveLspBin, resolveProtoBin } = require("../lsp_client");
+const { LspClient, resolveLspBin, resolveDenimBin } = require("../lsp_client");
 
 async function main() {
   const extDir = path.resolve(__dirname, "..");
   const lspBin = resolveLspBin("", extDir);
   assert(
-    lspBin.endsWith(path.join("lsp", "out", "proto_lsp")),
-    `expected sibling proto_lsp binary, got: ${lspBin}`
+    lspBin.endsWith(path.join("lsp", "out", "denim_lsp")),
+    `expected sibling denim_lsp binary, got: ${lspBin}`
   );
 
-  // Verify JSON manifests parse cleanly and snippets stay valid Proto.
+  // Verify JSON manifests parse cleanly and snippets stay valid Denim.
   for (const rel of [
     "package.json",
     "language-configuration.json",
-    path.join("snippets", "proto.json"),
-    path.join("syntaxes", "proto.tmLanguage.json"),
+    path.join("snippets", "denim.json"),
+    path.join("syntaxes", "denim.tmLanguage.json"),
   ]) {
     JSON.parse(fs.readFileSync(path.join(extDir, rel), "utf8"));
   }
   const snippets = JSON.parse(
-    fs.readFileSync(path.join(extDir, "snippets", "proto.json"), "utf8")
+    fs.readFileSync(path.join(extDir, "snippets", "denim.json"), "utf8")
   );
   assert(!snippets["Custom format method"], "format snippet must not hijack `fn format`");
   assert(
@@ -31,8 +31,8 @@ async function main() {
     "concept snippet must not emit invalid `-> void`"
   );
 
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "proto_vscode_test_"));
-  const filePath = path.join(tmpDir, "demo.pk");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "denim_vscode_test_"));
+  const filePath = path.join(tmpDir, "demo.den");
   const uri = pathToFileURL(filePath).toString();
 
   const diagWaiters = [];
@@ -50,7 +50,7 @@ async function main() {
 
   const client = new LspClient({
     bin: lspBin,
-    protoPath: resolveProtoBin(process.env.PROTO_BIN || "proto"),
+    denimPath: resolveDenimBin(process.env.DENIM_BIN || "denim"),
     onNotification(method, params) {
       if (method === "textDocument/publishDiagnostics" && diagWaiters.length > 0) {
         const fn = diagWaiters.shift();
@@ -93,7 +93,7 @@ async function main() {
 
     const diagP1 = nextDiagnostics();
     client.notify("textDocument/didOpen", {
-      textDocument: { uri, languageId: "proto", version: 1, text: srcWithErr },
+      textDocument: { uri, languageId: "denim", version: 1, text: srcWithErr },
     });
     const d1 = await diagP1;
     assert.strictEqual(d1.uri, uri);
@@ -306,7 +306,7 @@ process.stdin.on("data", (chunk) => {
 }
 
 async function testAutoRestartAndStderrLogging() {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "proto_vscode_restart_"));
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "denim_vscode_restart_"));
   const fakeBin = makeFakeLspScript(tmpDir);
 
   let fakeNow = 100000;

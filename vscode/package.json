@@ -1,9 +1,9 @@
 {
-  "name": "proto",
-  "displayName": "Proto",
-  "description": "Syntax highlighting, snippets, and Proto language server support (diagnostics, formatting, symbols, quick fixes, hover, completion) for proto-lang (.pk).",
+  "name": "denim",
+  "displayName": "Denim",
+  "description": "Syntax highlighting, snippets, and Denim language server support (diagnostics, formatting, symbols, quick fixes, hover, completion) for Denim (.den).",
   "version": "0.2.0",
-  "publisher": "proto-lang",
+  "publisher": "denimlang",
   "engines": {
     "vscode": "^1.80.0"
   },
@@ -11,48 +11,48 @@
     "Programming Languages"
   ],
   "activationEvents": [
-    "onLanguage:proto"
+    "onLanguage:denim"
   ],
   "main": "./extension.js",
   "contributes": {
     "languages": [
       {
-        "id": "proto",
+        "id": "denim",
         "aliases": [
-          "Proto",
-          "proto"
+          "Denim",
+          "denim"
         ],
         "extensions": [
-          ".pk"
+          ".den"
         ],
         "configuration": "./language-configuration.json"
       }
     ],
     "grammars": [
       {
-        "language": "proto",
-        "scopeName": "source.proto",
-        "path": "./syntaxes/proto.tmLanguage.json"
+        "language": "denim",
+        "scopeName": "source.denim",
+        "path": "./syntaxes/denim.tmLanguage.json"
       }
     ],
     "snippets": [
       {
-        "language": "proto",
-        "path": "./snippets/proto.json"
+        "language": "denim",
+        "path": "./snippets/denim.json"
       }
     ],
     "configuration": {
-      "title": "Proto",
+      "title": "Denim",
       "properties": {
-        "proto.path": {
+        "denim.path": {
           "type": "string",
-          "default": "proto",
-          "description": "Path to the proto compiler binary."
+          "default": "denim",
+          "description": "Path to the denim compiler binary."
         },
-        "proto.lspPath": {
+        "denim.lspPath": {
           "type": "string",
           "default": "",
-          "description": "Path to the proto-lsp binary (auto-detects ../lsp/out/proto_lsp or ~/.local/bin/proto-lsp if empty)."
+          "description": "Path to the denim-lsp binary (auto-detects ../lsp/out/denim_lsp or ~/.local/bin/denim-lsp if empty)."
         }
       }
     }

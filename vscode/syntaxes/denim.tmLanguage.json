@@ -1,7 +1,7 @@
 {
   "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
-  "name": "Proto",
-  "scopeName": "source.proto",
+  "name": "Denim",
+  "scopeName": "source.denim",
   "patterns": [
     { "include": "#comments" },
     { "include": "#switch-labels" },
@@ -25,14 +25,14 @@
     "comments": {
       "patterns": [
         {
-          "name": "comment.line.double-slash.proto",
+          "name": "comment.line.double-slash.denim",
           "match": "//.*$"
         },
         { "include": "#block-comment" }
       ]
     },
     "block-comment": {
-      "name": "comment.block.proto",
+      "name": "comment.block.denim",
       "begin": "/\\*",
       "end": "\\*/",
       "patterns": [
@@ -40,32 +40,32 @@
       ]
     },
     "raw-strings": {
-      "name": "string.quoted.other.raw.proto",
+      "name": "string.quoted.other.raw.denim",
       "begin": "`",
       "end": "`"
     },
     "strings": {
-      "name": "string.quoted.double.proto",
+      "name": "string.quoted.double.denim",
       "begin": "\"",
       "end": "\"|$",
       "patterns": [
         {
-          "name": "constant.character.escape.proto",
+          "name": "constant.character.escape.denim",
           "match": "\\\\[nrt\\\\\"0{}]"
         },
         {
-          "name": "meta.interpolation.proto",
+          "name": "meta.interpolation.denim",
           "begin": "\\{",
           "end": "\\}",
           "beginCaptures": {
-            "0": { "name": "punctuation.section.interpolation.begin.proto" }
+            "0": { "name": "punctuation.section.interpolation.begin.denim" }
           },
           "endCaptures": {
-            "0": { "name": "punctuation.section.interpolation.end.proto" }
+            "0": { "name": "punctuation.section.interpolation.end.denim" }
           },
           "patterns": [
             {
-              "name": "constant.other.format-specifier.proto",
+              "name": "constant.other.format-specifier.denim",
               "match": "(?::[-0]?(?:[0-9]+)?(?:\\.[0-9]+)?[xXb]?|(?<![=!<>])=)(?=\\s*\\})"
             },
             { "include": "#nested-braces" },
@@ -83,12 +83,12 @@
       ]
     },
     "chars": {
-      "name": "string.quoted.single.proto",
+      "name": "string.quoted.single.denim",
       "begin": "'",
       "end": "'|$",
       "patterns": [
         {
-          "name": "constant.character.escape.proto",
+          "name": "constant.character.escape.denim",
           "match": "\\\\(?:[ntr0\\\\']|x[0-9A-Fa-f]{2})"
         }
       ]
@@ -96,27 +96,27 @@
     "numbers": {
       "patterns": [
         {
-          "name": "constant.numeric.hex.proto",
+          "name": "constant.numeric.hex.denim",
           "match": "\\b0[xX][0-9A-Fa-f][0-9A-Fa-f_]*\\b"
         },
         {
-          "name": "constant.numeric.binary.proto",
+          "name": "constant.numeric.binary.denim",
           "match": "\\b0[bB][01][01_]*\\b"
         },
         {
-          "name": "constant.numeric.octal.proto",
+          "name": "constant.numeric.octal.denim",
           "match": "\\b0[oO][0-7][0-7_]*\\b"
         },
         {
-          "name": "constant.numeric.float.proto",
+          "name": "constant.numeric.float.denim",
           "match": "\\b[0-9][0-9_]*\\.[0-9][0-9_]*(?:[eE][+-]?[0-9][0-9_]*)?\\b"
         },
         {
-          "name": "constant.numeric.float.proto",
+          "name": "constant.numeric.float.denim",
           "match": "\\b[0-9][0-9_]*[eE][+-]?[0-9][0-9_]*\\b"
         },
         {
-          "name": "constant.numeric.decimal.proto",
+          "name": "constant.numeric.decimal.denim",
           "match": "\\b(?:0|[1-9][0-9_]*)\\b"
         }
       ]
@@ -126,20 +126,20 @@
         {
           "match": "^\\s*(default)\\s*(:)",
           "captures": {
-            "1": { "name": "keyword.control.default.proto" },
-            "2": { "name": "punctuation.definition.label.proto" }
+            "1": { "name": "keyword.control.default.denim" },
+            "2": { "name": "punctuation.definition.label.denim" }
           }
         },
         {
-          "name": "meta.switch.case.proto",
+          "name": "meta.switch.case.denim",
           "begin": "^\\s*(?:(defer)\\s+)?(case)\\b",
           "end": "(:)|$",
           "beginCaptures": {
-            "1": { "name": "keyword.control.proto" },
-            "2": { "name": "keyword.control.case.proto" }
+            "1": { "name": "keyword.control.denim" },
+            "2": { "name": "keyword.control.case.denim" }
           },
           "endCaptures": {
-            "1": { "name": "punctuation.definition.label.proto" }
+            "1": { "name": "punctuation.definition.label.denim" }
           },
           "patterns": [
             { "include": "#expression" }
@@ -152,23 +152,23 @@
         {
           "match": "\\b(fn)\\s+([A-Za-z_][A-Za-z0-9_]*)",
           "captures": {
-            "1": { "name": "keyword.declaration.function.proto" },
-            "2": { "name": "entity.name.function.proto" }
+            "1": { "name": "keyword.declaration.function.denim" },
+            "2": { "name": "entity.name.function.denim" }
           }
         },
         {
           "match": "\\b(struct|enum|concept)\\s+([A-Z][A-Za-z0-9_]*)",
           "captures": {
-            "1": { "name": "keyword.declaration.proto" },
-            "2": { "name": "entity.name.type.proto" }
+            "1": { "name": "keyword.declaration.denim" },
+            "2": { "name": "entity.name.type.denim" }
           }
         },
         {
           "match": "\\b(type)\\s+([A-Z][A-Za-z0-9_]*)\\s*=\\s*(distinct)\\b",
           "captures": {
-            "1": { "name": "keyword.declaration.proto" },
-            "2": { "name": "entity.name.type.proto" },
-            "3": { "name": "keyword.declaration.proto" }
+            "1": { "name": "keyword.declaration.denim" },
+            "2": { "name": "entity.name.type.denim" },
+            "3": { "name": "keyword.declaration.denim" }
           }
         }
       ]
@@ -176,23 +176,23 @@
     "keywords": {
       "patterns": [
         {
-          "name": "keyword.control.proto",
+          "name": "keyword.control.denim",
           "match": "\\b(?:if|then|else|for|in|switch|case|default|or|return|break|continue|with|defer)\\b"
         },
         {
-          "name": "keyword.declaration.proto",
+          "name": "keyword.declaration.denim",
           "match": "\\b(?:fn|struct|enum|impl|concept|const|type|use|test)\\b"
         },
         {
-          "name": "storage.modifier.proto",
+          "name": "storage.modifier.denim",
           "match": "\\b(?:pub|mut|own|unsafe)\\b"
         },
         {
-          "name": "support.function.builtin.proto",
+          "name": "support.function.builtin.denim",
           "match": "\\b(?:print|eprint|panic|assert|list|try_list)\\b(?=\\s*\\()"
         },
         {
-          "name": "variable.language.self.proto",
+          "name": "variable.language.self.denim",
           "match": "\\bself\\b"
         }
       ]
@@ -200,11 +200,11 @@
     "constants": {
       "patterns": [
         {
-          "name": "constant.language.boolean.proto",
+          "name": "constant.language.boolean.denim",
           "match": "\\b(?:true|false)\\b"
         },
         {
-          "name": "constant.language.proto",
+          "name": "constant.language.denim",
           "match": "\\b(?:None|Some|Ok|Err)\\b"
         }
       ]
@@ -212,21 +212,21 @@
     "types": {
       "patterns": [
         {
-          "name": "storage.type.primitive.proto",
+          "name": "storage.type.primitive.denim",
           "match": "\\b(?:int|i8|i16|i32|i64|u8|u16|u32|u64|w8|w16|w32|w64|f32|f64|bool|string|void|never)\\b"
         },
         {
-          "name": "support.type.builtin.proto",
+          "name": "support.type.builtin.denim",
           "match": "\\b(?:Option|Result|ref|weak|Atomic|Lock|Slot|Alloc|Fs|Net|Proc|Vars|Clock|Random|Key|Ordered|Int)\\b"
         },
         {
-          "name": "entity.name.type.proto",
+          "name": "entity.name.type.denim",
           "match": "\\b[A-Z][A-Za-z0-9_]*\\b"
         }
       ]
     },
     "operators": {
-      "name": "keyword.operator.proto",
+      "name": "keyword.operator.denim",
       "match": "\\.\\.=|\\.\\.|<<=|>>=|=>|->|:=|\\+=|-=|\\*=|/=|%=|&=|\\|=|\\^=|==|!=|<=|>=|&&|\\|\\||<<|>>|[+\\-*/%&|^~!<>?=]"
     }
   }

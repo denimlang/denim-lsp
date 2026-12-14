@@ -315,7 +315,7 @@ fn text_end_pos(text: []u8) -> TextPos {
     return TextPos{line: line, character: utf16}
 }
 
-// Convert 1-based (line, UTF-8 byte column) from `proto check --json` into
+// Convert 1-based (line, UTF-8 byte column) from `denim check --json` into
 // a 0-based UTF-16 character offset on that line for LSP Position.character.
 fn utf8_col_to_utf16(text: []u8, line_1based: int, col_1based: int) -> int {
     if line_1based <= 0 || col_1based <= 1 {

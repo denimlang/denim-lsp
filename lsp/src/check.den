@@ -1,4 +1,4 @@
-// Runs `proto check --json --stdin <path>` and `proto fmt --stdin` via std.proc.run,
+// Runs `denim check --json --stdin <path>` and `denim fmt --stdin` via std.proc.run,
 // translating diagnostics (with context, relatedInformation, fix lines, hint),
 // quick-fix code actions, document outline symbols, and formatting edits.
 
@@ -648,12 +648,12 @@ fn collect_checks(
 }
 
 fn check_document(
-    proto_bin_bytes: []u8
+    denim_bin_bytes: []u8
     uri_bytes: []u8
     path_bytes: []u8
     text_bytes: []u8
 ) -> Result[CheckResult, CheckError] {
-    proto_bin_str := proto_bin_bytes.utf8() or _ {
+    denim_bin_str := denim_bin_bytes.utf8() or _ {
         return Err(CheckError.BytesToString)
     }
     path_str := path_bytes.utf8() or _ {
@@ -664,7 +664,7 @@ fn check_document(
     }
 
     out := proc.run(proc.Cmd{
-        bin: proto_bin_str,
+        bin: denim_bin_str,
         args: list("check", "--json", "--stdin", own path_str),
         dir: None,
         input: text_str,
@@ -672,7 +672,7 @@ fn check_document(
         return Err(CheckError.Proc(e))
     }
 
-    // `proto check --json` prints its JSON object to stdout whether exit status is 0 or 1.
+    // `denim check --json` prints its JSON object to stdout whether exit status is 0 or 1.
     if out.stdout.len == 0 {
         return Err(CheckError.EmptyStdout(out.exit, own out.stderr))
     }
@@ -845,8 +845,8 @@ fn check_document(
     }
 }
 
-fn format_document(proto_bin_bytes: []u8, text_bytes: []u8) -> Result[Option[string], FormatError] {
-    proto_bin_str := proto_bin_bytes.utf8() or _ {
+fn format_document(denim_bin_bytes: []u8, text_bytes: []u8) -> Result[Option[string], FormatError] {
+    denim_bin_str := denim_bin_bytes.utf8() or _ {
         return Err(FormatError.BytesToString)
     }
     text_str := text_bytes.utf8() or _ {
@@ -854,7 +854,7 @@ fn format_document(proto_bin_bytes: []u8, text_bytes: []u8) -> Result[Option[str
     }
 
     out := proc.run(proc.Cmd{
-        bin: proto_bin_str,
+        bin: denim_bin_str,
         args: list("fmt", "--stdin"),
         dir: None,
         input: text_str,
@@ -877,13 +877,13 @@ fn format_document(proto_bin_bytes: []u8, text_bytes: []u8) -> Result[Option[str
 }
 
 fn complete_document(
-    proto_bin_bytes: []u8
+    denim_bin_bytes: []u8
     path_bytes: []u8
     text_bytes: []u8
     line_1: int
     col_1: int
 ) -> Result[[..]LspCompItem, CheckError] {
-    proto_bin_str := proto_bin_bytes.utf8() or _ {
+    denim_bin_str := denim_bin_bytes.utf8() or _ {
         return Err(CheckError.BytesToString)
     }
     path_str := path_bytes.utf8() or _ {
@@ -894,7 +894,7 @@ fn complete_document(
     }
     pos_arg := "{line_1}:{col_1}"
     out := proc.run(proc.Cmd{
-        bin: proto_bin_str,
+        bin: denim_bin_str,
         args: list("check", "--json", "--complete", own pos_arg, "--stdin", own path_str),
         dir: None,
         input: text_str,
@@ -958,13 +958,13 @@ fn complete_document(
 }
 
 fn definition_document(
-    proto_bin_bytes: []u8
+    denim_bin_bytes: []u8
     path_bytes: []u8
     text_bytes: []u8
     line_1: int
     col_1: int
 ) -> Result[Option[DefLocation], CheckError] {
-    proto_bin_str := proto_bin_bytes.utf8() or _ {
+    denim_bin_str := denim_bin_bytes.utf8() or _ {
         return Err(CheckError.BytesToString)
     }
     path_str := path_bytes.utf8() or _ {
@@ -975,7 +975,7 @@ fn definition_document(
     }
     pos_arg := "{line_1}:{col_1}"
     out := proc.run(proc.Cmd{
-        bin: proto_bin_str,
+        bin: denim_bin_str,
         args: list("check", "--json", "--definition", own pos_arg, "--stdin", own path_str),
         dir: None,
         input: text_str,
@@ -1041,13 +1041,13 @@ fn definition_document(
 }
 
 fn hover_document(
-    proto_bin_bytes: []u8
+    denim_bin_bytes: []u8
     path_bytes: []u8
     text_bytes: []u8
     line_1: int
     col_1: int
 ) -> Result[Option[HoverInfo], CheckError] {
-    proto_bin_str := proto_bin_bytes.utf8() or _ {
+    denim_bin_str := denim_bin_bytes.utf8() or _ {
         return Err(CheckError.BytesToString)
     }
     path_str := path_bytes.utf8() or _ {
@@ -1058,7 +1058,7 @@ fn hover_document(
     }
     pos_arg := "{line_1}:{col_1}"
     out := proc.run(proc.Cmd{
-        bin: proto_bin_str,
+        bin: denim_bin_str,
         args: list("check", "--json", "--hover", own pos_arg, "--stdin", own path_str),
         dir: None,
         input: text_str,

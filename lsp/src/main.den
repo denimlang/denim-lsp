@@ -1,10 +1,10 @@
-// Proto Language Server (proto-lsp)
+// Denim Language Server (denim-lsp)
 // Step 1: JSON-RPC 2.0 over stdin/stdout with Content-Length framing,
 // lifecycle (initialize, initialized, shutdown, exit), full text sync
 // (didOpen, didChange, didClose), diagnostics with context, relatedInformation,
-// fix lines, and hint from `proto check --json --stdin <path>`.
+// fix lines, and hint from `denim check --json --stdin <path>`.
 // Step 2: skip stale checks when newer edits are buffered, textDocument/formatting
-// via `proto fmt --stdin`, textDocument/documentSymbol from `outline`, and
+// via `denim fmt --stdin`, textDocument/documentSymbol from `outline`, and
 // textDocument/codeAction quick fixes from `fixes`.
 // Step 3: textDocument/hover on `checks` and `outline`, and textDocument/completion
 // from `outline`.
@@ -29,7 +29,7 @@ enum DispatchAction {
 struct Server {
     initialized: bool
     shutdown_requested: bool
-    proto_bin: [..]u8
+    denim_bin: [..]u8
     out: io.Stream
     docs: [..]OpenDoc
 }
@@ -76,7 +76,7 @@ fn append_check_hover(mut md: [..]u8, chk: LspCheck) {
 
 fn append_sema_hover(mut md: [..]u8, info: HoverInfo) {
     if info.code.len > 0 {
-        buf_push_bytes(mut md, "```proto\n")
+        buf_push_bytes(mut md, "```denim\n")
         buf_push_bytes(mut md, info.code)
         buf_push_bytes(mut md, "\n```")
     }
@@ -234,7 +234,7 @@ impl Server {
         return Server{
             initialized: false,
             shutdown_requested: false,
-            proto_bin: bytes_clone("proto"),
+            denim_bin: bytes_clone("denim"),
             out: out,
             docs: list(),
         }
@@ -333,7 +333,7 @@ impl Server {
                 buf_push_int(mut body, d.end_char)
                 buf_push_bytes(mut body, `}},"severity":`)
                 buf_push_int(mut body, d.severity)
-                buf_push_bytes(mut body, `,"source":"proto","message":`)
+                buf_push_bytes(mut body, `,"source":"denim","message":`)
                 json_push_str(mut body, d.message)
                 if d.related.len > 0 {
                     buf_push_bytes(mut body, `,"relatedInformation":[`)
@@ -387,23 +387,23 @@ impl Server {
             return
         }
         self.docs[idx].needs_check = false
-        switch check_document(self.proto_bin, self.docs[idx].uri, self.docs[idx].path, self.docs[idx].text) {
+        switch check_document(self.denim_bin, self.docs[idx].uri, self.docs[idx].path, self.docs[idx].text) {
             case Ok(res):
                 self.docs[idx].fixes = res.fixes
                 self.docs[idx].symbols = res.symbols
                 self.docs[idx].checks = res.checks
                 self.publish_diagnostics(self.docs[idx].uri, res.diags)
             case Err(CheckError.BytesToString):
-                eprint("proto-lsp: invalid UTF-8; skipping check")
-                self.publish_line1_error(idx, "proto-lsp: invalid UTF-8 in document or path")
+                eprint("denim-lsp: invalid UTF-8; skipping check")
+                self.publish_line1_error(idx, "denim-lsp: invalid UTF-8 in document or path")
             case Err(CheckError.Proc(perr)):
                 mut msg := list()
                 buf_push_bytes(mut msg, `could not start "`)
-                buf_push_bytes(mut msg, self.proto_bin)
+                buf_push_bytes(mut msg, self.denim_bin)
                 buf_push_bytes(mut msg, `": `)
                 buf_push_bytes(mut msg, proc_error_desc(perr))
                 mut log := list()
-                buf_push_bytes(mut log, "proto-lsp: ")
+                buf_push_bytes(mut log, "denim-lsp: ")
                 buf_push_bytes(mut log, msg)
                 log.push('\n')
                 _ := io.stderr().write(log)
@@ -412,7 +412,7 @@ impl Server {
                 exit_desc := proc_exit_desc(exit)
                 preview := first_nonempty_lines(stderr, 4)
                 mut log := list()
-                buf_push_bytes(mut log, "proto-lsp: `proto check --json --stdin` produced empty stdout (")
+                buf_push_bytes(mut log, "denim-lsp: `denim check --json --stdin` produced empty stdout (")
                 buf_push_bytes(mut log, exit_desc)
                 buf_push_bytes(mut log, ")")
                 if preview.len > 0 {
@@ -426,14 +426,14 @@ impl Server {
                     self.publish_line1_error(idx, first)
                 } else {
                     mut fallback := list()
-                    buf_push_bytes(mut fallback, "proto check produced empty stdout (")
+                    buf_push_bytes(mut fallback, "denim check produced empty stdout (")
                     buf_push_bytes(mut fallback, exit_desc)
                     fallback.push(')')
                     self.publish_line1_error(idx, fallback)
                 }
             case Err(CheckError.BadJson(jerr, line, col, pos, stderr)):
                 mut detail := list()
-                buf_push_bytes(mut detail, "bad JSON from proto check at line ")
+                buf_push_bytes(mut detail, "bad JSON from denim check at line ")
                 buf_push_int(mut detail, line)
                 buf_push_bytes(mut detail, ", col ")
                 buf_push_int(mut detail, col)
@@ -442,7 +442,7 @@ impl Server {
                 buf_push_bytes(mut detail, "): ")
                 buf_push_bytes(mut detail, json_error_desc(jerr))
                 mut log := list()
-                buf_push_bytes(mut log, "proto-lsp: ")
+                buf_push_bytes(mut log, "denim-lsp: ")
                 buf_push_bytes(mut log, detail)
                 preview := first_nonempty_lines(stderr, 4)
                 if preview.len > 0 {
@@ -459,10 +459,10 @@ impl Server {
                 }
             case Err(CheckError.BadShape(reason, stderr)):
                 mut detail := list()
-                buf_push_bytes(mut detail, "bad JSON from proto check: ")
+                buf_push_bytes(mut detail, "bad JSON from denim check: ")
                 buf_push_bytes(mut detail, reason)
                 mut log := list()
-                buf_push_bytes(mut log, "proto-lsp: ")
+                buf_push_bytes(mut log, "denim-lsp: ")
                 buf_push_bytes(mut log, detail)
                 preview := first_nonempty_lines(stderr, 4)
                 if preview.len > 0 {
@@ -553,7 +553,7 @@ impl Server {
             self.send_result(id_raw, "[]")
             return
         }
-        switch format_document(self.proto_bin, self.docs[idx].text) {
+        switch format_document(self.denim_bin, self.docs[idx].text) {
             case Ok(Some(formatted)):
                 end := text_end_pos(self.docs[idx].text)
                 mut out := list()
@@ -568,13 +568,13 @@ impl Server {
             case Ok(None):
                 self.send_result(id_raw, "[]")
             case Err(FormatError.BytesToString):
-                eprint("proto-lsp: invalid UTF-8; skipping format")
+                eprint("denim-lsp: invalid UTF-8; skipping format")
                 self.send_result(id_raw, "[]")
             case Err(FormatError.Signaled(sig)):
-                eprint("proto-lsp: `proto fmt --stdin` killed by signal {sig}")
+                eprint("denim-lsp: `denim fmt --stdin` killed by signal {sig}")
                 self.send_result(id_raw, "[]")
             case Err(FormatError.Proc(perr)):
-                eprint("proto-lsp: failed to run `proto fmt --stdin`: {proc_error_desc(perr)}")
+                eprint("denim-lsp: failed to run `denim fmt --stdin`: {proc_error_desc(perr)}")
                 self.send_result(id_raw, "[]")
         }
     }
@@ -762,10 +762,10 @@ impl Server {
         mut el := 0
         mut ec := 0
 
-        // 1. Sema/prover hover from `proto check --json --hover`.
+        // 1. Sema/prover hover from `denim check --json --hover`.
         line_1 := pos_line + 1
         col_1 := utf16_char_to_utf8_col(self.docs[idx].text, pos_line, pos_char)
-        switch hover_document(self.proto_bin, self.docs[idx].path, self.docs[idx].text, line_1, col_1) {
+        switch hover_document(self.denim_bin, self.docs[idx].path, self.docs[idx].text, line_1, col_1) {
             case Ok(Some(info)):
                 append_sema_hover(mut md, info)
                 if info.has_range {
@@ -858,7 +858,7 @@ impl Server {
         }
         line_1 := pos_line + 1
         col_1 := utf16_char_to_utf8_col(self.docs[idx].text, pos_line, pos_char)
-        switch complete_document(self.proto_bin, self.docs[idx].path, self.docs[idx].text, line_1, col_1) {
+        switch complete_document(self.denim_bin, self.docs[idx].path, self.docs[idx].text, line_1, col_1) {
             case Ok(items):
                 mut out := list()
                 out.push('[')
@@ -909,7 +909,7 @@ impl Server {
         }
         line_1 := pos_line + 1
         col_1 := utf16_char_to_utf8_col(self.docs[idx].text, pos_line, pos_char)
-        switch definition_document(self.proto_bin, self.docs[idx].path, self.docs[idx].text, line_1, col_1) {
+        switch definition_document(self.denim_bin, self.docs[idx].path, self.docs[idx].text, line_1, col_1) {
             case Ok(Some(loc)):
                 sl := if loc.line_1 > 0 then loc.line_1 - 1 else 0
                 mut el := if loc.end_line_1 > 0 then loc.end_line_1 - 1 else sl
@@ -996,10 +996,10 @@ impl Server {
             if doc.node_string_eq(src, method_idx, "initialize") {
                 if p_idx := doc.obj_get(src, 0, "params") {
                     if opts_idx := doc.obj_get(src, p_idx, "initializationOptions") {
-                        if pp_idx := doc.obj_get(src, opts_idx, "protoPath") {
+                        if pp_idx := doc.obj_get(src, opts_idx, "denimPath") {
                             if pp := doc.node_string_bytes(src, pp_idx) {
                                 if pp.len > 0 {
-                                    self.proto_bin = pp
+                                    self.denim_bin = pp
                                 }
                             }
                         }
@@ -1009,7 +1009,7 @@ impl Server {
                 if id_i := id_opt {
                     self.send_result(
                         doc.node_json_token(src, id_i),
-                        `{"capabilities":{"textDocumentSync":{"openClose":true,"change":1},"documentFormattingProvider":true,"documentSymbolProvider":true,"codeActionProvider":{"codeActionKinds":["quickfix"]},"hoverProvider":true,"definitionProvider":true,"completionProvider":{"triggerCharacters":["."]}},"serverInfo":{"name":"proto-lsp","version":"0.2.0"}}`,
+                        `{"capabilities":{"textDocumentSync":{"openClose":true,"change":1},"documentFormattingProvider":true,"documentSymbolProvider":true,"codeActionProvider":{"codeActionKinds":["quickfix"]},"hoverProvider":true,"definitionProvider":true,"completionProvider":{"triggerCharacters":["."]}},"serverInfo":{"name":"denim-lsp","version":"0.2.0"}}`,
                     )
                 }
                 return DispatchAction.Continue

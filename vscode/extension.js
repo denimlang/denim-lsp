@@ -1,10 +1,10 @@
 const vscode = require("vscode");
-const { LspClient, resolveLspBin, resolveProtoBin } = require("./lsp_client");
+const { LspClient, resolveLspBin, resolveDenimBin } = require("./lsp_client");
 
 // Language and tool names live here so renaming is a one-place edit.
-const LANG_ID = "proto";
-const SETTING_SECTION = "proto";
-const DIAGNOSTIC_SOURCE = "proto";
+const LANG_ID = "denim";
+const SETTING_SECTION = "denim";
+const DIAGNOSTIC_SOURCE = "denim";
 
 let activeClient = null;
 
@@ -105,25 +105,25 @@ function lspDiagToVsCode(d) {
   return diag;
 }
 
-function isProtoFile(doc) {
+function isDenimFile(doc) {
   return doc && doc.languageId === LANG_ID && doc.uri.scheme === "file";
 }
 
 function activate(context) {
   const collection = vscode.languages.createDiagnosticCollection(DIAGNOSTIC_SOURCE);
-  const output = vscode.window.createOutputChannel("Proto");
+  const output = vscode.window.createOutputChannel("Denim");
   let missingWarned = false;
 
   function getConfig() {
     const cfg = vscode.workspace.getConfiguration(SETTING_SECTION);
     return {
       lspBin: resolveLspBin(cfg.get("lspPath"), __dirname),
-      protoBin: resolveProtoBin(cfg.get("path")),
+      denimBin: resolveDenimBin(cfg.get("path")),
     };
   }
 
   function sendDidOpen(doc) {
-    if (!activeClient || !activeClient.ready || !isProtoFile(doc)) return;
+    if (!activeClient || !activeClient.ready || !isDenimFile(doc)) return;
     activeClient.notify("textDocument/didOpen", {
       textDocument: {
         uri: doc.uri.toString(),
@@ -135,7 +135,7 @@ function activate(context) {
   }
 
   function sendDidChange(doc) {
-    if (!activeClient || !activeClient.ready || !isProtoFile(doc)) return;
+    if (!activeClient || !activeClient.ready || !isDenimFile(doc)) return;
     activeClient.notify("textDocument/didChange", {
       textDocument: {
         uri: doc.uri.toString(),
@@ -146,7 +146,7 @@ function activate(context) {
   }
 
   function sendDidClose(doc) {
-    if (!isProtoFile(doc)) return;
+    if (!isDenimFile(doc)) return;
     collection.delete(doc.uri);
     if (activeClient && activeClient.ready) {
       activeClient.notify("textDocument/didClose", {
@@ -160,11 +160,11 @@ function activate(context) {
       await activeClient.stop();
       activeClient = null;
     }
-    const { lspBin, protoBin } = getConfig();
-    output.appendLine(`[proto-lsp] starting "${lspBin}" with proto="${protoBin}"`);
+    const { lspBin, denimBin } = getConfig();
+    output.appendLine(`[denim-lsp] starting "${lspBin}" with denim="${denimBin}"`);
     const client = new LspClient({
       bin: lspBin,
-      protoPath: protoBin,
+      denimPath: denimBin,
       autoRestart: true,
       onNotification(method, params) {
         if (method === "textDocument/publishDiagnostics" && params && params.uri) {
@@ -176,7 +176,7 @@ function activate(context) {
         }
       },
       onError(err) {
-        output.appendLine(`[proto-lsp] ${err.message}`);
+        output.appendLine(`[denim-lsp] ${err.message}`);
       },
       onLog(line) {
         output.appendLine(line);
@@ -192,11 +192,11 @@ function activate(context) {
       vscode.workspace.textDocuments.forEach(sendDidOpen);
     } catch (err) {
       activeClient = null;
-      output.appendLine(`[proto-lsp] failed to start "${lspBin}": ${err.message}`);
+      output.appendLine(`[denim-lsp] failed to start "${lspBin}": ${err.message}`);
       if (!missingWarned) {
         missingWarned = true;
         vscode.window.showWarningMessage(
-          `Could not start proto-lsp ("${lspBin}"). Build editor/lsp or set "${SETTING_SECTION}.lspPath".`
+          `Could not start denim-lsp ("${lspBin}"). Build editor/lsp or set "${SETTING_SECTION}.lspPath".`
         );
       }
     }
@@ -206,7 +206,7 @@ function activate(context) {
     LANG_ID,
     {
       async provideDocumentFormattingEdits(doc, options) {
-        if (!activeClient || !activeClient.ready || !isProtoFile(doc)) return [];
+        if (!activeClient || !activeClient.ready || !isDenimFile(doc)) return [];
         try {
           const edits = await activeClient.request("textDocument/formatting", {
             textDocument: { uri: doc.uri.toString() },
@@ -221,7 +221,7 @@ function activate(context) {
           );
         } catch (err) {
           if (activeClient && activeClient.ready) {
-            output.appendLine(`[proto-lsp] formatting failed: ${err.message}`);
+            output.appendLine(`[denim-lsp] formatting failed: ${err.message}`);
           }
           return [];
         }
@@ -231,7 +231,7 @@ function activate(context) {
 
   const symbolProvider = vscode.languages.registerDocumentSymbolProvider(LANG_ID, {
     async provideDocumentSymbols(doc) {
-      if (!activeClient || !activeClient.ready || !isProtoFile(doc)) return [];
+      if (!activeClient || !activeClient.ready || !isDenimFile(doc)) return [];
       try {
         const syms = await activeClient.request("textDocument/documentSymbol", {
           textDocument: { uri: doc.uri.toString() },
@@ -249,7 +249,7 @@ function activate(context) {
         );
       } catch (err) {
         if (activeClient && activeClient.ready) {
-          output.appendLine(`[proto-lsp] documentSymbol failed: ${err.message}`);
+          output.appendLine(`[denim-lsp] documentSymbol failed: ${err.message}`);
         }
         return [];
       }
@@ -260,7 +260,7 @@ function activate(context) {
     LANG_ID,
     {
       async provideCodeActions(doc, range, ctx) {
-        if (!activeClient || !activeClient.ready || !isProtoFile(doc)) return [];
+        if (!activeClient || !activeClient.ready || !isDenimFile(doc)) return [];
         const only = ctx.only ? [ctx.only.value] : undefined;
         try {
           const actions = await activeClient.request("textDocument/codeAction", {
@@ -291,7 +291,7 @@ function activate(context) {
           });
         } catch (err) {
           if (activeClient && activeClient.ready) {
-            output.appendLine(`[proto-lsp] codeAction failed: ${err.message}`);
+            output.appendLine(`[denim-lsp] codeAction failed: ${err.message}`);
           }
           return [];
         }
@@ -302,7 +302,7 @@ function activate(context) {
 
   const hoverProvider = vscode.languages.registerHoverProvider(LANG_ID, {
     async provideHover(doc, position) {
-      if (!activeClient || !activeClient.ready || !isProtoFile(doc)) return null;
+      if (!activeClient || !activeClient.ready || !isDenimFile(doc)) return null;
       try {
         const res = await activeClient.request("textDocument/hover", {
           textDocument: { uri: doc.uri.toString() },
@@ -317,7 +317,7 @@ function activate(context) {
         return new vscode.Hover(new vscode.MarkdownString(value));
       } catch (err) {
         if (activeClient && activeClient.ready) {
-          output.appendLine(`[proto-lsp] hover failed: ${err.message}`);
+          output.appendLine(`[denim-lsp] hover failed: ${err.message}`);
         }
         return null;
       }
@@ -328,7 +328,7 @@ function activate(context) {
     LANG_ID,
     {
       async provideCompletionItems(doc, position) {
-        if (!activeClient || !activeClient.ready || !isProtoFile(doc)) return [];
+        if (!activeClient || !activeClient.ready || !isDenimFile(doc)) return [];
         try {
           const items = await activeClient.request("textDocument/completion", {
             textDocument: { uri: doc.uri.toString() },
@@ -372,7 +372,7 @@ function activate(context) {
           });
         } catch (err) {
           if (activeClient && activeClient.ready) {
-            output.appendLine(`[proto-lsp] completion failed: ${err.message}`);
+            output.appendLine(`[denim-lsp] completion failed: ${err.message}`);
           }
           return [];
         }

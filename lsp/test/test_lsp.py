@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""End-to-end pipe test suite for proto-lsp (Steps 1, 2, and 3).
+"""End-to-end pipe test suite for denim-lsp (Steps 1, 2, and 3).
 
-Builds ~/proto/editor/lsp with `proto build`, spawns the binary over real
+Builds ~/proto/editor/lsp with `denim build`, spawns the binary over real
 stdin/stdout pipes, sends Content-Length framed JSON-RPC 2.0 LSP messages,
-and verifies replies, diagnostics (against `proto check --json --stdin`),
+and verifies replies, diagnostics (against `denim check --json --stdin`),
 framing edge cases, and exit codes.
 """
 
@@ -83,15 +83,15 @@ def path_to_uri(path: Path) -> str:
     return "file://" + urllib.parse.quote(str(path))
 
 
-def run_proto_check_json(path: Path, source: str) -> dict:
+def run_denim_check_json(path: Path, source: str) -> dict:
     res = subprocess.run(
-        ["proto", "check", "--json", "--stdin", str(path)],
+        ["denim", "check", "--json", "--stdin", str(path)],
         input=source.encode("utf-8"),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         check=False,
     )
-    assert res.stdout, f"proto check produced empty stdout; stderr={res.stderr.decode()}"
+    assert res.stdout, f"denim check produced empty stdout; stderr={res.stderr.decode()}"
     return json.loads(res.stdout.decode("utf-8"))
 
 
@@ -105,7 +105,7 @@ def utf8_col_to_utf16(source: str, line_1: int, col_1: int) -> int:
 
 
 def expected_lsp_diags(path: Path, source: str) -> list:
-    raw = run_proto_check_json(path, source)
+    raw = run_denim_check_json(path, source)
     top_file = raw.get("file", "")
     sev_map = {"error": 1, "warning": 2, "info": 3, "hint": 4}
     out = []
@@ -148,7 +148,7 @@ def expected_lsp_diags(path: Path, source: str) -> list:
                 "end": {"line": el, "character": ec},
             },
             "severity": sev_map.get(d["severity"], 1),
-            "source": "proto",
+            "source": "denim",
             "message": msg,
         }
         related = []
@@ -190,7 +190,7 @@ def expected_lsp_diags(path: Path, source: str) -> list:
 
 def build_lsp(out_bin: Path) -> None:
     res = subprocess.run(
-        ["proto", "build", str(LSP_DIR), "-o", str(out_bin)],
+        ["denim", "build", str(LSP_DIR), "-o", str(out_bin)],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         check=False,
@@ -198,7 +198,7 @@ def build_lsp(out_bin: Path) -> None:
     if res.returncode != 0:
         sys.stderr.write(res.stdout.decode("utf-8", errors="replace"))
         sys.stderr.write(res.stderr.decode("utf-8", errors="replace"))
-        raise RuntimeError(f"proto build failed with exit code {res.returncode}")
+        raise RuntimeError(f"denim build failed with exit code {res.returncode}")
 
 
 def test_full_lifecycle_and_diagnostics(lsp_bin: Path, tmp_dir: Path) -> None:
@@ -260,7 +260,7 @@ def test_full_lifecycle_and_diagnostics(lsp_bin: Path, tmp_dir: Path) -> None:
         # 4. didOpen with a type/syntax error in a path containing a space (%20 URI decoding).
         spaced_dir = tmp_dir / "my pkg"
         spaced_dir.mkdir(parents=True, exist_ok=True)
-        doc_path = spaced_dir / "sample.pk"
+        doc_path = spaced_dir / "sample.den"
         doc_uri = path_to_uri(doc_path)
 
         bad_src = 'fn main() {\n    x: int = "bad"\n}\n'
@@ -272,7 +272,7 @@ def test_full_lifecycle_and_diagnostics(lsp_bin: Path, tmp_dir: Path) -> None:
                     "params": {
                         "textDocument": {
                             "uri": doc_uri,
-                            "languageId": "proto",
+                            "languageId": "denim",
                             "version": 1,
                             "text": bad_src,
                         }
@@ -286,7 +286,7 @@ def test_full_lifecycle_and_diagnostics(lsp_bin: Path, tmp_dir: Path) -> None:
         assert diag_msg["method"] == "textDocument/publishDiagnostics"
         assert diag_msg["params"]["uri"] == doc_uri
         want = expected_lsp_diags(doc_path, bad_src)
-        assert len(want) >= 1, "expected proto check to report an error for bad_src"
+        assert len(want) >= 1, "expected denim check to report an error for bad_src"
         assert "\nhint: " in diag_msg["params"]["diagnostics"][0]["message"], (
             f"expected hint line under message: {diag_msg['params']['diagnostics']}"
         )
@@ -381,8 +381,8 @@ def test_full_lifecycle_and_diagnostics(lsp_bin: Path, tmp_dir: Path) -> None:
             '[package]\nname = "multipkg"\nversion = "0.1.0"\n',
             encoding="utf-8",
         )
-        a_path = pkg_dir / "src" / "a.pk"
-        b_path = pkg_dir / "src" / "b.pk"
+        a_path = pkg_dir / "src" / "a.den"
+        b_path = pkg_dir / "src" / "b.den"
         a_broken = "fn helper() -> int {\n    return bad_symbol\n}\n"
         b_clean = "fn main() {\n    _ := helper()\n}\n"
         a_path.write_text(a_broken, encoding="utf-8")
@@ -397,7 +397,7 @@ def test_full_lifecycle_and_diagnostics(lsp_bin: Path, tmp_dir: Path) -> None:
                     "params": {
                         "textDocument": {
                             "uri": b_uri,
-                            "languageId": "proto",
+                            "languageId": "denim",
                             "version": 1,
                             "text": b_clean,
                         }
@@ -409,13 +409,13 @@ def test_full_lifecycle_and_diagnostics(lsp_bin: Path, tmp_dir: Path) -> None:
         b_diag = read_frame(proc.stdout)
         assert b_diag["params"]["uri"] == b_uri
         b_diags = b_diag["params"]["diagnostics"]
-        assert len(b_diags) == 1, f"expected 1 package-error summary in b.pk: {b_diag}"
+        assert len(b_diags) == 1, f"expected 1 package-error summary in b.den: {b_diag}"
         assert b_diags[0]["range"]["start"]["line"] == 0 and b_diags[0]["severity"] == 1
         assert (
             "the package does not build:" in b_diags[0]["message"]
             and "bad_symbol" in b_diags[0]["message"]
-            and "a.pk:2)" in b_diags[0]["message"]
-        ), f"unexpected package-error summary in b.pk: {b_diags[0]}"
+            and "a.den:2)" in b_diags[0]["message"]
+        ), f"unexpected package-error summary in b.den: {b_diags[0]}"
 
         a_uri = path_to_uri(a_path)
         proc.stdin.write(
@@ -426,7 +426,7 @@ def test_full_lifecycle_and_diagnostics(lsp_bin: Path, tmp_dir: Path) -> None:
                     "params": {
                         "textDocument": {
                             "uri": a_uri,
-                            "languageId": "proto",
+                            "languageId": "denim",
                             "version": 1,
                             "text": a_broken,
                         }
@@ -440,12 +440,12 @@ def test_full_lifecycle_and_diagnostics(lsp_bin: Path, tmp_dir: Path) -> None:
         assert len(want_a) == 1
         assert a_diag["params"]["uri"] == a_uri
         assert a_diag["params"]["diagnostics"] == want_a, (
-            f"multi-file a.pk mismatch:\n  got:  {a_diag['params']['diagnostics']}\n  want: {want_a}"
+            f"multi-file a.den mismatch:\n  got:  {a_diag['params']['diagnostics']}\n  want: {want_a}"
         )
 
         # 7b. Reject 295: verify `labels` become LSP `relatedInformation` (verbatim text + location)
         #     without copying render.rs wording into `message`.
-        reject_295 = Path.home() / "proto" / "lang" / "tests" / "reject" / "295_r11_captured_closure_mut_arg_callee_arena.pk"
+        reject_295 = Path.home() / "denim" / "lang" / "tests" / "reject" / "295_r11_captured_closure_mut_arg_callee_arena.den"
         assert reject_295.is_file(), f"missing reject 295 test file: {reject_295}"
         r295_src = reject_295.read_text(encoding="utf-8")
         r295_uri = path_to_uri(reject_295)
@@ -457,7 +457,7 @@ def test_full_lifecycle_and_diagnostics(lsp_bin: Path, tmp_dir: Path) -> None:
                     "params": {
                         "textDocument": {
                             "uri": r295_uri,
-                            "languageId": "proto",
+                            "languageId": "denim",
                             "version": 1,
                             "text": r295_src,
                         }
@@ -506,7 +506,7 @@ def test_full_lifecycle_and_diagnostics(lsp_bin: Path, tmp_dir: Path) -> None:
             '[package]\nname = "ctxpkg"\nversion = "0.1.0"\n\n[checks]\nunproved = "error"\n',
             encoding="utf-8",
         )
-        ctx_path = ctx_dir / "src" / "main.pk"
+        ctx_path = ctx_dir / "src" / "main.den"
         ctx_src = "fn add1(x: int) -> int {\n    return x + 1\n}\nfn main() {\n    _ := add1(1)\n}\n"
         ctx_path.write_text(ctx_src, encoding="utf-8")
         ctx_uri = path_to_uri(ctx_path)
@@ -518,7 +518,7 @@ def test_full_lifecycle_and_diagnostics(lsp_bin: Path, tmp_dir: Path) -> None:
                     "params": {
                         "textDocument": {
                             "uri": ctx_uri,
-                            "languageId": "proto",
+                            "languageId": "denim",
                             "version": 1,
                             "text": ctx_src,
                         }
@@ -599,12 +599,12 @@ def apply_text_edits(text: str, edits: list) -> str:
 
 
 def test_step2_features_and_stale_skip(lsp_bin: Path, tmp_dir: Path) -> None:
-    real_proto = shutil.which("proto")
-    assert real_proto is not None, "proto not found on PATH"
-    log_file = tmp_dir / "proto_calls.log"
-    wrapper = tmp_dir / "logged-proto"
+    real_denim = shutil.which("denim")
+    assert real_denim is not None, "denim not found on PATH"
+    log_file = tmp_dir / "denim_calls.log"
+    wrapper = tmp_dir / "logged-denim"
     wrapper.write_text(
-        f'#!/bin/sh\necho "$*" >> "{log_file}"\nexec "{real_proto}" "$@"\n',
+        f'#!/bin/sh\necho "$*" >> "{log_file}"\nexec "{real_denim}" "$@"\n',
         encoding="utf-8",
     )
     wrapper.chmod(wrapper.stat().st_mode | stat.S_IXUSR)
@@ -626,7 +626,7 @@ def test_step2_features_and_stale_skip(lsp_bin: Path, tmp_dir: Path) -> None:
                     "method": "initialize",
                     "params": {
                         "capabilities": {},
-                        "initializationOptions": {"protoPath": str(wrapper)},
+                        "initializationOptions": {"denimPath": str(wrapper)},
                     },
                 }
             )
@@ -638,7 +638,7 @@ def test_step2_features_and_stale_skip(lsp_bin: Path, tmp_dir: Path) -> None:
 
         # 1. Stale check skipping: pipeline didOpen (error) + didChange (error) + didChange (clean)
         #    in one write -> only the newest clean version should be checked and published.
-        stale_path = tmp_dir / "stale.pk"
+        stale_path = tmp_dir / "stale.den"
         stale_uri = path_to_uri(stale_path)
         burst = (
             encode_frame(
@@ -648,7 +648,7 @@ def test_step2_features_and_stale_skip(lsp_bin: Path, tmp_dir: Path) -> None:
                     "params": {
                         "textDocument": {
                             "uri": stale_uri,
-                            "languageId": "proto",
+                            "languageId": "denim",
                             "version": 1,
                             "text": "fn main() {\n    _ := bad1\n}\n",
                         }
@@ -684,10 +684,10 @@ def test_step2_features_and_stale_skip(lsp_bin: Path, tmp_dir: Path) -> None:
         assert diag["params"]["uri"] == stale_uri
         assert diag["params"]["diagnostics"] == [], f"stale edit was checked instead of newest: {diag}"
         calls = [l for l in log_file.read_text(encoding="utf-8").splitlines() if l.startswith("check ")]
-        assert len(calls) == 1, f"expected exactly 1 proto check call for 3 pipelined edits, got {len(calls)}: {calls}"
+        assert len(calls) == 1, f"expected exactly 1 denim check call for 3 pipelined edits, got {len(calls)}: {calls}"
 
-        # 2. textDocument/formatting via `proto fmt --stdin` (EXP-15 comma rules).
-        fmt_path = tmp_dir / "fmt_sample.pk"
+        # 2. textDocument/formatting via `denim fmt --stdin` (EXP-15 comma rules).
+        fmt_path = tmp_dir / "fmt_sample.den"
         fmt_uri = path_to_uri(fmt_path)
         unformatted = (
             "struct Pt {\n"
@@ -710,7 +710,7 @@ def test_step2_features_and_stale_skip(lsp_bin: Path, tmp_dir: Path) -> None:
                     "params": {
                         "textDocument": {
                             "uri": fmt_uri,
-                            "languageId": "proto",
+                            "languageId": "denim",
                             "version": 1,
                             "text": unformatted,
                         }
@@ -822,7 +822,7 @@ def test_step2_features_and_stale_skip(lsp_bin: Path, tmp_dir: Path) -> None:
         assert fmt_err == {"jsonrpc": "2.0", "id": 12, "result": []}, f"expected [] on syntax error: {fmt_err}"
 
         # 3. textDocument/documentSymbol from `outline`.
-        sym_path = tmp_dir / "symbols.pk"
+        sym_path = tmp_dir / "symbols.den"
         sym_uri = path_to_uri(sym_path)
         sym_src = (
             "const LIMIT: int = 10\n"
@@ -855,7 +855,7 @@ def test_step2_features_and_stale_skip(lsp_bin: Path, tmp_dir: Path) -> None:
                     "params": {
                         "textDocument": {
                             "uri": sym_uri,
-                            "languageId": "proto",
+                            "languageId": "denim",
                             "version": 1,
                             "text": sym_src,
                         }
@@ -897,7 +897,7 @@ def test_step2_features_and_stale_skip(lsp_bin: Path, tmp_dir: Path) -> None:
             assert (sr["end"]["line"], sr["end"]["character"]) <= (r["end"]["line"], r["end"]["character"])
 
         # 4. textDocument/codeAction quick fixes from `fixes`.
-        ca_path = tmp_dir / "quickfix.pk"
+        ca_path = tmp_dir / "quickfix.den"
         ca_uri = path_to_uri(ca_path)
         ca_src = "fn main() {\n    x := 1\n    x = 2\n    _ := x\n}\n"
         proc.stdin.write(
@@ -908,7 +908,7 @@ def test_step2_features_and_stale_skip(lsp_bin: Path, tmp_dir: Path) -> None:
                     "params": {
                         "textDocument": {
                             "uri": ca_uri,
-                            "languageId": "proto",
+                            "languageId": "denim",
                             "version": 1,
                             "text": ca_src,
                         }
@@ -1047,7 +1047,7 @@ def test_step3_hover_and_completion(lsp_bin: Path, tmp_dir: Path) -> None:
 
         # 1. Single-file hover on proved check, unproved check (known + missing), outline items,
         #    and null on empty/non-matching positions.
-        src_path = tmp_dir / "step3_hover.pk"
+        src_path = tmp_dir / "step3_hover.den"
         src_uri = path_to_uri(src_path)
         src = (
             "const LIMIT: int = 10\n"                        # line 0
@@ -1088,7 +1088,7 @@ def test_step3_hover_and_completion(lsp_bin: Path, tmp_dir: Path) -> None:
                     "params": {
                         "textDocument": {
                             "uri": src_uri,
-                            "languageId": "proto",
+                            "languageId": "denim",
                             "version": 1,
                             "text": src,
                         }
@@ -1134,19 +1134,19 @@ def test_step3_hover_and_completion(lsp_bin: Path, tmp_dir: Path) -> None:
         assert "overflow check: proved" in val_proved, f"bad proved hover: {val_proved!r}"
         assert "missing:" not in val_proved, f"proved check should not show missing: {val_proved!r}"
 
-        # 1c. Hover on struct `Counter` (line 21, char 15): signature in proto block, no file path.
+        # 1c. Hover on struct `Counter` (line 21, char 15): signature in denim block, no file path.
         h_struct = request_hover(12, src_uri, 21, 15)
         assert h_struct is not None, "expected hover on Counter"
         val_struct = h_struct["contents"]["value"]
-        assert "```proto\nstruct Counter" in val_struct, f"bad struct hover: {val_struct!r}"
-        assert "step3_hover.pk" not in val_struct, f"file path leaked into hover: {val_struct!r}"
+        assert "```denim\nstruct Counter" in val_struct, f"bad struct hover: {val_struct!r}"
+        assert "step3_hover.den" not in val_struct, f"file path leaked into hover: {val_struct!r}"
 
-        # 1d. Hover on method `c.bump()` (line 22, on `bump` at char 7): signature in proto block, no file path.
+        # 1d. Hover on method `c.bump()` (line 22, on `bump` at char 7): signature in denim block, no file path.
         h_method = request_hover(13, src_uri, 22, 7)
         assert h_method is not None, "expected hover on c.bump()"
         val_method = h_method["contents"]["value"]
         assert "fn Counter.bump(mut self)" in val_method, f"bad method hover: {val_method!r}"
-        assert "step3_hover.pk" not in val_method, f"file path leaked into hover: {val_method!r}"
+        assert "step3_hover.den" not in val_method, f"file path leaked into hover: {val_method!r}"
 
         # 1e. Hover on outline function `get_unchecked` (line 24, char 12).
         h_fn = request_hover(14, src_uri, 24, 12)
@@ -1227,7 +1227,7 @@ def test_step3_hover_and_completion(lsp_bin: Path, tmp_dir: Path) -> None:
         )
 
         # 2e. `use std.`, `io.`, `mem.`, `mem.Arena.`, `io.Error.`, and `s.` (`io.Stream` value) completions.
-        std_path = tmp_dir / "std_comp.pk"
+        std_path = tmp_dir / "std_comp.den"
         std_uri = path_to_uri(std_path)
         std_src = (
             "use std.\n"            # line 0: `use std.`
@@ -1250,7 +1250,7 @@ def test_step3_hover_and_completion(lsp_bin: Path, tmp_dir: Path) -> None:
                     "params": {
                         "textDocument": {
                             "uri": std_uri,
-                            "languageId": "proto",
+                            "languageId": "denim",
                             "version": 1,
                             "text": std_src,
                         }
@@ -1314,8 +1314,8 @@ def test_step3_hover_and_completion(lsp_bin: Path, tmp_dir: Path) -> None:
             '[package]\nname = "mf_step3"\nversion = "0.1.0"\n',
             encoding="utf-8",
         )
-        a_path = mf_dir / "src" / "a.pk"
-        b_path = mf_dir / "src" / "b.pk"
+        a_path = mf_dir / "src" / "a.den"
+        b_path = mf_dir / "src" / "b.den"
         a_src = (
             "// pad 1\n"
             "// pad 2\n"
@@ -1348,7 +1348,7 @@ def test_step3_hover_and_completion(lsp_bin: Path, tmp_dir: Path) -> None:
                     "params": {
                         "textDocument": {
                             "uri": b_uri,
-                            "languageId": "proto",
+                            "languageId": "denim",
                             "version": 1,
                             "text": b_src,
                         }
@@ -1368,15 +1368,15 @@ def test_step3_hover_and_completion(lsp_bin: Path, tmp_dir: Path) -> None:
             f"known fact line was not file-local: {val_mf_chk!r}"
         )
 
-        # 3b. Hover on sibling function `pad` (line 6, char 31): shows signature from `src/a.pk`.
+        # 3b. Hover on sibling function `pad` (line 6, char 31): shows signature from `src/a.den`.
         h_mf_pad = request_hover(31, b_uri, 6, 31)
         assert h_mf_pad is not None, "expected sibling-file hover on pad"
         val_mf_pad = h_mf_pad["contents"]["value"]
-        assert "```proto\nfn pad() -> int\n```" in val_mf_pad and "a.pk" not in val_mf_pad, (
+        assert "```denim\nfn pad() -> int\n```" in val_mf_pad and "a.den" not in val_mf_pad, (
             f"bad sibling-file hover: {val_mf_pad!r}"
         )
 
-        # 3c. Completion in `b.pk` includes sibling-file `pad`.
+        # 3c. Completion in `b.den` includes sibling-file `pad`.
         comp_mf = request_comp(32, b_uri, 6, 32)  # after `pa` in `pad()`
         assert [item["label"] for item in comp_mf] == ["pad"], f"missing sibling completion: {comp_mf}"
 
@@ -1431,13 +1431,13 @@ def test_completion_snippets(lsp_bin: Path, tmp_dir: Path) -> None:
                     return msg["result"]
 
         # 1. Option receiver in a void function: or, if, switch as LSP snippets, no `?`.
-        opt_path = tmp_dir / "snip_opt.pk"
+        opt_path = tmp_dir / "snip_opt.den"
         opt_uri = path_to_uri(opt_path)
         opt_src = "fn f(x: Option[int]) {\n    x.\n}\n"
         proc.stdin.write(encode_frame({
             "jsonrpc": "2.0",
             "method": "textDocument/didOpen",
-            "params": {"textDocument": {"uri": opt_uri, "languageId": "proto", "version": 1, "text": opt_src}},
+            "params": {"textDocument": {"uri": opt_uri, "languageId": "denim", "version": 1, "text": opt_src}},
         }))
         proc.stdin.flush()
         _ = read_frame(proc.stdout)
@@ -1547,13 +1547,13 @@ def test_completion_snippets(lsp_bin: Path, tmp_dir: Path) -> None:
             proc.wait()
 
 
-def test_custom_proto_path(lsp_bin: Path, tmp_dir: Path) -> None:
-    real_proto = shutil.which("proto")
-    assert real_proto is not None, "proto not found on PATH"
+def test_custom_denim_path(lsp_bin: Path, tmp_dir: Path) -> None:
+    real_denim = shutil.which("denim")
+    assert real_denim is not None, "denim not found on PATH"
     marker = tmp_dir / "wrapper_used.txt"
-    wrapper = tmp_dir / "custom-proto"
+    wrapper = tmp_dir / "custom-denim"
     wrapper.write_text(
-        f"#!/bin/sh\necho invoked > {marker}\nexec {real_proto} \"$@\"\n",
+        f"#!/bin/sh\necho invoked > {marker}\nexec {real_denim} \"$@\"\n",
         encoding="utf-8",
     )
     wrapper.chmod(wrapper.stat().st_mode | stat.S_IXUSR)
@@ -1575,7 +1575,7 @@ def test_custom_proto_path(lsp_bin: Path, tmp_dir: Path) -> None:
                     "method": "initialize",
                     "params": {
                         "capabilities": {},
-                        "initializationOptions": {"protoPath": str(wrapper)},
+                        "initializationOptions": {"denimPath": str(wrapper)},
                     },
                 }
             )
@@ -1584,7 +1584,7 @@ def test_custom_proto_path(lsp_bin: Path, tmp_dir: Path) -> None:
         reply = read_frame(proc.stdout)
         assert reply["id"] == 1 and "result" in reply
 
-        doc_path = tmp_dir / "custom_path_test.pk"
+        doc_path = tmp_dir / "custom_path_test.den"
         doc_uri = path_to_uri(doc_path)
         proc.stdin.write(
             encode_frame(
@@ -1594,7 +1594,7 @@ def test_custom_proto_path(lsp_bin: Path, tmp_dir: Path) -> None:
                     "params": {
                         "textDocument": {
                             "uri": doc_uri,
-                            "languageId": "proto",
+                            "languageId": "denim",
                             "version": 1,
                             "text": "fn main() {}\n",
                         }
@@ -1606,7 +1606,7 @@ def test_custom_proto_path(lsp_bin: Path, tmp_dir: Path) -> None:
         diag = read_frame(proc.stdout)
         assert diag["method"] == "textDocument/publishDiagnostics"
         assert diag["params"]["diagnostics"] == []
-        assert marker.is_file(), "initializationOptions.protoPath wrapper was not invoked"
+        assert marker.is_file(), "initializationOptions.denimPath wrapper was not invoked"
 
         proc.stdin.write(encode_frame({"jsonrpc": "2.0", "id": 2, "method": "shutdown"}))
         proc.stdin.flush()
@@ -1620,7 +1620,7 @@ def test_custom_proto_path(lsp_bin: Path, tmp_dir: Path) -> None:
             proc.wait()
 
 
-def run_failure_case(lsp_bin: Path, doc_path: Path, doc_text: str, proto_path) -> tuple:
+def run_failure_case(lsp_bin: Path, doc_path: Path, doc_text: str, denim_path) -> tuple:
     proc = subprocess.Popen(
         [str(lsp_bin)],
         stdin=subprocess.PIPE,
@@ -1631,8 +1631,8 @@ def run_failure_case(lsp_bin: Path, doc_path: Path, doc_text: str, proto_path) -
     assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
     try:
         init_params: dict = {"capabilities": {}}
-        if proto_path is not None:
-            init_params["initializationOptions"] = {"protoPath": proto_path}
+        if denim_path is not None:
+            init_params["initializationOptions"] = {"denimPath": denim_path}
         proc.stdin.write(
             encode_frame({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": init_params})
             + encode_frame({"jsonrpc": "2.0", "method": "initialized", "params": {}})
@@ -1650,7 +1650,7 @@ def run_failure_case(lsp_bin: Path, doc_path: Path, doc_text: str, proto_path) -
                     "params": {
                         "textDocument": {
                             "uri": doc_uri,
-                            "languageId": "proto",
+                            "languageId": "denim",
                             "version": 1,
                             "text": doc_text,
                         }
@@ -1678,29 +1678,29 @@ def run_failure_case(lsp_bin: Path, doc_path: Path, doc_text: str, proto_path) -
 
 
 def test_check_failure_reporting(lsp_bin: Path, tmp_dir: Path) -> None:
-    sample_path = tmp_dir / "fail_case.pk"
+    sample_path = tmp_dir / "fail_case.den"
     sample_src = "fn main() {}\n"
 
-    # 1. Repro: package layout error with stray pathprobe.pk at package root (reported via JSON).
+    # 1. Repro: package layout error with stray pathprobe.den at package root (reported via JSON).
     walker_pkg = tmp_dir / "walker_repro"
     (walker_pkg / "src").mkdir(parents=True)
     (walker_pkg / "package.toml").write_text(
         '[package]\nname = "walker"\nversion = "0.1.0"\n',
         encoding="utf-8",
     )
-    walker_main = walker_pkg / "src" / "main.pk"
+    walker_main = walker_pkg / "src" / "main.den"
     walker_src = "fn main() {}\n"
     walker_main.write_text(walker_src, encoding="utf-8")
-    (walker_pkg / "pathprobe.pk").write_text("fn main() {}\n", encoding="utf-8")
+    (walker_pkg / "pathprobe.den").write_text("fn main() {}\n", encoding="utf-8")
     walker_diag, _walker_err = run_failure_case(lsp_bin, walker_main, walker_src, None)
     diags = walker_diag["params"]["diagnostics"]
     assert len(diags) == 1, f"expected 1 line-1 diagnostic for walker repro: {diags}"
     assert diags[0]["range"]["start"]["line"] == 0 and diags[0]["severity"] == 1
     assert (
         "the package does not build:" in diags[0]["message"]
-        and "pathprobe.pk" in diags[0]["message"]
+        and "pathprobe.den" in diags[0]["message"]
         and "src/" in diags[0]["message"]
-    ), f"expected package build error naming pathprobe.pk and src/: {diags[0]}"
+    ), f"expected package build error naming pathprobe.den and src/: {diags[0]}"
 
     # 1b. Multiple errors in another file: line-1 summary names the first and counts the rest.
     multi_pkg = tmp_dir / "other_errs_pkg"
@@ -1709,10 +1709,10 @@ def test_check_failure_reporting(lsp_bin: Path, tmp_dir: Path) -> None:
         '[package]\nname = "other_errs"\nversion = "0.1.0"\n',
         encoding="utf-8",
     )
-    multi_main = multi_pkg / "src" / "main.pk"
+    multi_main = multi_pkg / "src" / "main.den"
     multi_src = "fn main() {}\n"
     multi_main.write_text(multi_src, encoding="utf-8")
-    (multi_pkg / "src" / "bad.pk").write_text(
+    (multi_pkg / "src" / "bad.den").write_text(
         "fn f() -> int {\n    a: int = \"x\"\n    b: int = \"y\"\n    return a + b\n}\n",
         encoding="utf-8",
     )
@@ -1722,12 +1722,12 @@ def test_check_failure_reporting(lsp_bin: Path, tmp_dir: Path) -> None:
     assert mdiags[0]["range"]["start"]["line"] == 0 and mdiags[0]["severity"] == 1
     assert (
         "the package does not build:" in mdiags[0]["message"]
-        and "bad.pk:2)" in mdiags[0]["message"]
+        and "bad.den:2)" in mdiags[0]["message"]
         and "and 1 more in other files" in mdiags[0]["message"]
-    ), f"expected summary with bad.pk:2 and remaining count: {mdiags[0]}"
+    ), f"expected summary with bad.den:2 and remaining count: {mdiags[0]}"
 
     # 2. Could not start binary: names the tried path in both stderr and line-1 diagnostic.
-    missing_bin = str(tmp_dir / "no-such-proto-binary")
+    missing_bin = str(tmp_dir / "no-such-denim-binary")
     start_diag, start_err = run_failure_case(lsp_bin, sample_path, sample_src, missing_bin)
     diags = start_diag["params"]["diagnostics"]
     assert len(diags) == 1, f"expected 1 diagnostic for missing binary: {diags}"
@@ -1740,10 +1740,10 @@ def test_check_failure_reporting(lsp_bin: Path, tmp_dir: Path) -> None:
     )
 
     # 3. Empty stdout with multi-line stderr (including leading blank line).
-    empty_wrapper = tmp_dir / "proto-empty-stdout"
+    empty_wrapper = tmp_dir / "denim-empty-stdout"
     empty_wrapper.write_text(
         "#!/bin/sh\n"
-        "printf '\\nfirst error line from proto\\nsecond detail line\\n' >&2\n"
+        "printf '\\nfirst error line from denim\\nsecond detail line\\n' >&2\n"
         "exit 1\n",
         encoding="utf-8",
     )
@@ -1752,15 +1752,15 @@ def test_check_failure_reporting(lsp_bin: Path, tmp_dir: Path) -> None:
     diags = empty_diag["params"]["diagnostics"]
     assert len(diags) == 1, f"expected 1 diagnostic for empty stdout: {diags}"
     assert diags[0]["range"]["start"]["line"] == 0 and diags[0]["severity"] == 1
-    assert diags[0]["message"] == "first error line from proto", f"bad empty-stdout diag: {diags[0]}"
+    assert diags[0]["message"] == "first error line from denim", f"bad empty-stdout diag: {diags[0]}"
     assert (
         "empty stdout" in empty_err
-        and "first error line from proto" in empty_err
+        and "first error line from denim" in empty_err
         and "second detail line" in empty_err
     ), f"bad empty-stdout stderr log: {empty_err!r}"
 
     # 4a. Bad JSON with stderr: stderr logs where JSON failed, line-1 diagnostic holds first stderr line.
-    bad_json_wrapper = tmp_dir / "proto-bad-json"
+    bad_json_wrapper = tmp_dir / "denim-bad-json"
     bad_json_wrapper.write_text(
         "#!/bin/sh\n"
         "printf '{\\n  \"version\": oops\\n}'\n"
@@ -1779,7 +1779,7 @@ def test_check_failure_reporting(lsp_bin: Path, tmp_dir: Path) -> None:
     )
 
     # 4b. Bad JSON with empty stderr: line-1 diagnostic reports where JSON parsing failed.
-    bad_json_quiet = tmp_dir / "proto-bad-json-quiet"
+    bad_json_quiet = tmp_dir / "denim-bad-json-quiet"
     bad_json_quiet.write_text(
         "#!/bin/sh\n"
         "printf '{\"version\": 1, \"diagnostics\": ['\n"
@@ -1815,7 +1815,7 @@ def test_definition(lsp_bin: Path, tmp_dir: Path) -> None:
         '[package]\nname = "defpkg"\nversion = "0.1.0"\n',
         encoding="utf-8",
     )
-    helper_path = pkg_dir / "src" / "helper.pk"
+    helper_path = pkg_dir / "src" / "helper.den"
     helper_src = (
         '/* café 😀 */ fn remote_add(tag: string, x: int) -> int {\n'
         "    return tag.len + x\n"
@@ -1823,7 +1823,7 @@ def test_definition(lsp_bin: Path, tmp_dir: Path) -> None:
     )
     helper_path.write_text(helper_src, encoding="utf-8")
 
-    main_path = pkg_dir / "src" / "main.pk"
+    main_path = pkg_dir / "src" / "main.den"
     main_src = (
         "use std.fs\n"                                                  # line 0
         "\n"                                                            # line 1
@@ -1868,7 +1868,7 @@ def test_definition(lsp_bin: Path, tmp_dir: Path) -> None:
                     "params": {
                         "textDocument": {
                             "uri": main_uri,
-                            "languageId": "proto",
+                            "languageId": "denim",
                             "version": 1,
                             "text": main_src,
                         }
@@ -1913,7 +1913,7 @@ def test_definition(lsp_bin: Path, tmp_dir: Path) -> None:
         }, f"bad local definition: {local_loc}"
 
         # 2. Function in another file, queried after non-ASCII text on line 5,
-        #    and declared after non-ASCII text on helper.pk line 0.
+        #    and declared after non-ASCII text on helper.den line 0.
         use_remote_s, _ = utf16_col_of(main_src, 5, "remote_add")
         def_remote_s, def_remote_e = utf16_col_of(helper_src, 0, "remote_add")
         remote_loc = request_def(3, main_uri, 5, use_remote_s + 3)
@@ -1931,7 +1931,7 @@ def test_definition(lsp_bin: Path, tmp_dir: Path) -> None:
         assert std_loc is not None, "expected std member definition"
         std_file = Path(urllib.parse.unquote(std_loc["uri"].removeprefix("file://")))
         assert std_file.is_file(), f"std definition file missing: {std_loc}"
-        assert std_file.as_posix().endswith("std/fs/fs.pk"), f"unexpected std file: {std_loc}"
+        assert std_file.as_posix().endswith("std/fs/fs.den"), f"unexpected std file: {std_loc}"
         std_text = std_file.read_text(encoding="utf-8")
         std_line_0 = std_loc["range"]["start"]["line"]
         std_s, std_e = utf16_col_of(std_text, std_line_0, "read")
@@ -1946,7 +1946,7 @@ def test_definition(lsp_bin: Path, tmp_dir: Path) -> None:
         lit_s, _ = utf16_col_of(main_src, 3, "41")
         assert request_def(6, main_uri, 3, lit_s) is None
         assert request_def(7, main_uri, 1, 0) is None
-        assert request_def(8, path_to_uri(pkg_dir / "src" / "missing.pk"), 0, 0) is None
+        assert request_def(8, path_to_uri(pkg_dir / "src" / "missing.den"), 0, 0) is None
 
         # 5. Unsaved buffer edit via didChange (not written to disk) resolves via --stdin.
         unsaved_src = main_src.replace(
@@ -2002,7 +2002,7 @@ def test_hover_sema(lsp_bin: Path, tmp_dir: Path) -> None:
         '[package]\nname = "hoverpkg"\nversion = "0.1.0"\n',
         encoding="utf-8",
     )
-    main_path = pkg_dir / "src" / "main.pk"
+    main_path = pkg_dir / "src" / "main.den"
     main_src = (
         "use std.io\n"                                                   # line 0
         "\n"                                                             # line 1
@@ -2056,7 +2056,7 @@ def test_hover_sema(lsp_bin: Path, tmp_dir: Path) -> None:
                     "params": {
                         "textDocument": {
                             "uri": main_uri,
-                            "languageId": "proto",
+                            "languageId": "denim",
                             "version": 1,
                             "text": main_src,
                         }
@@ -2093,10 +2093,10 @@ def test_hover_sema(lsp_bin: Path, tmp_dir: Path) -> None:
         h_fn = request_hover(2, 16, fn_s + 2)
         assert h_fn is not None, "expected hover on add_one"
         val_fn = h_fn["contents"]["value"]
-        assert val_fn.startswith("```proto\nfn add_one(x: int) -> int\n```\n\nAdds one to x."), (
+        assert val_fn.startswith("```denim\nfn add_one(x: int) -> int\n```\n\nAdds one to x."), (
             f"bad fn+doc hover: {val_fn!r}"
         )
-        assert ".pk" not in val_fn, f"file path leaked into fn hover: {val_fn!r}"
+        assert ".den" not in val_fn, f"file path leaked into fn hover: {val_fn!r}"
         assert h_fn.get("range") == {
             "start": {"line": 16, "character": fn_s},
             "end": {"line": 16, "character": fn_e},
@@ -2107,23 +2107,23 @@ def test_hover_sema(lsp_bin: Path, tmp_dir: Path) -> None:
         h_std = request_hover(3, 17, wa_s + 2)
         assert h_std is not None, "expected hover on io.Stream.write_all"
         val_std = h_std["contents"]["value"]
-        assert "```proto\n" in val_std and "write_all" in val_std, f"bad std method hover: {val_std!r}"
+        assert "```denim\n" in val_std and "write_all" in val_std, f"bad std method hover: {val_std!r}"
         assert "\n\n· std.io" in val_std, f"missing package tag in std hover: {val_std!r}"
-        assert ".pk" not in val_std, f"file path leaked into std hover: {val_std!r}"
+        assert ".den" not in val_std, f"file path leaked into std hover: {val_std!r}"
 
         # 3. Hover on a local with prover facts (`i` inside `for i in 0..items.len`).
         i_s, _ = utf16_col_of(main_src, 10, "[i]")
         h_local = request_hover(4, 10, i_s + 1)
         assert h_local is not None, "expected hover on loop local i"
         val_local = h_local["contents"]["value"]
-        assert "```proto\n" in val_local and "i:" in val_local, f"bad local hover: {val_local!r}"
+        assert "```denim\n" in val_local and "i:" in val_local, f"bad local hover: {val_local!r}"
         assert "\n\nknown\n" in val_local, f"missing known facts section: {val_local!r}"
         known_section = val_local.split("\n\nknown\n", 1)[1].split("\n\n", 1)[0]
         fact_lines = known_section.splitlines()
         assert any("i" in line and "items.len" in line for line in fact_lines), (
             f"expected prover fact for i in 0..items.len, got: {val_local!r}"
         )
-        assert ".pk" not in val_local, f"file path leaked into local hover: {val_local!r}"
+        assert ".den" not in val_local, f"file path leaked into local hover: {val_local!r}"
 
         # 4. Hover on a keyword (`return` on line 4) returns null.
         kw_s, _ = utf16_col_of(main_src, 4, "return")
@@ -2195,13 +2195,13 @@ def main() -> int:
         sys.stderr.write("usage: test_lsp.py [--bin <path>]\n")
         return 2
 
-    with tempfile.TemporaryDirectory(prefix="proto_lsp_test_") as td:
+    with tempfile.TemporaryDirectory(prefix="denim_lsp_test_") as td:
         tmp_dir = Path(td)
         if prebuilt is not None:
             lsp_bin = prebuilt
             print(f"Testing prebuilt binary {lsp_bin} ...")
         else:
-            lsp_bin = tmp_dir / "proto-lsp"
+            lsp_bin = tmp_dir / "denim-lsp"
             print(f"Building {LSP_DIR} -> {lsp_bin} ...")
             build_lsp(lsp_bin)
 
@@ -2223,8 +2223,8 @@ def main() -> int:
         print("Running hover tests (fn+doc, std package, prover facts, keyword null, UTF-16) ...")
         test_hover_sema(lsp_bin, tmp_dir)
 
-        print("Running initializationOptions.protoPath test ...")
-        test_custom_proto_path(lsp_bin, tmp_dir)
+        print("Running initializationOptions.denimPath test ...")
+        test_custom_denim_path(lsp_bin, tmp_dir)
 
         print("Running check failure reporting tests (walker repro, missing bin, empty stdout, bad JSON) ...")
         test_check_failure_reporting(lsp_bin, tmp_dir)

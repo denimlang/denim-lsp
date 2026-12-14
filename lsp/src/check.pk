@@ -421,7 +421,7 @@ fn append_context_fixes_and_hint(
                         } else if fix_file.len > 0 {
                             target_uri = path_to_uri(fix_file)
                             if eb := read_external_file(fix_file) {
-                                ext_buf = eb
+                                ext_buf = own eb
                                 have_target_text = true
                             }
                         }
@@ -674,16 +674,16 @@ fn check_document(
 
     // `proto check --json` prints its JSON object to stdout whether exit status is 0 or 1.
     if out.stdout.len == 0 {
-        return Err(CheckError.EmptyStdout(out.exit, out.stderr))
+        return Err(CheckError.EmptyStdout(out.exit, own out.stderr))
     }
 
     doc := json_parse(out.stdout) or e {
         pos := json_error_pos(e)
         lc := byte_offset_to_line_col_1based(out.stdout, pos)
-        return Err(CheckError.BadJson(e, lc.line, lc.character, pos, out.stderr))
+        return Err(CheckError.BadJson(e, lc.line, lc.character, pos, own out.stderr))
     }
     if doc.nodes.len == 0 || doc.nodes[0].kind != JsonKind.Object {
-        return Err(CheckError.BadShape("root value is not an object", out.stderr))
+        return Err(CheckError.BadShape("root value is not an object", own out.stderr))
     }
 
     mut top_file := [..]u8{}
@@ -692,10 +692,10 @@ fn check_document(
     }
 
     diags_arr := doc.obj_get(out.stdout, 0, "diagnostics") or {
-        return Err(CheckError.BadShape("missing `diagnostics` field", out.stderr))
+        return Err(CheckError.BadShape("missing `diagnostics` field", own out.stderr))
     }
     if doc.nodes[diags_arr].kind != JsonKind.Array {
-        return Err(CheckError.BadShape("`diagnostics` is not an array", out.stderr))
+        return Err(CheckError.BadShape("`diagnostics` is not an array", own out.stderr))
     }
 
     mut out_diags := [..]LspDiag{}
@@ -873,7 +873,7 @@ fn format_document(proto_bin_bytes: []u8, text_bytes: []u8) -> Result[Option[str
     if bytes_eq(out.stdout, text_bytes) {
         return None
     }
-    return out.stdout
+    return own out.stdout
 }
 
 fn complete_document(
@@ -902,18 +902,18 @@ fn complete_document(
         return Err(CheckError.Proc(e))
     }
     if out.stdout.len == 0 {
-        return Err(CheckError.EmptyStdout(out.exit, out.stderr))
+        return Err(CheckError.EmptyStdout(out.exit, own out.stderr))
     }
     doc := json_parse(out.stdout) or e {
         pos := json_error_pos(e)
         lc := byte_offset_to_line_col_1based(out.stdout, pos)
-        return Err(CheckError.BadJson(e, lc.line, lc.character, pos, out.stderr))
+        return Err(CheckError.BadJson(e, lc.line, lc.character, pos, own out.stderr))
     }
     items_arr := doc.obj_get(out.stdout, 0, "items") or {
-        return Err(CheckError.BadShape("missing `items` field", out.stderr))
+        return Err(CheckError.BadShape("missing `items` field", own out.stderr))
     }
     if doc.nodes[items_arr].kind != JsonKind.Array {
-        return Err(CheckError.BadShape("`items` is not an array", out.stderr))
+        return Err(CheckError.BadShape("`items` is not an array", own out.stderr))
     }
     mut items := [..]LspCompItem{}
     mut cur := doc.nodes[items_arr].first_child
@@ -983,45 +983,45 @@ fn definition_document(
         return Err(CheckError.Proc(e))
     }
     if out.stdout.len == 0 {
-        return Err(CheckError.EmptyStdout(out.exit, out.stderr))
+        return Err(CheckError.EmptyStdout(out.exit, own out.stderr))
     }
     doc := json_parse(out.stdout) or e {
         pos := json_error_pos(e)
         lc := byte_offset_to_line_col_1based(out.stdout, pos)
-        return Err(CheckError.BadJson(e, lc.line, lc.character, pos, out.stderr))
+        return Err(CheckError.BadJson(e, lc.line, lc.character, pos, own out.stderr))
     }
     if doc.nodes.len == 0 || doc.nodes[0].kind != JsonKind.Object {
-        return Err(CheckError.BadShape("root value is not an object", out.stderr))
+        return Err(CheckError.BadShape("root value is not an object", own out.stderr))
     }
     def_idx := doc.obj_get(out.stdout, 0, "definition") or {
-        return Err(CheckError.BadShape("missing `definition` field", out.stderr))
+        return Err(CheckError.BadShape("missing `definition` field", own out.stderr))
     }
     if doc.nodes[def_idx].kind == JsonKind.Null {
         return None
     }
     if doc.nodes[def_idx].kind != JsonKind.Object {
-        return Err(CheckError.BadShape("`definition` is not an object or null", out.stderr))
+        return Err(CheckError.BadShape("`definition` is not an object or null", own out.stderr))
     }
     file_idx := doc.obj_get(out.stdout, def_idx, "file") or {
-        return Err(CheckError.BadShape("missing `definition.file` field", out.stderr))
+        return Err(CheckError.BadShape("missing `definition.file` field", own out.stderr))
     }
     file := doc.node_string_bytes(out.stdout, file_idx) or {
-        return Err(CheckError.BadShape("invalid `definition.file` field", out.stderr))
+        return Err(CheckError.BadShape("invalid `definition.file` field", own out.stderr))
     }
     if file.len == 0 {
-        return Err(CheckError.BadShape("empty `definition.file` field", out.stderr))
+        return Err(CheckError.BadShape("empty `definition.file` field", own out.stderr))
     }
     line_idx := doc.obj_get(out.stdout, def_idx, "line") or {
-        return Err(CheckError.BadShape("missing `definition.line` field", out.stderr))
+        return Err(CheckError.BadShape("missing `definition.line` field", own out.stderr))
     }
     res_line_1 := doc.node_int(out.stdout, line_idx) or {
-        return Err(CheckError.BadShape("invalid `definition.line` field", out.stderr))
+        return Err(CheckError.BadShape("invalid `definition.line` field", own out.stderr))
     }
     col_idx := doc.obj_get(out.stdout, def_idx, "col") or {
-        return Err(CheckError.BadShape("missing `definition.col` field", out.stderr))
+        return Err(CheckError.BadShape("missing `definition.col` field", own out.stderr))
     }
     res_col_1 := doc.node_int(out.stdout, col_idx) or {
-        return Err(CheckError.BadShape("invalid `definition.col` field", out.stderr))
+        return Err(CheckError.BadShape("invalid `definition.col` field", own out.stderr))
     }
     res_end_line_1 := switch doc.obj_get(out.stdout, def_idx, "end_line") {
         case Some(el_idx): doc.node_int(out.stdout, el_idx) or res_line_1
@@ -1066,30 +1066,30 @@ fn hover_document(
         return Err(CheckError.Proc(e))
     }
     if out.stdout.len == 0 {
-        return Err(CheckError.EmptyStdout(out.exit, out.stderr))
+        return Err(CheckError.EmptyStdout(out.exit, own out.stderr))
     }
     doc := json_parse(out.stdout) or e {
         pos := json_error_pos(e)
         lc := byte_offset_to_line_col_1based(out.stdout, pos)
-        return Err(CheckError.BadJson(e, lc.line, lc.character, pos, out.stderr))
+        return Err(CheckError.BadJson(e, lc.line, lc.character, pos, own out.stderr))
     }
     if doc.nodes.len == 0 || doc.nodes[0].kind != JsonKind.Object {
-        return Err(CheckError.BadShape("root value is not an object", out.stderr))
+        return Err(CheckError.BadShape("root value is not an object", own out.stderr))
     }
     hover_idx := doc.obj_get(out.stdout, 0, "hover") or {
-        return Err(CheckError.BadShape("missing `hover` field", out.stderr))
+        return Err(CheckError.BadShape("missing `hover` field", own out.stderr))
     }
     if doc.nodes[hover_idx].kind == JsonKind.Null {
         return None
     }
     if doc.nodes[hover_idx].kind != JsonKind.Object {
-        return Err(CheckError.BadShape("`hover` is not an object or null", out.stderr))
+        return Err(CheckError.BadShape("`hover` is not an object or null", own out.stderr))
     }
     code_idx := doc.obj_get(out.stdout, hover_idx, "code") or {
-        return Err(CheckError.BadShape("missing `hover.code` field", out.stderr))
+        return Err(CheckError.BadShape("missing `hover.code` field", own out.stderr))
     }
     code := doc.node_string_bytes(out.stdout, code_idx) or {
-        return Err(CheckError.BadShape("invalid `hover.code` field", out.stderr))
+        return Err(CheckError.BadShape("invalid `hover.code` field", own out.stderr))
     }
     doc_text := switch doc.obj_get(out.stdout, hover_idx, "doc") {
         case Some(d_idx): doc.node_string_bytes(out.stdout, d_idx) or [..]u8{}

@@ -52,7 +52,7 @@ fn bytes_starts_with(bs: []u8, prefix: []u8) -> bool {
 }
 
 fn bytes_clone(src: []u8) -> [..]u8 {
-    mut out := [..]u8{}
+    mut out := list()
     out.reserve(src.len)
     for b in src {
         out.push(b)
@@ -112,13 +112,13 @@ fn parse_signed_int(bs: []u8) -> Option[int] {
 
 fn hex_val(b: u8) -> Option[int] {
     if b >= '0' && b <= '9' {
-        return (int(b) - int('0'))
+        return (int(b) - '0')
     }
     if b >= 'a' && b <= 'f' {
-        return (10 + int(b) - int('a'))
+        return (10 + int(b) - 'a')
     }
     if b >= 'A' && b <= 'F' {
-        return (10 + int(b) - int('A'))
+        return (10 + int(b) - 'A')
     }
     return None
 }
@@ -126,9 +126,9 @@ fn hex_val(b: u8) -> Option[int] {
 fn push_utf8_codepoint(mut dst: [..]u8, cp: int) {
     if cp < 0 || cp > 0x10FFFF {
         // Replacement character U+FFFD
-        dst.push(u8(0xEF))
-        dst.push(u8(0xBF))
-        dst.push(u8(0xBD))
+        dst.push(0xEF)
+        dst.push(0xBF)
+        dst.push(0xBD)
         return
     }
     if cp <= 0x7F {
@@ -159,7 +159,7 @@ fn uri_to_path(uri: []u8) -> Option[[..]u8] {
     if uri.len >= start + 10 && bytes_starts_with(uri[start..uri.len], localhost) {
         start += 9
     }
-    mut out := [..]u8{}
+    mut out := list()
     out.reserve(uri.len - start)
     mut i := start
     for i < uri.len {
@@ -204,7 +204,7 @@ fn upper_hex_u8(v: int) -> u8 {
 
 // Encode a local filesystem path into a `file://` URI.
 fn path_to_uri(path: []u8) -> [..]u8 {
-    mut out := [..]u8{}
+    mut out := list()
     out.reserve(7 + path.len)
     buf_push_bytes(mut out, "file://")
     for b in path {
@@ -454,7 +454,7 @@ fn first_nonempty_line(text: []u8) -> []u8 {
 
 // Up to `max_lines` non-empty lines from `text` joined with '\n', for stderr logging.
 fn first_nonempty_lines(text: []u8, max_lines: int) -> [..]u8 {
-    mut out := [..]u8{}
+    mut out := list()
     mut count := 0
     mut i := 0
     for i < text.len && count < max_lines {

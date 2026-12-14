@@ -87,7 +87,7 @@ impl FrameReader {
         if content_len > MAX_CONTENT_LENGTH {
             return Err(FrameError.BodyTooLarge)
         }
-        mut body := [..]u8{}
+        mut body := list()
         body.reserve(content_len)
         mut i := 0
         for i < content_len {
@@ -115,7 +115,7 @@ impl FrameReader {
 }
 
 fn write_message(stream: io.Stream, body: []u8) -> Result[void, io.Error] {
-    mut hdr := [..]u8{}
+    mut hdr := list()
     buf_push_bytes(mut hdr, "Content-Length: ")
     buf_push_int(mut hdr, body.len)
     buf_push_bytes(mut hdr, "\r\n\r\n")

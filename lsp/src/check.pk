@@ -244,7 +244,7 @@ fn collect_related(
     path_bytes: []u8
     text_bytes: []u8
 ) -> [..]LspRelated {
-    mut related := [..]LspRelated{}
+    mut related := list()
     labels_idx := doc.obj_get(src, diag_idx, "labels") or {
         return related
     }
@@ -257,13 +257,13 @@ fn collect_related(
         next := doc.nodes[cur].next_sibling
         if doc.nodes[cur].kind == JsonKind.Object {
             lbl_text := switch doc.obj_get(src, cur, "text") {
-                case Some(t_idx): doc.node_string_bytes(src, t_idx) or [..]u8{}
-                case None: [..]u8{}
+                case Some(t_idx): doc.node_string_bytes(src, t_idx) or list()
+                case None: list()
             }
             if lbl_text.len > 0 {
                 lbl_file := switch doc.obj_get(src, cur, "file") {
-                    case Some(f_idx): doc.node_string_bytes(src, f_idx) or [..]u8{}
-                    case None: [..]u8{}
+                    case Some(f_idx): doc.node_string_bytes(src, f_idx) or list()
+                    case None: list()
                 }
                 l1 := switch doc.obj_get(src, cur, "line") {
                     case Some(i): doc.node_int(src, i) or 1
@@ -286,7 +286,7 @@ fn collect_related(
                 mut el := if el1 > 0 then el1 - 1 else sl
                 mut sc := 0
                 mut ec := 0
-                mut rel_uri := [..]u8{}
+                mut rel_uri := list()
 
                 if file_matches_target(lbl_file, top_file, path_bytes) {
                     rel_uri = bytes_clone(uri_bytes)
@@ -362,8 +362,8 @@ fn append_context_fixes_and_hint(
                 next := doc.nodes[cur].next_sibling
                 if doc.nodes[cur].kind == JsonKind.Object {
                     fix_file := switch doc.obj_get(src, cur, "file") {
-                        case Some(ff_idx): doc.node_string_bytes(src, ff_idx) or [..]u8{}
-                        case None: [..]u8{}
+                        case Some(ff_idx): doc.node_string_bytes(src, ff_idx) or list()
+                        case None: list()
                     }
                     fix_line := switch doc.obj_get(src, cur, "line") {
                         case Some(fl_idx): doc.node_int(src, fl_idx) or 0
@@ -374,7 +374,7 @@ fn append_context_fixes_and_hint(
                     text_field := doc.obj_get(src, cur, "text")
                     mut is_null_delete := false
                     mut has_text := false
-                    mut raw_text := [..]u8{}
+                    mut raw_text := list()
                     if t_idx := text_field {
                         switch doc.nodes[t_idx].kind {
                             case JsonKind.Null:
@@ -412,7 +412,7 @@ fn append_context_fixes_and_hint(
 
                     // Record whole-line WorkspaceEdit for textDocument/codeAction.
                     if fix_line > 0 && (has_text || is_null_delete) {
-                        mut target_uri := [..]u8{}
+                        mut target_uri := list()
                         mut have_target_text := false
                         mut ext_buf := ""
                         if same_file {
@@ -432,8 +432,8 @@ fn append_context_fixes_and_hint(
                             line_0 := fix_line - 1
                             mut edit_el := line_0
                             mut edit_ec := line_len
-                            mut new_text := [..]u8{}
-                            mut title := [..]u8{}
+                            mut new_text := list()
+                            mut title := list()
 
                             if has_text {
                                 new_text = bytes_clone(raw_text)
@@ -494,7 +494,7 @@ fn collect_outline_symbols(
     path_bytes: []u8
     text_bytes: []u8
 ) -> [..]LspSymbol {
-    mut symbols := [..]LspSymbol{}
+    mut symbols := list()
     outline_idx := doc.obj_get(src, 0, "outline") or {
         return symbols
     }
@@ -507,13 +507,13 @@ fn collect_outline_symbols(
         next := doc.nodes[cur].next_sibling
         if doc.nodes[cur].kind == JsonKind.Object {
             item_file := switch doc.obj_get(src, cur, "file") {
-                case Some(f_idx): doc.node_string_bytes(src, f_idx) or [..]u8{}
-                case None: [..]u8{}
+                case Some(f_idx): doc.node_string_bytes(src, f_idx) or list()
+                case None: list()
             }
             if file_matches_target(item_file, top_file, path_bytes) {
                 name := switch doc.obj_get(src, cur, "name") {
-                    case Some(n_idx): doc.node_string_bytes(src, n_idx) or [..]u8{}
-                    case None: [..]u8{}
+                    case Some(n_idx): doc.node_string_bytes(src, n_idx) or list()
+                    case None: list()
                 }
                 if name.len > 0 {
                     kind := switch doc.obj_get(src, cur, "kind") {
@@ -576,7 +576,7 @@ fn collect_checks(
     path_bytes: []u8
     text_bytes: []u8
 ) -> [..]LspCheck {
-    mut checks := [..]LspCheck{}
+    mut checks := list()
     checks_idx := doc.obj_get(src, 0, "checks") or {
         return checks
     }
@@ -589,8 +589,8 @@ fn collect_checks(
         next := doc.nodes[cur].next_sibling
         if doc.nodes[cur].kind == JsonKind.Object {
             chk_file := switch doc.obj_get(src, cur, "file") {
-                case Some(f_idx): doc.node_string_bytes(src, f_idx) or [..]u8{}
-                case None: [..]u8{}
+                case Some(f_idx): doc.node_string_bytes(src, f_idx) or list()
+                case None: list()
             }
             if file_matches_target(chk_file, top_file, path_bytes) {
                 line_1 := switch doc.obj_get(src, cur, "line") {
@@ -602,14 +602,14 @@ fn collect_checks(
                     case None: 1
                 }
                 kind := switch doc.obj_get(src, cur, "kind") {
-                    case Some(k_idx): doc.node_string_bytes(src, k_idx) or [..]u8{}
-                    case None: [..]u8{}
+                    case Some(k_idx): doc.node_string_bytes(src, k_idx) or list()
+                    case None: list()
                 }
                 proved := switch doc.obj_get(src, cur, "proved") {
                     case Some(p_idx): doc.node_bool(src, p_idx) or false
                     case None: false
                 }
-                mut known := [..][..]u8{}
+                mut known := list()
                 if ka_idx := doc.obj_get(src, cur, "known") {
                     if doc.nodes[ka_idx].kind == JsonKind.Array {
                         mut kc := doc.nodes[ka_idx].first_child
@@ -625,8 +625,8 @@ fn collect_checks(
                     }
                 }
                 missing := switch doc.obj_get(src, cur, "missing") {
-                    case Some(m_idx): doc.node_string_bytes(src, m_idx) or [..]u8{}
-                    case None: [..]u8{}
+                    case Some(m_idx): doc.node_string_bytes(src, m_idx) or list()
+                    case None: list()
                 }
 
                 line_0 := if line_1 > 0 then line_1 - 1 else 0
@@ -686,9 +686,9 @@ fn check_document(
         return Err(CheckError.BadShape("root value is not an object", own out.stderr))
     }
 
-    mut top_file := [..]u8{}
+    mut top_file := list()
     if f_idx := doc.obj_get(out.stdout, 0, "file") {
-        top_file = doc.node_string_bytes(out.stdout, f_idx) or [..]u8{}
+        top_file = doc.node_string_bytes(out.stdout, f_idx) or list()
     }
 
     diags_arr := doc.obj_get(out.stdout, 0, "diagnostics") or {
@@ -698,19 +698,19 @@ fn check_document(
         return Err(CheckError.BadShape("`diagnostics` is not an array", own out.stderr))
     }
 
-    mut out_diags := [..]LspDiag{}
-    mut out_fixes := [..]LspFix{}
+    mut out_diags := list()
+    mut out_fixes := list()
     mut other_err_count := 0
-    mut other_first_msg := [..]u8{}
-    mut other_first_file := [..]u8{}
+    mut other_first_msg := list()
+    mut other_first_file := list()
     mut other_first_line := 1
     mut cur := doc.nodes[diags_arr].first_child
     for cur >= 0 && cur < doc.nodes.len {
         next := doc.nodes[cur].next_sibling
         if doc.nodes[cur].kind == JsonKind.Object {
-            mut diag_file := [..]u8{}
+            mut diag_file := list()
             if df_idx := doc.obj_get(out.stdout, cur, "file") {
-                diag_file = doc.node_string_bytes(out.stdout, df_idx) or [..]u8{}
+                diag_file = doc.node_string_bytes(out.stdout, df_idx) or list()
             }
 
             severity := switch doc.obj_get(out.stdout, cur, "severity") {
@@ -751,8 +751,8 @@ fn check_document(
                 // Publish message verbatim, with optional context, fix lines, and hint;
                 // labels become LSP relatedInformation; `known` facts are omitted.
                 mut msg := switch doc.obj_get(out.stdout, cur, "message") {
-                    case Some(m_idx): doc.node_string_bytes(out.stdout, m_idx) or [..]u8{}
-                    case None: [..]u8{}
+                    case Some(m_idx): doc.node_string_bytes(out.stdout, m_idx) or list()
+                    case None: list()
                 }
                 append_context_fixes_and_hint(
                     mut msg,
@@ -795,8 +795,8 @@ fn check_document(
                 other_err_count += 1
                 if other_err_count == 1 {
                     other_first_msg = switch doc.obj_get(out.stdout, cur, "message") {
-                        case Some(m_idx): doc.node_string_bytes(out.stdout, m_idx) or [..]u8{}
-                        case None: [..]u8{}
+                        case Some(m_idx): doc.node_string_bytes(out.stdout, m_idx) or list()
+                        case None: list()
                     }
                     other_first_file = diag_file
                     other_first_line = switch doc.obj_get(out.stdout, cur, "line") {
@@ -810,7 +810,7 @@ fn check_document(
     }
 
     if other_err_count > 0 {
-        mut pkg_msg := [..]u8{}
+        mut pkg_msg := list()
         buf_push_bytes(mut pkg_msg, "the package does not build: ")
         buf_push_bytes(mut pkg_msg, other_first_msg)
         buf_push_bytes(mut pkg_msg, " (")
@@ -830,7 +830,7 @@ fn check_document(
             end_char: 0,
             severity: 1,
             message: pkg_msg,
-            related: [..]LspRelated{},
+            related: list(),
         }
         out_diags.push(own pkg_diag)
     }
@@ -915,30 +915,30 @@ fn complete_document(
     if doc.nodes[items_arr].kind != JsonKind.Array {
         return Err(CheckError.BadShape("`items` is not an array", own out.stderr))
     }
-    mut items := [..]LspCompItem{}
+    mut items := list()
     mut cur := doc.nodes[items_arr].first_child
     for cur >= 0 && cur < doc.nodes.len {
         next := doc.nodes[cur].next_sibling
         if doc.nodes[cur].kind == JsonKind.Object {
             label := switch doc.obj_get(out.stdout, cur, "label") {
-                case Some(l_idx): doc.node_string_bytes(out.stdout, l_idx) or [..]u8{}
-                case None: [..]u8{}
+                case Some(l_idx): doc.node_string_bytes(out.stdout, l_idx) or list()
+                case None: list()
             }
             if label.len > 0 {
                 kind_bytes := switch doc.obj_get(out.stdout, cur, "kind") {
-                    case Some(k_idx): doc.node_string_bytes(out.stdout, k_idx) or [..]u8{}
-                    case None: [..]u8{}
+                    case Some(k_idx): doc.node_string_bytes(out.stdout, k_idx) or list()
+                    case None: list()
                 }
                 detail := switch doc.obj_get(out.stdout, cur, "detail") {
-                    case Some(d_idx): doc.node_string_bytes(out.stdout, d_idx) or [..]u8{}
-                    case None: [..]u8{}
+                    case Some(d_idx): doc.node_string_bytes(out.stdout, d_idx) or list()
+                    case None: list()
                 }
-                doc_text := if doc_idx := doc.obj_get(out.stdout, cur, "doc") then doc.node_string_bytes(out.stdout, doc_idx) or [..]u8{} else [..]u8{}
+                doc_text := if doc_idx := doc.obj_get(out.stdout, cur, "doc") then doc.node_string_bytes(out.stdout, doc_idx) or list() else list()
                 sort_text := switch doc.obj_get(out.stdout, cur, "sortText") {
-                    case Some(s_idx): doc.node_string_bytes(out.stdout, s_idx) or [..]u8{}
-                    case None: [..]u8{}
+                    case Some(s_idx): doc.node_string_bytes(out.stdout, s_idx) or list()
+                    case None: list()
                 }
-                snippet := if sn_idx := doc.obj_get(out.stdout, cur, "snippet") then doc.node_string_bytes(out.stdout, sn_idx) or [..]u8{} else [..]u8{}
+                snippet := if sn_idx := doc.obj_get(out.stdout, cur, "snippet") then doc.node_string_bytes(out.stdout, sn_idx) or list() else list()
                 replace_start := if rs_idx := doc.obj_get(out.stdout, cur, "replaceStart") then doc.node_int(out.stdout, rs_idx) or 0 else 0
                 item := LspCompItem{
                     label: label,
@@ -1092,14 +1092,14 @@ fn hover_document(
         return Err(CheckError.BadShape("invalid `hover.code` field", own out.stderr))
     }
     doc_text := switch doc.obj_get(out.stdout, hover_idx, "doc") {
-        case Some(d_idx): doc.node_string_bytes(out.stdout, d_idx) or [..]u8{}
-        case None: [..]u8{}
+        case Some(d_idx): doc.node_string_bytes(out.stdout, d_idx) or list()
+        case None: list()
     }
     pkg := switch doc.obj_get(out.stdout, hover_idx, "package") {
-        case Some(p_idx): doc.node_string_bytes(out.stdout, p_idx) or [..]u8{}
-        case None: [..]u8{}
+        case Some(p_idx): doc.node_string_bytes(out.stdout, p_idx) or list()
+        case None: list()
     }
-    mut facts := [..][..]u8{}
+    mut facts := list()
     if fa_idx := doc.obj_get(out.stdout, hover_idx, "facts") {
         if doc.nodes[fa_idx].kind == JsonKind.Array {
             mut cur := doc.nodes[fa_idx].first_child

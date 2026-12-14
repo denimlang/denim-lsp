@@ -56,7 +56,7 @@ impl JsonParser {
         return JsonParser{
             pos: 0,
             depth: 0,
-            nodes: [..]JsonNode{},
+            nodes: list(),
         }
     }
 
@@ -313,7 +313,7 @@ fn parse_hex4(src: []u8, pos: int) -> Option[int] {
 }
 
 fn json_unescape_slice(raw: []u8) -> Option[[..]u8] {
-    mut out := [..]u8{}
+    mut out := list()
     out.reserve(raw.len)
     mut i := 0
     for i < raw.len {
@@ -333,8 +333,8 @@ fn json_unescape_slice(raw: []u8) -> Option[[..]u8] {
             case '"': out.push('"')
             case '\\': out.push('\\')
             case '/': out.push('/')
-            case 'b': out.push(u8(8))
-            case 'f': out.push(u8(12))
+            case 'b': out.push(8)
+            case 'f': out.push(12)
             case 'n': out.push('\n')
             case 'r': out.push('\r')
             case 't': out.push('\t')

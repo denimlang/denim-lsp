@@ -142,7 +142,7 @@ fn snippet_filter_text(
     for dot_end > start_off && is_ident_ascii(text[dot_end - 1]) {
         dot_end -= 1
     }
-    mut out := [..]u8{}
+    mut out := list()
     buf_push_bytes(mut out, text[start_off..dot_end])
     buf_push_bytes(mut out, label)
     return out
@@ -236,7 +236,7 @@ impl Server {
             shutdown_requested: false,
             proto_bin: bytes_clone("proto"),
             out: out,
-            docs: [..]OpenDoc{},
+            docs: list(),
         }
     }
 
@@ -273,9 +273,9 @@ impl Server {
                     path: path,
                     text: text,
                     needs_check: true,
-                    fixes: [..]LspFix{},
-                    symbols: [..]LspSymbol{},
-                    checks: [..]LspCheck{},
+                    fixes: list(),
+                    symbols: list(),
+                    checks: list(),
                 }
                 self.docs.push(own doc)
         }
@@ -292,7 +292,7 @@ impl Server {
     }
 
     fn send_result(self, id_raw: []u8, result_json: []u8) {
-        mut body := [..]u8{}
+        mut body := list()
         buf_push_bytes(mut body, `{"jsonrpc":"2.0","id":`)
         buf_push_bytes(mut body, id_raw)
         buf_push_bytes(mut body, `,"result":`)
@@ -302,7 +302,7 @@ impl Server {
     }
 
     fn send_error(self, id_raw: []u8, code: int, message: []u8) {
-        mut body := [..]u8{}
+        mut body := list()
         buf_push_bytes(mut body, `{"jsonrpc":"2.0","id":`)
         buf_push_bytes(mut body, id_raw)
         buf_push_bytes(mut body, `,"error":{"code":`)
@@ -314,7 +314,7 @@ impl Server {
     }
 
     fn publish_diagnostics(self, uri: []u8, diags: []LspDiag) {
-        mut body := [..]u8{}
+        mut body := list()
         buf_push_bytes(mut body, `{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":`)
         json_push_str(mut body, uri)
         buf_push_bytes(mut body, `,"diagnostics":[`)
@@ -367,7 +367,7 @@ impl Server {
     }
 
     fn publish_line1_error(self, idx: int, message: []u8) {
-        mut diags := [..]LspDiag{}
+        mut diags := list()
         end_char := line_utf16_len(self.docs[idx].text, 1)
         d := LspDiag{
             start_line: 0,
@@ -376,7 +376,7 @@ impl Server {
             end_char: end_char,
             severity: 1,
             message: bytes_clone(message),
-            related: [..]LspRelated{},
+            related: list(),
         }
         diags.push(own d)
         self.publish_diagnostics(self.docs[idx].uri, diags)
@@ -397,12 +397,12 @@ impl Server {
                 eprint("proto-lsp: invalid UTF-8; skipping check")
                 self.publish_line1_error(idx, "proto-lsp: invalid UTF-8 in document or path")
             case Err(CheckError.Proc(perr)):
-                mut msg := [..]u8{}
+                mut msg := list()
                 buf_push_bytes(mut msg, `could not start "`)
                 buf_push_bytes(mut msg, self.proto_bin)
                 buf_push_bytes(mut msg, `": `)
                 buf_push_bytes(mut msg, proc_error_desc(perr))
-                mut log := [..]u8{}
+                mut log := list()
                 buf_push_bytes(mut log, "proto-lsp: ")
                 buf_push_bytes(mut log, msg)
                 log.push('\n')
@@ -411,7 +411,7 @@ impl Server {
             case Err(CheckError.EmptyStdout(exit, stderr)):
                 exit_desc := proc_exit_desc(exit)
                 preview := first_nonempty_lines(stderr, 4)
-                mut log := [..]u8{}
+                mut log := list()
                 buf_push_bytes(mut log, "proto-lsp: `proto check --json --stdin` produced empty stdout (")
                 buf_push_bytes(mut log, exit_desc)
                 buf_push_bytes(mut log, ")")
@@ -425,14 +425,14 @@ impl Server {
                 if first.len > 0 {
                     self.publish_line1_error(idx, first)
                 } else {
-                    mut fallback := [..]u8{}
+                    mut fallback := list()
                     buf_push_bytes(mut fallback, "proto check produced empty stdout (")
                     buf_push_bytes(mut fallback, exit_desc)
                     fallback.push(')')
                     self.publish_line1_error(idx, fallback)
                 }
             case Err(CheckError.BadJson(jerr, line, col, pos, stderr)):
-                mut detail := [..]u8{}
+                mut detail := list()
                 buf_push_bytes(mut detail, "bad JSON from proto check at line ")
                 buf_push_int(mut detail, line)
                 buf_push_bytes(mut detail, ", col ")
@@ -441,7 +441,7 @@ impl Server {
                 buf_push_int(mut detail, pos)
                 buf_push_bytes(mut detail, "): ")
                 buf_push_bytes(mut detail, json_error_desc(jerr))
-                mut log := [..]u8{}
+                mut log := list()
                 buf_push_bytes(mut log, "proto-lsp: ")
                 buf_push_bytes(mut log, detail)
                 preview := first_nonempty_lines(stderr, 4)
@@ -458,10 +458,10 @@ impl Server {
                     self.publish_line1_error(idx, detail)
                 }
             case Err(CheckError.BadShape(reason, stderr)):
-                mut detail := [..]u8{}
+                mut detail := list()
                 buf_push_bytes(mut detail, "bad JSON from proto check: ")
                 buf_push_bytes(mut detail, reason)
-                mut log := [..]u8{}
+                mut log := list()
                 buf_push_bytes(mut log, "proto-lsp: ")
                 buf_push_bytes(mut log, detail)
                 preview := first_nonempty_lines(stderr, 4)
@@ -532,7 +532,7 @@ impl Server {
         uri_idx := doc.obj_get(src, td, "uri") or { return }
         uri := doc.node_string_bytes(src, uri_idx) or { return }
         self.remove_doc(uri)
-        empty := [..]LspDiag{}
+        empty := list()
         self.publish_diagnostics(uri, empty)
     }
 
@@ -556,7 +556,7 @@ impl Server {
         switch format_document(self.proto_bin, self.docs[idx].text) {
             case Ok(Some(formatted)):
                 end := text_end_pos(self.docs[idx].text)
-                mut out := [..]u8{}
+                mut out := list()
                 buf_push_bytes(mut out, `[{"range":{"start":{"line":0,"character":0},"end":{"line":`)
                 buf_push_int(mut out, end.line)
                 buf_push_bytes(mut out, `,"character":`)
@@ -596,7 +596,7 @@ impl Server {
             self.send_result(id_raw, "[]")
             return
         }
-        mut out := [..]u8{}
+        mut out := list()
         out.push('[')
         for i in 0..self.docs[idx].symbols.len {
             if i > 0 {
@@ -680,7 +680,7 @@ impl Server {
             self.send_result(id_raw, "[]")
             return
         }
-        mut out := [..]u8{}
+        mut out := list()
         out.push('[')
         mut emitted := 0
         for i in 0..self.docs[idx].fixes.len {
@@ -755,7 +755,7 @@ impl Server {
             return
         }
 
-        mut md := [..]u8{}
+        mut md := list()
         mut has_range := false
         mut sl := 0
         mut sc := 0
@@ -808,7 +808,7 @@ impl Server {
             self.send_result(id_raw, "null")
             return
         }
-        mut out := [..]u8{}
+        mut out := list()
         buf_push_bytes(mut out, `{"contents":{"kind":"markdown","value":`)
         json_push_str(mut out, md)
         out.push('}')
@@ -860,7 +860,7 @@ impl Server {
         col_1 := utf16_char_to_utf8_col(self.docs[idx].text, pos_line, pos_char)
         switch complete_document(self.proto_bin, self.docs[idx].path, self.docs[idx].text, line_1, col_1) {
             case Ok(items):
-                mut out := [..]u8{}
+                mut out := list()
                 out.push('[')
                 for i in 0..items.len {
                     with item := items[i] {
@@ -915,7 +915,7 @@ impl Server {
                 mut el := if loc.end_line_1 > 0 then loc.end_line_1 - 1 else sl
                 mut sc := 0
                 mut ec := 0
-                mut target_uri := [..]u8{}
+                mut target_uri := list()
                 if bytes_eq(self.docs[idx].path, loc.file) {
                     target_uri = bytes_clone(self.docs[idx].uri)
                     sc = utf8_col_to_utf16(self.docs[idx].text, loc.line_1, loc.col_1)
@@ -944,7 +944,7 @@ impl Server {
                 } else if el == sl && ec < sc {
                     ec = sc
                 }
-                mut out := [..]u8{}
+                mut out := list()
                 buf_push_bytes(mut out, `{"uri":`)
                 json_push_str(mut out, target_uri)
                 buf_push_bytes(mut out, `,"range":{"start":{"line":`)

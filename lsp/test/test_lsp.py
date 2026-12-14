@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """End-to-end pipe test suite for denim-lsp (Steps 1, 2, and 3).
 
-Builds ~/proto/editor/lsp with `denim build`, spawns the binary over real
+Builds ~/denim/editor/lsp with `denim build`, spawns the binary over real
 stdin/stdout pipes, sends Content-Length framed JSON-RPC 2.0 LSP messages,
 and verifies replies, diagnostics (against `denim check --json --stdin`),
 framing edge cases, and exit codes.

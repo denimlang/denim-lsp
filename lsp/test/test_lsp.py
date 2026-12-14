@@ -827,6 +827,9 @@ def test_step2_features_and_stale_skip(lsp_bin: Path, tmp_dir: Path) -> None:
         sym_src = (
             "const LIMIT: int = 10\n"
             "type Percent = int in 0..=100\n"
+            "concept Show {\n"
+            "    fn show(self) -> string\n"
+            "}\n"
             "enum Mode {\n"
             "    Fast\n"
             "    Safe\n"
@@ -881,6 +884,7 @@ def test_step2_features_and_stale_skip(lsp_bin: Path, tmp_dir: Path) -> None:
         assert got_names_kinds == [
             ("LIMIT", 14),
             ("Percent", 26),
+            ("Show", 11),
             ("Mode", 10),
             ("Counter", 23),
             ("Counter.bump", 6),
@@ -1055,25 +1059,26 @@ def test_step3_hover_and_completion(lsp_bin: Path, tmp_dir: Path) -> None:
             "        self.val += 1\n"                        # line 6
             "    }\n"                                        # line 7
             "}\n"                                            # line 8
-            "fn get_unchecked(a: []int, idx: int) -> int {\n"  # line 9
-            "    return a[idx]\n"                            # line 10 (bounds: runtime, known + missing)
-            "}\n"                                            # line 11
-            "fn proved_add() -> int {\n"                     # line 12
-            "    mut s := 0\n"                               # line 13
-            "    for i in 0..5 {\n"                          # line 14
-            "        s += i\n"                               # line 15 (overflow: proved)
-            "    }\n"                                        # line 16
-            "    return s\n"                                 # line 17
-            "}\n"                                            # line 18
-            "fn main() {\n"                                  # line 19
-            "    mut c := Counter{ val: LIMIT }\n"           # line 20
-            "    c.bump()\n"                                 # line 21
-            "    xs := [1, 2, 3]\n"                           # line 22
-            "    _ := get_unchecked(xs, proved_add())\n"     # line 23
-            "}\n"                                            # line 24
-            'test "smoke" {\n'                               # line 25
-            "    assert(1 == 1)\n"                           # line 26
-            "}\n"                                            # line 27
+            "fn get_unchecked(a: []int, idx: int, take: bool) -> int {\n"  # line 9
+            "    if take { return a[idx] }\n"                # line 10 (bounds: runtime, known + missing)
+            "    return 0\n"                                 # line 11
+            "}\n"                                            # line 12
+            "fn proved_add() -> int {\n"                     # line 13
+            "    mut s := 0\n"                               # line 14
+            "    for i in 0..5 {\n"                          # line 15
+            "        s += i\n"                               # line 16 (overflow: proved)
+            "    }\n"                                        # line 17
+            "    return s\n"                                 # line 18
+            "}\n"                                            # line 19
+            "fn main() {\n"                                  # line 20
+            "    mut c := Counter{ val: LIMIT }\n"           # line 21
+            "    c.bump()\n"                                 # line 22
+            "    xs := [1, 2, 3]\n"                           # line 23
+            "    _ := get_unchecked(xs, proved_add(), false)\n"  # line 24
+            "}\n"                                            # line 25
+            'test "smoke" {\n'                               # line 26
+            "    assert(1 == 1)\n"                           # line 27
+            "}\n"                                            # line 28
         )
         proc.stdin.write(
             encode_frame(
@@ -1114,42 +1119,42 @@ def test_step3_hover_and_completion(lsp_bin: Path, tmp_dir: Path) -> None:
             assert reply["id"] == req_id
             return reply["result"]
 
-        # 1a. Hover on unproved bounds check `a[idx]` (line 10, on `idx` at char 14).
-        h_bounds = request_hover(10, src_uri, 10, 14)
+        # 1a. Hover on unproved bounds check `a[idx]` (line 10, on `idx` at char 21).
+        h_bounds = request_hover(10, src_uri, 10, 21)
         assert h_bounds is not None, "expected hover on bounds check"
         val_bounds = h_bounds["contents"]["value"]
         assert "bounds check: runtime" in val_bounds, f"bad bounds hover: {val_bounds!r}"
         assert "- known: a.len >= 0" in val_bounds, f"missing known fact: {val_bounds!r}"
         assert "- missing: idx >= 0, and idx < a.len" in val_bounds, f"missing fact absent: {val_bounds!r}"
 
-        # 1b. Hover on proved overflow check `s += i` (line 15, char 10).
-        h_proved = request_hover(11, src_uri, 15, 10)
+        # 1b. Hover on proved overflow check `s += i` (line 16, char 10).
+        h_proved = request_hover(11, src_uri, 16, 10)
         assert h_proved is not None, "expected hover on proved overflow check"
         val_proved = h_proved["contents"]["value"]
         assert "overflow check: proved" in val_proved, f"bad proved hover: {val_proved!r}"
         assert "missing:" not in val_proved, f"proved check should not show missing: {val_proved!r}"
 
-        # 1c. Hover on struct `Counter` (line 20, char 15): signature in proto block, no file path.
-        h_struct = request_hover(12, src_uri, 20, 15)
+        # 1c. Hover on struct `Counter` (line 21, char 15): signature in proto block, no file path.
+        h_struct = request_hover(12, src_uri, 21, 15)
         assert h_struct is not None, "expected hover on Counter"
         val_struct = h_struct["contents"]["value"]
         assert "```proto\nstruct Counter" in val_struct, f"bad struct hover: {val_struct!r}"
         assert "step3_hover.pk" not in val_struct, f"file path leaked into hover: {val_struct!r}"
 
-        # 1d. Hover on method `c.bump()` (line 21, on `bump` at char 7): signature in proto block, no file path.
-        h_method = request_hover(13, src_uri, 21, 7)
+        # 1d. Hover on method `c.bump()` (line 22, on `bump` at char 7): signature in proto block, no file path.
+        h_method = request_hover(13, src_uri, 22, 7)
         assert h_method is not None, "expected hover on c.bump()"
         val_method = h_method["contents"]["value"]
         assert "fn Counter.bump(mut self)" in val_method, f"bad method hover: {val_method!r}"
         assert "step3_hover.pk" not in val_method, f"file path leaked into hover: {val_method!r}"
 
-        # 1e. Hover on outline function `get_unchecked` (line 23, char 12).
-        h_fn = request_hover(14, src_uri, 23, 12)
+        # 1e. Hover on outline function `get_unchecked` (line 24, char 12).
+        h_fn = request_hover(14, src_uri, 24, 12)
         assert h_fn is not None, "expected hover on get_unchecked"
         val_fn = h_fn["contents"]["value"]
-        assert "fn get_unchecked(a: []int, idx: int) -> int" in val_fn, f"bad fn hover: {val_fn!r}"
+        assert "fn get_unchecked(a: []int, idx: int, take: bool) -> int" in val_fn, f"bad fn hover: {val_fn!r}"
 
-        # 1f. Hover on leading whitespace of line 10 (`return` before check) -> null.
+        # 1f. Hover on leading whitespace of line 10 (`if` before check) -> null.
         h_none = request_hover(15, src_uri, 10, 1)
         assert h_none is None, f"expected null hover on whitespace, got: {h_none}"
 
@@ -1174,8 +1179,8 @@ def test_step3_hover_and_completion(lsp_bin: Path, tmp_dir: Path) -> None:
             assert reply["id"] == req_id
             return reply["result"]
 
-        # 2a. General completion at start of line 20 (empty prefix): includes top-level items, builtins, keywords; excludes tests & methods.
-        comp_all = request_comp(20, src_uri, 20, 0)
+        # 2a. General completion at start of line 21 (empty prefix): includes top-level items, builtins, keywords; excludes tests & methods.
+        comp_all = request_comp(20, src_uri, 21, 0)
         labels_all = [item["label"] for item in comp_all]
         for expected in ("LIMIT", "Counter", "get_unchecked", "proved_add", "main", "print", "assert", "int", "return"):
             assert expected in labels_all, f"missing {expected} in completions: {labels_all}"
@@ -1184,13 +1189,13 @@ def test_step3_hover_and_completion(lsp_bin: Path, tmp_dir: Path) -> None:
             f"methods should not appear in non-dot completions: {labels_all}"
         )
 
-        # 2b. Prefix completion after `get` on line 23 (`    _ := get_unchecked...`, char 13 = after `get`).
-        comp_pref = request_comp(21, src_uri, 23, 13)
+        # 2b. Prefix completion after `get` on line 24 (`    _ := get_unchecked...`, char 13 = after `get`).
+        comp_pref = request_comp(21, src_uri, 24, 13)
         assert [item["label"] for item in comp_pref] == ["get_unchecked"], f"bad prefix completion: {comp_pref}"
         assert comp_pref[0]["kind"] == 3  # Function
 
-        # 2c. Dot completion after `c.` on line 21 (`    c.bump()`, char 6 = right after `.`): field `val` + method `bump`.
-        comp_dot = request_comp(22, src_uri, 21, 6)
+        # 2c. Dot completion after `c.` on line 22 (`    c.bump()`, char 6 = right after `.`): field `val` + method `bump`.
+        comp_dot = request_comp(22, src_uri, 22, 6)
         dot_labels = [item["label"] for item in comp_dot]
         assert "val" in dot_labels and "bump" in dot_labels, f"expected field val and method bump: {comp_dot}"
         bump_item = next(item for item in comp_dot if item["label"] == "bump")
@@ -1215,7 +1220,7 @@ def test_step3_hover_and_completion(lsp_bin: Path, tmp_dir: Path) -> None:
         proc.stdin.flush()
         _ = read_frame(proc.stdout)  # syntax error diagnostics
 
-        comp_typing = request_comp(23, src_uri, 21, 6)
+        comp_typing = request_comp(23, src_uri, 22, 6)
         typing_labels = [item["label"] for item in comp_typing]
         assert "val" in typing_labels and "bump" in typing_labels, (
             f"completion failed during transient syntax error: {comp_typing}"
@@ -1257,7 +1262,7 @@ def test_step3_hover_and_completion(lsp_bin: Path, tmp_dir: Path) -> None:
         _ = read_frame(proc.stdout)
 
         std_mods = [i["label"] for i in request_comp(24, std_uri, 0, 8)]
-        for mod in ("fs", "io", "mem", "os", "path", "proc", "sim", "strings", "utf8"):
+        for mod in ("fmt", "fs", "io", "math", "mem", "os", "path", "proc", "rand", "sim", "strings", "utf8"):
             assert mod in std_mods, f"missing std.{mod} in use std. completion: {std_mods}"
         assert "core" not in std_mods, f"internal core must not appear in use std.: {std_mods}"
 
@@ -1374,6 +1379,159 @@ def test_step3_hover_and_completion(lsp_bin: Path, tmp_dir: Path) -> None:
         # 3c. Completion in `b.pk` includes sibling-file `pad`.
         comp_mf = request_comp(32, b_uri, 6, 32)  # after `pa` in `pad()`
         assert [item["label"] for item in comp_mf] == ["pad"], f"missing sibling completion: {comp_mf}"
+
+        proc.stdin.write(encode_frame({"jsonrpc": "2.0", "id": 99, "method": "shutdown"}))
+        proc.stdin.flush()
+        _ = read_frame(proc.stdout)
+        proc.stdin.write(encode_frame({"jsonrpc": "2.0", "method": "exit"}))
+        proc.stdin.flush()
+        stderr_text = proc.stderr.read().decode("utf-8", errors="replace")
+        assert proc.wait(timeout=5) == 0
+        assert stderr_text == "", f"unexpected stderr: {stderr_text}"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+
+def test_completion_snippets(lsp_bin: Path, tmp_dir: Path) -> None:
+    proc = subprocess.Popen(
+        [str(lsp_bin)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    assert proc.stdin and proc.stdout and proc.stderr
+    try:
+        proc.stdin.write(encode_frame({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"processId": os.getpid(), "rootUri": None, "capabilities": {}},
+        }))
+        proc.stdin.flush()
+        _ = read_frame(proc.stdout)
+        proc.stdin.write(encode_frame({"jsonrpc": "2.0", "method": "initialized", "params": {}}))
+        proc.stdin.flush()
+
+        def request_comp(req_id: int, uri: str, line: int, character: int) -> list:
+            proc.stdin.write(encode_frame({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "textDocument/completion",
+                "params": {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": line, "character": character},
+                },
+            }))
+            proc.stdin.flush()
+            while True:
+                msg = read_frame(proc.stdout)
+                if msg.get("id") == req_id:
+                    return msg["result"]
+
+        # 1. Option receiver in a void function: or, if, switch as LSP snippets, no `?`.
+        opt_path = tmp_dir / "snip_opt.pk"
+        opt_uri = path_to_uri(opt_path)
+        opt_src = "fn f(x: Option[int]) {\n    x.\n}\n"
+        proc.stdin.write(encode_frame({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {"textDocument": {"uri": opt_uri, "languageId": "proto", "version": 1, "text": opt_src}},
+        }))
+        proc.stdin.flush()
+        _ = read_frame(proc.stdout)
+
+        items = request_comp(2, opt_uri, 1, 6)
+        by_label = {item["label"]: item for item in items}
+        for label in ("or", "if", "switch"):
+            assert label in by_label, f"missing {label} snippet: {items}"
+            it = by_label[label]
+            assert it["kind"] == 15, f"expected Snippet kind 15 for {label}: {it}"
+            assert it["insertTextFormat"] == 2, f"expected insertTextFormat 2 for {label}: {it}"
+            assert it["filterText"] == f"x.{label}", f"bad filterText for {label}: {it}"
+            assert it["textEdit"]["range"] == {
+                "start": {"line": 1, "character": 4},
+                "end": {"line": 1, "character": 6},
+            }, f"bad textEdit range for {label}: {it}"
+        assert by_label["or"]["textEdit"]["newText"] == "x or $0", by_label["or"]
+        assert "if ${1:v} := x {" in by_label["if"]["textEdit"]["newText"], by_label["if"]
+        assert "switch x {" in by_label["switch"]["textEdit"]["newText"], by_label["switch"]
+        assert "?" not in by_label, f"unexpected `?` in void fn: {items}"
+
+        # 2. Option-returning fn adds `?` snippet.
+        opt_ret_src = "fn f(x: Option[int]) -> Option[int] {\n    x.\n    return None\n}\n"
+        proc.stdin.write(encode_frame({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didChange",
+            "params": {"textDocument": {"uri": opt_uri, "version": 2}, "contentChanges": [{"text": opt_ret_src}]},
+        }))
+        proc.stdin.flush()
+        _ = read_frame(proc.stdout)
+
+        items_ret = request_comp(3, opt_uri, 1, 6)
+        by_label_ret = {item["label"]: item for item in items_ret}
+        assert "?" in by_label_ret, f"missing `?` snippet: {items_ret}"
+        q_item = by_label_ret["?"]
+        assert q_item["kind"] == 15 and q_item["insertTextFormat"] == 2, q_item
+        assert q_item["filterText"] == "x.?", q_item
+        assert q_item["textEdit"] == {
+            "range": {"start": {"line": 1, "character": 4}, "end": {"line": 1, "character": 6}},
+            "newText": "x?",
+        }, q_item
+
+        # 3. Result receiver with prefix (`r.sw`) and plain method (`r.`) separation.
+        res_src = "enum E { Bad }\nfn f(r: Result[int, E]) -> Result[int, E] {\n    r.sw\n    return r\n}\n"
+        proc.stdin.write(encode_frame({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didChange",
+            "params": {"textDocument": {"uri": opt_uri, "version": 3}, "contentChanges": [{"text": res_src}]},
+        }))
+        proc.stdin.flush()
+        _ = read_frame(proc.stdout)
+
+        items_res = request_comp(4, opt_uri, 2, 8)
+        assert len(items_res) == 1 and items_res[0]["label"] == "switch", f"bad Result prefix items: {items_res}"
+        sw = items_res[0]
+        assert sw["kind"] == 15 and sw["insertTextFormat"] == 2, sw
+        assert sw["filterText"] == "r.switch", sw
+        assert sw["textEdit"]["range"] == {
+            "start": {"line": 2, "character": 4},
+            "end": {"line": 2, "character": 8},
+        }, sw
+
+        # Plain method on Result (`is_ok`) stays non-snippet.
+        res_dot_src = "enum E { Bad }\nfn f(r: Result[int, E]) {\n    r.\n}\n"
+        proc.stdin.write(encode_frame({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didChange",
+            "params": {"textDocument": {"uri": opt_uri, "version": 4}, "contentChanges": [{"text": res_dot_src}]},
+        }))
+        proc.stdin.flush()
+        _ = read_frame(proc.stdout)
+        items_res_dot = request_comp(5, opt_uri, 2, 6)
+        by_res = {item["label"]: item for item in items_res_dot}
+        assert "is_ok" in by_res and "insertTextFormat" not in by_res["is_ok"], by_res.get("is_ok")
+        assert "textEdit" not in by_res["is_ok"], by_res["is_ok"]
+
+        # 4. UTF-16 replaceStart with non-BMP emoji before the receiver on the same line.
+        utf16_src = 'fn f(x: Option[int]) {\n    _ := "😀"; x.\n}\n'
+        proc.stdin.write(encode_frame({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didChange",
+            "params": {"textDocument": {"uri": opt_uri, "version": 5}, "contentChanges": [{"text": utf16_src}]},
+        }))
+        proc.stdin.flush()
+        _ = read_frame(proc.stdout)
+        # Line 1: `    _ := "` (10) + `😀` (2 UTF-16) + `"; ` (3) = 15 UTF-16 before `x.`.
+        items_u16 = request_comp(6, opt_uri, 1, 17)
+        by_u16 = {item["label"]: item for item in items_u16}
+        assert "or" in by_u16, f"missing UTF-16 snippet: {items_u16}"
+        assert by_u16["or"]["textEdit"]["range"] == {
+            "start": {"line": 1, "character": 15},
+            "end": {"line": 1, "character": 17},
+        }, by_u16["or"]
+        assert by_u16["or"]["filterText"] == "x.or", by_u16["or"]
 
         proc.stdin.write(encode_frame({"jsonrpc": "2.0", "id": 99, "method": "shutdown"}))
         proc.stdin.flush()
@@ -1971,6 +2129,29 @@ def test_hover_sema(lsp_bin: Path, tmp_dir: Path) -> None:
         kw_s, _ = utf16_col_of(main_src, 4, "return")
         assert request_hover(5, 4, kw_s + 1) is None
 
+        # 5. Completion for `add_one` includes its doc comment as LSP `documentation`.
+        proc.stdin.write(
+            encode_frame(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 6,
+                    "method": "textDocument/completion",
+                    "params": {
+                        "textDocument": {"uri": main_uri},
+                        "position": {"line": 16, "character": fn_s + 2},
+                    },
+                }
+            )
+        )
+        proc.stdin.flush()
+        comp_reply = read_frame(proc.stdout)
+        assert comp_reply["id"] == 6
+        add_one_comp = next((item for item in comp_reply["result"] if item["label"] == "add_one"), None)
+        assert add_one_comp is not None and add_one_comp.get("documentation") == {
+            "kind": "markdown",
+            "value": "Adds one to x.",
+        }, f"expected completion documentation for add_one: {add_one_comp}"
+
         proc.stdin.write(
             encode_frame({"jsonrpc": "2.0", "id": 99, "method": "shutdown"})
             + encode_frame({"jsonrpc": "2.0", "method": "exit"})
@@ -2032,6 +2213,9 @@ def main() -> int:
 
         print("Running Step 3 tests (hover on checks, completion and hover from outline) ...")
         test_step3_hover_and_completion(lsp_bin, tmp_dir)
+
+        print("Running completion snippet tests (Option/Result textEdit, insertTextFormat, UTF-16) ...")
+        test_completion_snippets(lsp_bin, tmp_dir)
 
         print("Running definition tests (local, cross-file, std, null, UTF-16) ...")
         test_definition(lsp_bin, tmp_dir)

@@ -16,7 +16,13 @@ function resolveLspBin(configuredPath, extensionDir) {
   if (configuredPath && configuredPath.trim()) {
     return configuredPath.trim();
   }
-  const sibling = path.resolve(extensionDir, "..", "lsp", "out", "proto_lsp");
+  let realExtDir = extensionDir;
+  try {
+    realExtDir = fs.realpathSync(extensionDir);
+  } catch {
+    // Keep extensionDir as passed if it cannot be resolved.
+  }
+  const sibling = path.resolve(realExtDir, "..", "lsp", "out", "proto_lsp");
   if (isExecutable(sibling)) {
     return sibling;
   }
@@ -46,12 +52,34 @@ function encodeFrame(payload) {
 }
 
 class LspClient {
-  constructor({ bin, protoPath, onNotification, onError, onExit } = {}) {
+  constructor({
+    bin,
+    protoPath,
+    onNotification,
+    onError,
+    onExit,
+    onLog,
+    onRestart,
+    autoRestart = false,
+    maxRestartsPerMinute = 3,
+    restartWindowMs = 60000,
+    restartDelayMs = 100,
+    maxStderrLines = 20,
+    now = () => Date.now(),
+  } = {}) {
     this.bin = bin;
     this.protoPath = protoPath || "proto";
     this.onNotification = onNotification || (() => {});
     this.onError = onError || (() => {});
     this.onExit = onExit || (() => {});
+    this.onLog = onLog || (() => {});
+    this.onRestart = onRestart || (() => {});
+    this.autoRestart = Boolean(autoRestart);
+    this.maxRestartsPerMinute = maxRestartsPerMinute;
+    this.restartWindowMs = restartWindowMs;
+    this.restartDelayMs = restartDelayMs;
+    this.maxStderrLines = maxStderrLines;
+    this.now = now;
 
     this.proc = null;
     this.nextId = 1;
@@ -60,18 +88,30 @@ class LspClient {
     this.ready = false;
     this.stopping = false;
     this.capabilities = null;
+    this._hasStarted = false;
+    this._stderrRemainder = "";
+    this._stderrTail = [];
+    this._restartTimes = [];
+    this._restartTimer = null;
   }
 
   start() {
     if (this.proc) {
       return Promise.resolve(this.capabilities);
     }
+    if (this._restartTimer) {
+      clearTimeout(this._restartTimer);
+      this._restartTimer = null;
+    }
     this.stopping = false;
     this.ready = false;
     this.buffer = Buffer.alloc(0);
+    this._stderrRemainder = "";
+    this._stderrTail = [];
 
     return new Promise((resolve, reject) => {
       let settled = false;
+      let spawnFailed = false;
       const failStart = (err) => {
         if (!settled) {
           settled = true;
@@ -85,15 +125,20 @@ class LspClient {
       this.proc = child;
 
       child.on("error", (err) => {
+        spawnFailed = true;
         this.ready = false;
-        this.proc = null;
+        if (this.proc === child) {
+          this.proc = null;
+        }
         this._rejectAllPending(err);
         failStart(err);
         this.onError(err);
       });
 
       child.stderr.on("data", (chunk) => {
-        const text = chunk.toString("utf8").trim();
+        const raw = chunk.toString("utf8");
+        this._recordStderr(raw);
+        const text = raw.trim();
         if (text) {
           this.onError(new Error(text));
         }
@@ -104,28 +149,48 @@ class LspClient {
         this._drainBuffer();
       });
 
-      child.on("exit", (code, signal) => {
+      child.on("close", (code, signal) => {
+        if (spawnFailed) {
+          return;
+        }
         const wasStopping = this.stopping;
+        const canAutoRestart = this.autoRestart && this._hasStarted && !wasStopping;
         this.ready = false;
-        this.proc = null;
+        if (this.proc === child) {
+          this.proc = null;
+        }
+        const stderrLines = this._flushStderr();
         const err = new Error(`proto-lsp exited (code=${code}, signal=${signal})`);
         this._rejectAllPending(err);
         failStart(err);
         if (!wasStopping) {
-          this.onExit(code, signal);
+          this._logUnexpectedExit(code, signal, stderrLines);
+          this.onExit(code, signal, stderrLines);
+          if (canAutoRestart) {
+            this._scheduleRestart();
+          }
         }
       });
 
       this.request("initialize", {
         processId: process.pid,
         rootUri: null,
-        capabilities: {},
+        capabilities: {
+          textDocument: {
+            completion: {
+              completionItem: {
+                snippetSupport: true,
+              },
+            },
+          },
+        },
         initializationOptions: {
           protoPath: this.protoPath,
         },
       })
         .then((result) => {
           this.capabilities = (result && result.capabilities) || {};
+          this._hasStarted = true;
           this.ready = true;
           this.notify("initialized", {});
           if (!settled) {
@@ -176,12 +241,16 @@ class LspClient {
   }
 
   async stop() {
+    this.stopping = true;
+    this.ready = false;
+    if (this._restartTimer) {
+      clearTimeout(this._restartTimer);
+      this._restartTimer = null;
+    }
     const child = this.proc;
     if (!child) {
       return;
     }
-    this.stopping = true;
-    this.ready = false;
     try {
       await this.request("shutdown", null, 2000);
     } catch {
@@ -211,6 +280,79 @@ class LspClient {
       });
     });
     this.proc = null;
+  }
+
+  _recordStderr(text) {
+    this._stderrRemainder += text;
+    const parts = this._stderrRemainder.split(/\r?\n/);
+    this._stderrRemainder = parts.pop() || "";
+    for (const part of parts) {
+      const line = part.trimEnd();
+      if (line) {
+        this._pushStderrLine(line);
+      }
+    }
+  }
+
+  _flushStderr() {
+    const tail = this._stderrRemainder.trimEnd();
+    this._stderrRemainder = "";
+    if (tail) {
+      this._pushStderrLine(tail);
+    }
+    return this._stderrTail.slice();
+  }
+
+  _pushStderrLine(line) {
+    this._stderrTail.push(line);
+    if (this._stderrTail.length > this.maxStderrLines) {
+      this._stderrTail.splice(0, this._stderrTail.length - this.maxStderrLines);
+    }
+  }
+
+  _logUnexpectedExit(code, signal, stderrLines) {
+    const exitDesc = signal ? `code=${code}, signal=${signal}` : `code=${code}`;
+    this.onLog(`[proto-lsp] exited unexpectedly (${exitDesc})`);
+    if (stderrLines.length > 0) {
+      this.onLog(`[proto-lsp] last stderr lines:`);
+      for (const line of stderrLines) {
+        this.onLog(`[proto-lsp]   ${line}`);
+      }
+    }
+  }
+
+  _scheduleRestart() {
+    if (this.stopping || this._restartTimer) {
+      return;
+    }
+    const nowMs = this.now();
+    this._restartTimes = this._restartTimes.filter(
+      (t) => nowMs - t < this.restartWindowMs
+    );
+    if (this._restartTimes.length >= this.maxRestartsPerMinute) {
+      this.onLog(
+        `[proto-lsp] stopped restarting after ${this.maxRestartsPerMinute} exits in the last minute`
+      );
+      return;
+    }
+    this._restartTimes.push(nowMs);
+    const attempt = this._restartTimes.length;
+    this.onLog(
+      `[proto-lsp] restarting (${attempt}/${this.maxRestartsPerMinute} in the last minute)...`
+    );
+    this._restartTimer = setTimeout(() => {
+      this._restartTimer = null;
+      if (this.stopping) {
+        return;
+      }
+      this.start()
+        .then((caps) => {
+          this.onRestart(caps);
+        })
+        .catch((err) => {
+          this.onLog(`[proto-lsp] restart failed: ${err.message}`);
+        });
+    }, this.restartDelayMs);
   }
 
   _rejectAllPending(err) {

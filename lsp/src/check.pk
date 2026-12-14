@@ -61,7 +61,10 @@ struct LspCompItem {
     label: [..]u8
     kind: int
     detail: [..]u8
+    doc: [..]u8
     sort_text: [..]u8
+    snippet: [..]u8
+    replace_start: int
 }
 
 struct DefLocation {
@@ -151,6 +154,9 @@ fn map_symbol_kind(doc: JsonDoc, src: []u8, kind_idx: int) -> int {
     if doc.node_string_eq(src, kind_idx, "enum") {
         return 10
     }
+    if doc.node_string_eq(src, kind_idx, "concept") {
+        return 11
+    }
     if doc.node_string_eq(src, kind_idx, "type") {
         return 26
     }
@@ -182,11 +188,17 @@ fn map_completion_kind(kind_bytes: []u8) -> int {
     if bytes_eq(kind_bytes, "module") {
         return 9
     }
+    if bytes_eq(kind_bytes, "concept") {
+        return 8
+    }
     if bytes_eq(kind_bytes, "enum") {
         return 13
     }
     if bytes_eq(kind_bytes, "keyword") {
         return 14
+    }
+    if bytes_eq(kind_bytes, "snippet") {
+        return 15
     }
     if bytes_eq(kind_bytes, "enum_member") {
         return 20
@@ -220,7 +232,7 @@ fn read_external_file(file_bytes: []u8) -> Option[string] {
     content := fs.read(path_str) or _ {
         return None
     }
-    return Some(content)
+    return content
 }
 
 fn collect_related(
@@ -333,161 +345,145 @@ fn append_context_fixes_and_hint(
     diag_ec: int
 ) {
     // 1. Optional `context` directly under the message.
-    switch doc.obj_get(src, diag_idx, "context") {
-        case Some(ctx_idx):
-            switch doc.node_string_bytes(src, ctx_idx) {
-                case Some(ctx_bytes):
-                    if ctx_bytes.len > 0 {
-                        msg.push('\n')
-                        buf_push_bytes(mut msg, ctx_bytes)
-                    }
-                case None:
+    if ctx_idx := doc.obj_get(src, diag_idx, "context") {
+        if ctx_bytes := doc.node_string_bytes(src, ctx_idx) {
+            if ctx_bytes.len > 0 {
+                msg.push('\n')
+                buf_push_bytes(mut msg, ctx_bytes)
             }
-        case None:
+        }
     }
 
     // 2. Fix lines under message + structured quick-fix edits for codeAction.
-    switch doc.obj_get(src, diag_idx, "fixes") {
-        case Some(fixes_idx):
-            if doc.nodes[fixes_idx].kind == JsonKind.Array {
-                mut cur := doc.nodes[fixes_idx].first_child
-                for cur >= 0 && cur < doc.nodes.len {
-                    next := doc.nodes[cur].next_sibling
-                    if doc.nodes[cur].kind == JsonKind.Object {
-                        fix_file := switch doc.obj_get(src, cur, "file") {
-                            case Some(ff_idx): doc.node_string_bytes(src, ff_idx) or [..]u8{}
-                            case None: [..]u8{}
-                        }
-                        fix_line := switch doc.obj_get(src, cur, "line") {
-                            case Some(fl_idx): doc.node_int(src, fl_idx) or 0
-                            case None: 0
-                        }
-                        same_file := file_matches_target(fix_file, top_file, path_bytes)
+    if fixes_idx := doc.obj_get(src, diag_idx, "fixes") {
+        if doc.nodes[fixes_idx].kind == JsonKind.Array {
+            mut cur := doc.nodes[fixes_idx].first_child
+            for cur >= 0 && cur < doc.nodes.len {
+                next := doc.nodes[cur].next_sibling
+                if doc.nodes[cur].kind == JsonKind.Object {
+                    fix_file := switch doc.obj_get(src, cur, "file") {
+                        case Some(ff_idx): doc.node_string_bytes(src, ff_idx) or [..]u8{}
+                        case None: [..]u8{}
+                    }
+                    fix_line := switch doc.obj_get(src, cur, "line") {
+                        case Some(fl_idx): doc.node_int(src, fl_idx) or 0
+                        case None: 0
+                    }
+                    same_file := file_matches_target(fix_file, top_file, path_bytes)
 
-                        text_field := doc.obj_get(src, cur, "text")
-                        mut is_null_delete := false
-                        mut has_text := false
-                        mut raw_text := [..]u8{}
-                        switch text_field {
-                            case Some(t_idx):
-                                switch doc.nodes[t_idx].kind {
-                                    case JsonKind.Null:
-                                        is_null_delete = true
-                                    case JsonKind.String:
-                                        switch doc.node_string_bytes(src, t_idx) {
-                                            case Some(rt):
-                                                raw_text = rt
-                                                has_text = true
-                                            case None:
-                                        }
-                                    default:
+                    text_field := doc.obj_get(src, cur, "text")
+                    mut is_null_delete := false
+                    mut has_text := false
+                    mut raw_text := [..]u8{}
+                    if t_idx := text_field {
+                        switch doc.nodes[t_idx].kind {
+                            case JsonKind.Null:
+                                is_null_delete = true
+                            case JsonKind.String:
+                                if rt := doc.node_string_bytes(src, t_idx) {
+                                    raw_text = rt
+                                    has_text = true
                                 }
-                            case None:
-                        }
-
-                        if has_text {
-                            trimmed := trim_leading_ascii_ws(raw_text)
-                            if trimmed.len > 0 {
-                                msg.push('\n')
-                                buf_push_bytes(mut msg, "fix")
-                                other_file := fix_file.len > 0 && diag_file.len > 0 && !bytes_eq(fix_file, diag_file)
-                                if other_file {
-                                    msg.push(' ')
-                                    buf_push_bytes(mut msg, fix_file)
-                                    if fix_line > 0 {
-                                        msg.push(':')
-                                        buf_push_int(mut msg, fix_line)
-                                    }
-                                } else if fix_line > 0 && fix_line != diag_line_1 {
-                                    msg.push(' ')
-                                    buf_push_int(mut msg, fix_line)
-                                }
-                                buf_push_bytes(mut msg, ": ")
-                                buf_push_bytes(mut msg, trimmed)
-                            }
-                        }
-
-                        // Record whole-line WorkspaceEdit for textDocument/codeAction.
-                        if fix_line > 0 && (has_text || is_null_delete) {
-                            mut target_uri := [..]u8{}
-                            mut have_target_text := false
-                            mut ext_buf := ""
-                            if same_file {
-                                target_uri = bytes_clone(uri_bytes)
-                                have_target_text = true
-                            } else if fix_file.len > 0 {
-                                target_uri = path_to_uri(fix_file)
-                                switch read_external_file(fix_file) {
-                                    case Some(eb):
-                                        ext_buf = eb
-                                        have_target_text = true
-                                    case None:
-                                }
-                            }
-
-                            if have_target_text {
-                                line_len := if same_file then line_utf16_len(text_bytes, fix_line) else line_utf16_len(ext_buf, fix_line)
-                                has_nl := if same_file then line_has_newline(text_bytes, fix_line) else line_has_newline(ext_buf, fix_line)
-                                line_0 := fix_line - 1
-                                mut edit_el := line_0
-                                mut edit_ec := line_len
-                                mut new_text := [..]u8{}
-                                mut title := [..]u8{}
-
-                                if has_text {
-                                    new_text = bytes_clone(raw_text)
-                                    trimmed := trim_leading_ascii_ws(raw_text)
-                                    buf_push_bytes(mut title, "Fix: ")
-                                    if trimmed.len > 0 {
-                                        buf_push_bytes(mut title, trimmed)
-                                    } else {
-                                        buf_push_bytes(mut title, "line ")
-                                        buf_push_int(mut title, fix_line)
-                                    }
-                                } else {
-                                    if has_nl {
-                                        edit_el = line_0 + 1
-                                        edit_ec = 0
-                                    }
-                                    buf_push_bytes(mut title, "Fix: delete line ")
-                                    buf_push_int(mut title, fix_line)
-                                }
-
-                                fix_item := LspFix{
-                                    diag_start_line: diag_sl,
-                                    diag_start_char: diag_sc,
-                                    diag_end_line: diag_el,
-                                    diag_end_char: diag_ec,
-                                    target_uri: target_uri,
-                                    edit_start_line: line_0,
-                                    edit_start_char: 0,
-                                    edit_end_line: edit_el,
-                                    edit_end_char: edit_ec,
-                                    new_text: new_text,
-                                    title: title,
-                                }
-                                out_fixes.push(own fix_item)
-                            }
+                            default:
                         }
                     }
-                    cur = next
+
+                    if has_text {
+                        trimmed := trim_leading_ascii_ws(raw_text)
+                        if trimmed.len > 0 {
+                            msg.push('\n')
+                            buf_push_bytes(mut msg, "fix")
+                            other_file := fix_file.len > 0 && diag_file.len > 0 && !bytes_eq(fix_file, diag_file)
+                            if other_file {
+                                msg.push(' ')
+                                buf_push_bytes(mut msg, fix_file)
+                                if fix_line > 0 {
+                                    msg.push(':')
+                                    buf_push_int(mut msg, fix_line)
+                                }
+                            } else if fix_line > 0 && fix_line != diag_line_1 {
+                                msg.push(' ')
+                                buf_push_int(mut msg, fix_line)
+                            }
+                            buf_push_bytes(mut msg, ": ")
+                            buf_push_bytes(mut msg, trimmed)
+                        }
+                    }
+
+                    // Record whole-line WorkspaceEdit for textDocument/codeAction.
+                    if fix_line > 0 && (has_text || is_null_delete) {
+                        mut target_uri := [..]u8{}
+                        mut have_target_text := false
+                        mut ext_buf := ""
+                        if same_file {
+                            target_uri = bytes_clone(uri_bytes)
+                            have_target_text = true
+                        } else if fix_file.len > 0 {
+                            target_uri = path_to_uri(fix_file)
+                            if eb := read_external_file(fix_file) {
+                                ext_buf = eb
+                                have_target_text = true
+                            }
+                        }
+
+                        if have_target_text {
+                            line_len := if same_file then line_utf16_len(text_bytes, fix_line) else line_utf16_len(ext_buf, fix_line)
+                            has_nl := if same_file then line_has_newline(text_bytes, fix_line) else line_has_newline(ext_buf, fix_line)
+                            line_0 := fix_line - 1
+                            mut edit_el := line_0
+                            mut edit_ec := line_len
+                            mut new_text := [..]u8{}
+                            mut title := [..]u8{}
+
+                            if has_text {
+                                new_text = bytes_clone(raw_text)
+                                trimmed := trim_leading_ascii_ws(raw_text)
+                                buf_push_bytes(mut title, "Fix: ")
+                                if trimmed.len > 0 {
+                                    buf_push_bytes(mut title, trimmed)
+                                } else {
+                                    buf_push_bytes(mut title, "line ")
+                                    buf_push_int(mut title, fix_line)
+                                }
+                            } else {
+                                if has_nl {
+                                    edit_el = line_0 + 1
+                                    edit_ec = 0
+                                }
+                                buf_push_bytes(mut title, "Fix: delete line ")
+                                buf_push_int(mut title, fix_line)
+                            }
+
+                            fix_item := LspFix{
+                                diag_start_line: diag_sl,
+                                diag_start_char: diag_sc,
+                                diag_end_line: diag_el,
+                                diag_end_char: diag_ec,
+                                target_uri: target_uri,
+                                edit_start_line: line_0,
+                                edit_start_char: 0,
+                                edit_end_line: edit_el,
+                                edit_end_char: edit_ec,
+                                new_text: new_text,
+                                title: title,
+                            }
+                            out_fixes.push(own fix_item)
+                        }
+                    }
                 }
+                cur = next
             }
-        case None:
+        }
     }
 
     // 3. Optional `hint` after fixes.
-    switch doc.obj_get(src, diag_idx, "hint") {
-        case Some(h_idx):
-            switch doc.node_string_bytes(src, h_idx) {
-                case Some(hint_bytes):
-                    if hint_bytes.len > 0 {
-                        buf_push_bytes(mut msg, "\nhint: ")
-                        buf_push_bytes(mut msg, hint_bytes)
-                    }
-                case None:
+    if h_idx := doc.obj_get(src, diag_idx, "hint") {
+        if hint_bytes := doc.node_string_bytes(src, h_idx) {
+            if hint_bytes.len > 0 {
+                buf_push_bytes(mut msg, "\nhint: ")
+                buf_push_bytes(mut msg, hint_bytes)
             }
-        case None:
+        }
     }
 }
 
@@ -614,23 +610,19 @@ fn collect_checks(
                     case None: false
                 }
                 mut known := [..][..]u8{}
-                switch doc.obj_get(src, cur, "known") {
-                    case Some(ka_idx):
-                        if doc.nodes[ka_idx].kind == JsonKind.Array {
-                            mut kc := doc.nodes[ka_idx].first_child
-                            for kc >= 0 && kc < doc.nodes.len {
-                                knext := doc.nodes[kc].next_sibling
-                                switch doc.node_string_bytes(src, kc) {
-                                    case Some(ks):
-                                        if ks.len > 0 {
-                                            known.push(own ks)
-                                        }
-                                    case None:
+                if ka_idx := doc.obj_get(src, cur, "known") {
+                    if doc.nodes[ka_idx].kind == JsonKind.Array {
+                        mut kc := doc.nodes[ka_idx].first_child
+                        for kc >= 0 && kc < doc.nodes.len {
+                            knext := doc.nodes[kc].next_sibling
+                            if ks := doc.node_string_bytes(src, kc) {
+                                if ks.len > 0 {
+                                    known.push(own ks)
                                 }
-                                kc = knext
                             }
+                            kc = knext
                         }
-                    case None:
+                    }
                 }
                 missing := switch doc.obj_get(src, cur, "missing") {
                     case Some(m_idx): doc.node_string_bytes(src, m_idx) or [..]u8{}
@@ -695,10 +687,8 @@ fn check_document(
     }
 
     mut top_file := [..]u8{}
-    switch doc.obj_get(out.stdout, 0, "file") {
-        case Some(f_idx):
-            top_file = doc.node_string_bytes(out.stdout, f_idx) or [..]u8{}
-        case None:
+    if f_idx := doc.obj_get(out.stdout, 0, "file") {
+        top_file = doc.node_string_bytes(out.stdout, f_idx) or [..]u8{}
     }
 
     diags_arr := doc.obj_get(out.stdout, 0, "diagnostics") or {
@@ -719,10 +709,8 @@ fn check_document(
         next := doc.nodes[cur].next_sibling
         if doc.nodes[cur].kind == JsonKind.Object {
             mut diag_file := [..]u8{}
-            switch doc.obj_get(out.stdout, cur, "file") {
-                case Some(df_idx):
-                    diag_file = doc.node_string_bytes(out.stdout, df_idx) or [..]u8{}
-                case None:
+            if df_idx := doc.obj_get(out.stdout, cur, "file") {
+                diag_file = doc.node_string_bytes(out.stdout, df_idx) or [..]u8{}
             }
 
             severity := switch doc.obj_get(out.stdout, cur, "severity") {
@@ -849,12 +837,12 @@ fn check_document(
 
     symbols := collect_outline_symbols(doc, out.stdout, top_file, path_bytes, text_bytes)
     checks := collect_checks(doc, out.stdout, top_file, path_bytes, text_bytes)
-    return Ok(CheckResult{
+    return CheckResult{
         diags: out_diags,
         fixes: out_fixes,
         symbols: symbols,
         checks: checks,
-    })
+    }
 }
 
 fn format_document(proto_bin_bytes: []u8, text_bytes: []u8) -> Result[Option[string], FormatError] {
@@ -877,15 +865,15 @@ fn format_document(proto_bin_bytes: []u8, text_bytes: []u8) -> Result[Option[str
     switch out.exit {
         case proc.Exit.Code(code):
             if code != 0 {
-                return Ok(None)
+                return None
             }
         case proc.Exit.Signal(sig):
             return Err(FormatError.Signaled(sig))
     }
     if bytes_eq(out.stdout, text_bytes) {
-        return Ok(None)
+        return None
     }
-    return Ok(Some(out.stdout))
+    return out.stdout
 }
 
 fn complete_document(
@@ -945,22 +933,28 @@ fn complete_document(
                     case Some(d_idx): doc.node_string_bytes(out.stdout, d_idx) or [..]u8{}
                     case None: [..]u8{}
                 }
+                doc_text := if doc_idx := doc.obj_get(out.stdout, cur, "doc") then doc.node_string_bytes(out.stdout, doc_idx) or [..]u8{} else [..]u8{}
                 sort_text := switch doc.obj_get(out.stdout, cur, "sortText") {
                     case Some(s_idx): doc.node_string_bytes(out.stdout, s_idx) or [..]u8{}
                     case None: [..]u8{}
                 }
+                snippet := if sn_idx := doc.obj_get(out.stdout, cur, "snippet") then doc.node_string_bytes(out.stdout, sn_idx) or [..]u8{} else [..]u8{}
+                replace_start := if rs_idx := doc.obj_get(out.stdout, cur, "replaceStart") then doc.node_int(out.stdout, rs_idx) or 0 else 0
                 item := LspCompItem{
                     label: label,
                     kind: map_completion_kind(kind_bytes),
                     detail: detail,
+                    doc: doc_text,
                     sort_text: sort_text,
+                    snippet: snippet,
+                    replace_start: replace_start,
                 }
                 items.push(own item)
             }
         }
         cur = next
     }
-    return Ok(own items)
+    return items
 }
 
 fn definition_document(
@@ -1003,7 +997,7 @@ fn definition_document(
         return Err(CheckError.BadShape("missing `definition` field", out.stderr))
     }
     if doc.nodes[def_idx].kind == JsonKind.Null {
-        return Ok(None)
+        return None
     }
     if doc.nodes[def_idx].kind != JsonKind.Object {
         return Err(CheckError.BadShape("`definition` is not an object or null", out.stderr))
@@ -1037,13 +1031,13 @@ fn definition_document(
         case Some(ec_idx): doc.node_int(out.stdout, ec_idx) or res_col_1
         case None: res_col_1
     }
-    return Ok(Some(DefLocation{
+    return DefLocation{
         file: file,
         line_1: res_line_1,
         col_1: res_col_1,
         end_line_1: res_end_line_1,
         end_col_1: res_end_col_1,
-    }))
+    }
 }
 
 fn hover_document(
@@ -1086,7 +1080,7 @@ fn hover_document(
         return Err(CheckError.BadShape("missing `hover` field", out.stderr))
     }
     if doc.nodes[hover_idx].kind == JsonKind.Null {
-        return Ok(None)
+        return None
     }
     if doc.nodes[hover_idx].kind != JsonKind.Object {
         return Err(CheckError.BadShape("`hover` is not an object or null", out.stderr))
@@ -1106,55 +1100,45 @@ fn hover_document(
         case None: [..]u8{}
     }
     mut facts := [..][..]u8{}
-    switch doc.obj_get(out.stdout, hover_idx, "facts") {
-        case Some(fa_idx):
-            if doc.nodes[fa_idx].kind == JsonKind.Array {
-                mut cur := doc.nodes[fa_idx].first_child
-                for cur >= 0 && cur < doc.nodes.len {
-                    next := doc.nodes[cur].next_sibling
-                    switch doc.node_string_bytes(out.stdout, cur) {
-                        case Some(fs):
-                            if fs.len > 0 {
-                                facts.push(own fs)
-                            }
-                        case None:
+    if fa_idx := doc.obj_get(out.stdout, hover_idx, "facts") {
+        if doc.nodes[fa_idx].kind == JsonKind.Array {
+            mut cur := doc.nodes[fa_idx].first_child
+            for cur >= 0 && cur < doc.nodes.len {
+                next := doc.nodes[cur].next_sibling
+                if fs := doc.node_string_bytes(out.stdout, cur) {
+                    if fs.len > 0 {
+                        facts.push(own fs)
                     }
-                    cur = next
                 }
+                cur = next
             }
-        case None:
+        }
     }
     mut has_range := false
     mut r_line_1 := 1
     mut r_col_1 := 1
     mut r_end_line_1 := 1
     mut r_end_col_1 := 1
-    switch doc.obj_get(out.stdout, hover_idx, "range") {
-        case Some(r_idx):
-            if doc.nodes[r_idx].kind == JsonKind.Object {
-                switch doc.obj_get(out.stdout, r_idx, "line") {
-                    case Some(li):
-                        switch doc.obj_get(out.stdout, r_idx, "col") {
-                            case Some(ci):
-                                r_line_1 = doc.node_int(out.stdout, li) or 1
-                                r_col_1 = doc.node_int(out.stdout, ci) or 1
-                                r_end_line_1 = switch doc.obj_get(out.stdout, r_idx, "end_line") {
-                                    case Some(eli): doc.node_int(out.stdout, eli) or r_line_1
-                                    case None: r_line_1
-                                }
-                                r_end_col_1 = switch doc.obj_get(out.stdout, r_idx, "end_col") {
-                                    case Some(eci): doc.node_int(out.stdout, eci) or r_col_1
-                                    case None: r_col_1
-                                }
-                                has_range = true
-                            case None:
-                        }
-                    case None:
+    if r_idx := doc.obj_get(out.stdout, hover_idx, "range") {
+        if doc.nodes[r_idx].kind == JsonKind.Object {
+            if li := doc.obj_get(out.stdout, r_idx, "line") {
+                if ci := doc.obj_get(out.stdout, r_idx, "col") {
+                    r_line_1 = doc.node_int(out.stdout, li) or 1
+                    r_col_1 = doc.node_int(out.stdout, ci) or 1
+                    r_end_line_1 = switch doc.obj_get(out.stdout, r_idx, "end_line") {
+                        case Some(eli): doc.node_int(out.stdout, eli) or r_line_1
+                        case None: r_line_1
+                    }
+                    r_end_col_1 = switch doc.obj_get(out.stdout, r_idx, "end_col") {
+                        case Some(eci): doc.node_int(out.stdout, eci) or r_col_1
+                        case None: r_col_1
+                    }
+                    has_range = true
                 }
             }
-        case None:
+        }
     }
-    return Ok(Some(HoverInfo{
+    return HoverInfo{
         code: code,
         doc: doc_text,
         package: pkg,
@@ -1164,5 +1148,5 @@ fn hover_document(
         col_1: r_col_1,
         end_line_1: r_end_line_1,
         end_col_1: r_end_col_1,
-    }))
+    }
 }

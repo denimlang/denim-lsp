@@ -112,7 +112,7 @@ impl JsonParser {
             }
         }
         self.pos += lit.len
-        return Ok(self.push_node(kind, start, self.pos))
+        return self.push_node(kind, start, self.pos)
     }
 
     fn parse_string(mut self, src: []u8) -> Result[int, JsonError] {
@@ -126,7 +126,7 @@ impl JsonParser {
             if c == '"' {
                 end := self.pos
                 self.pos += 1
-                return Ok(self.push_node(JsonKind.String, start, end))
+                return self.push_node(JsonKind.String, start, end)
             }
             if c == '\\' {
                 self.pos += 1
@@ -190,7 +190,7 @@ impl JsonParser {
                 self.pos += 1
             }
         }
-        return Ok(self.push_node(JsonKind.Number, start, self.pos))
+        return self.push_node(JsonKind.Number, start, self.pos)
     }
 
     fn parse_array(mut self, src: []u8) -> Result[int, JsonError] {
@@ -206,7 +206,7 @@ impl JsonParser {
             self.pos += 1
             self.nodes[arr_idx].end = self.pos
             self.depth -= 1
-            return Ok(arr_idx)
+            return arr_idx
         }
         mut last_child := -1
         for {
@@ -225,7 +225,7 @@ impl JsonParser {
                 self.pos += 1
                 self.nodes[arr_idx].end = self.pos
                 self.depth -= 1
-                return Ok(arr_idx)
+                return arr_idx
             }
             if src[self.pos] != ',' {
                 return Err(JsonError.InvalidSyntax(self.pos))
@@ -247,7 +247,7 @@ impl JsonParser {
             self.pos += 1
             self.nodes[obj_idx].end = self.pos
             self.depth -= 1
-            return Ok(obj_idx)
+            return obj_idx
         }
         mut last_child := -1
         for {
@@ -281,7 +281,7 @@ impl JsonParser {
                 self.pos += 1
                 self.nodes[obj_idx].end = self.pos
                 self.depth -= 1
-                return Ok(obj_idx)
+                return obj_idx
             }
             if src[self.pos] != ',' {
                 return Err(JsonError.InvalidSyntax(self.pos))
@@ -298,7 +298,7 @@ fn json_parse(src: []u8) -> Result[JsonDoc, JsonError] {
     if p.pos != src.len {
         return Err(JsonError.InvalidSyntax(p.pos))
     }
-    return Ok(JsonDoc{nodes: p.nodes})
+    return JsonDoc{nodes: p.nodes}
 }
 
 fn parse_hex4(src: []u8, pos: int) -> Option[int] {
@@ -309,7 +309,7 @@ fn parse_hex4(src: []u8, pos: int) -> Option[int] {
     d1 := hex_val(src[pos + 1])?
     d2 := hex_val(src[pos + 2])?
     d3 := hex_val(src[pos + 3])?
-    return Some(d0 * 4096 + d1 * 256 + d2 * 16 + d3)
+    return (d0 * 4096 + d1 * 256 + d2 * 16 + d3)
 }
 
 fn json_unescape_slice(raw: []u8) -> Option[[..]u8] {
@@ -361,7 +361,7 @@ fn json_unescape_slice(raw: []u8) -> Option[[..]u8] {
                 return None
         }
     }
-    return Some(own out)
+    return out
 }
 
 impl JsonDoc {
@@ -447,10 +447,10 @@ impl JsonDoc {
         }
         raw := self.node_raw_slice(src, idx)
         if bytes_eq(raw, "true") {
-            return Some(true)
+            return true
         }
         if bytes_eq(raw, "false") {
-            return Some(false)
+            return false
         }
         return None
     }
@@ -469,7 +469,7 @@ impl JsonDoc {
                 break
             }
             if self.node_string_eq(src, k, key) {
-                return Some(val)
+                return val
             }
             k = self.nodes[val].next_sibling
         }
@@ -492,7 +492,7 @@ impl JsonDoc {
         if last == -1 {
             return None
         }
-        return Some(last)
+        return last
     }
 }
 

@@ -105,28 +105,101 @@ fn append_sema_hover(mut md: [..]u8, info: HoverInfo) {
     }
 }
 
+fn is_ident_ascii(b: u8) -> bool {
+    return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+fn snippet_filter_text(
+    text: []u8
+    pos_line: int
+    replace_start_col: int
+    pos_char: int
+    label: []u8
+) -> [..]u8 {
+    mut line_start := 0
+    mut cur_line := 0
+    for line_start < text.len && cur_line < pos_line {
+        if text[line_start] == '\n' {
+            cur_line += 1
+        }
+        line_start += 1
+    }
+    mut start_off := line_start + replace_start_col - 1
+    if start_off < line_start {
+        start_off = line_start
+    }
+    if start_off > text.len {
+        start_off = text.len
+    }
+    mut cursor_off := line_utf16_to_byte_offset(text, pos_line, pos_char)
+    if cursor_off < start_off {
+        cursor_off = start_off
+    }
+    if cursor_off > text.len {
+        cursor_off = text.len
+    }
+    mut dot_end := cursor_off
+    for dot_end > start_off && is_ident_ascii(text[dot_end - 1]) {
+        dot_end -= 1
+    }
+    mut out := [..]u8{}
+    buf_push_bytes(mut out, text[start_off..dot_end])
+    buf_push_bytes(mut out, label)
+    return out
+}
+
 fn push_completion_item(
     mut out: [..]u8
     emitted: int
-    label: []u8
-    kind: int
-    detail: []u8
-    sort_text: []u8
+    text: []u8
+    pos_line: int
+    pos_char: int
+    item: LspCompItem
 ) {
     if emitted > 0 {
         out.push(',')
     }
     buf_push_bytes(mut out, `{"label":`)
-    json_push_str(mut out, label)
+    json_push_str(mut out, item.label)
     buf_push_bytes(mut out, `,"kind":`)
-    buf_push_int(mut out, kind)
-    if detail.len > 0 {
+    buf_push_int(mut out, item.kind)
+    if item.detail.len > 0 {
         buf_push_bytes(mut out, `,"detail":`)
-        json_push_str(mut out, detail)
+        json_push_str(mut out, item.detail)
     }
-    if sort_text.len > 0 {
+    if item.doc.len > 0 {
+        buf_push_bytes(mut out, `,"documentation":{"kind":"markdown","value":`)
+        json_push_str(mut out, item.doc)
+        out.push('}')
+    }
+    if item.sort_text.len > 0 {
         buf_push_bytes(mut out, `,"sortText":`)
-        json_push_str(mut out, sort_text)
+        json_push_str(mut out, item.sort_text)
+    }
+    if item.snippet.len > 0 {
+        buf_push_bytes(mut out, `,"insertTextFormat":2`)
+        if item.replace_start > 0 {
+            filter := snippet_filter_text(text, pos_line, item.replace_start, pos_char, item.label)
+            if filter.len > 0 {
+                buf_push_bytes(mut out, `,"filterText":`)
+                json_push_str(mut out, filter)
+            }
+            start_char := utf8_col_to_utf16(text, pos_line + 1, item.replace_start)
+            buf_push_bytes(mut out, `,"textEdit":{"range":{"start":{"line":`)
+            buf_push_int(mut out, pos_line)
+            buf_push_bytes(mut out, `,"character":`)
+            buf_push_int(mut out, start_char)
+            buf_push_bytes(mut out, `},"end":{"line":`)
+            buf_push_int(mut out, pos_line)
+            buf_push_bytes(mut out, `,"character":`)
+            buf_push_int(mut out, pos_char)
+            buf_push_bytes(mut out, `}},"newText":`)
+            json_push_str(mut out, item.snippet)
+            out.push('}')
+        } else {
+            buf_push_bytes(mut out, `,"insertText":`)
+            json_push_str(mut out, item.snippet)
+        }
     }
     out.push('}')
 }
@@ -146,12 +219,10 @@ fn code_action_wants_quickfix(doc: JsonDoc, src: []u8, params_idx: int) -> bool 
         if doc.node_string_eq(src, cur, "quickfix") || doc.node_string_eq(src, cur, "") {
             return true
         }
-        switch doc.node_string_bytes(src, cur) {
-            case Some(kind_str):
-                if bytes_starts_with(kind_str, "quickfix.") {
-                    return true
-                }
-            case None:
+        if kind_str := doc.node_string_bytes(src, cur) {
+            if bytes_starts_with(kind_str, "quickfix.") {
+                return true
+            }
         }
         cur = next
     }
@@ -172,7 +243,7 @@ impl Server {
     fn find_doc(self, uri: []u8) -> Option[int] {
         for i in 0..self.docs.len {
             if bytes_eq(self.docs[i].uri, uri) {
-                return Some(i)
+                return i
             }
         }
         return None
@@ -181,7 +252,7 @@ impl Server {
     fn find_doc_by_path(self, path: []u8) -> Option[int] {
         for i in 0..self.docs.len {
             if bytes_eq(self.docs[i].path, path) {
-                return Some(i)
+                return i
             }
         }
         return None
@@ -211,16 +282,12 @@ impl Server {
     }
 
     fn remove_doc(mut self, uri: []u8) {
-        switch self.find_doc(uri) {
-            case Some(idx):
-                switch self.docs.pop() {
-                    case Some(last_doc):
-                        if idx < self.docs.len {
-                            self.docs[idx] = last_doc
-                        }
-                    case None:
+        if idx := self.find_doc(uri) {
+            if last_doc := self.docs.pop() {
+                if idx < self.docs.len {
+                    self.docs[idx] = last_doc
                 }
-            case None:
+            }
         }
     }
 
@@ -327,7 +394,7 @@ impl Server {
                 self.docs[idx].checks = res.checks
                 self.publish_diagnostics(self.docs[idx].uri, res.diags)
             case Err(CheckError.BytesToString):
-                _ := io.stderr().write("proto-lsp: invalid UTF-8; skipping check\n")
+                eprint("proto-lsp: invalid UTF-8; skipping check")
                 self.publish_line1_error(idx, "proto-lsp: invalid UTF-8 in document or path")
             case Err(CheckError.Proc(perr)):
                 mut msg := [..]u8{}
@@ -418,7 +485,7 @@ impl Server {
         if self.docs[idx].needs_check {
             self.run_check_for_index(idx)
         }
-        return Some(idx)
+        return idx
     }
 
     fn flush_pending_checks(mut self) {
@@ -501,13 +568,13 @@ impl Server {
             case Ok(None):
                 self.send_result(id_raw, "[]")
             case Err(FormatError.BytesToString):
-                _ := io.stderr().write("proto-lsp: invalid UTF-8; skipping format\n")
+                eprint("proto-lsp: invalid UTF-8; skipping format")
                 self.send_result(id_raw, "[]")
             case Err(FormatError.Signaled(sig)):
-                _ := io.stderr().write("proto-lsp: `proto fmt --stdin` killed by signal {sig}\n")
+                eprint("proto-lsp: `proto fmt --stdin` killed by signal {sig}")
                 self.send_result(id_raw, "[]")
             case Err(FormatError.Proc(perr)):
-                _ := io.stderr().write("proto-lsp: failed to run `proto fmt --stdin`: {proc_error_desc(perr)}\n")
+                eprint("proto-lsp: failed to run `proto fmt --stdin`: {proc_error_desc(perr)}")
                 self.send_result(id_raw, "[]")
         }
     }
@@ -797,7 +864,7 @@ impl Server {
                 out.push('[')
                 for i in 0..items.len {
                     with item := items[i] {
-                        push_completion_item(mut out, i, item.label, item.kind, item.detail, item.sort_text)
+                        push_completion_item(mut out, i, self.docs[idx].text, pos_line, pos_char, item)
                     }
                 }
                 out.push(']')
@@ -919,59 +986,43 @@ impl Server {
         }
 
         if self.shutdown_requested {
-            switch id_opt {
-                case Some(id_i):
-                    self.send_error(doc.node_json_token(src, id_i), -32600, "server is shutting down")
-                case None:
+            if id_i := id_opt {
+                self.send_error(doc.node_json_token(src, id_i), -32600, "server is shutting down")
             }
             return DispatchAction.Continue
         }
 
         if !self.initialized {
             if doc.node_string_eq(src, method_idx, "initialize") {
-                switch doc.obj_get(src, 0, "params") {
-                    case Some(p_idx):
-                        switch doc.obj_get(src, p_idx, "initializationOptions") {
-                            case Some(opts_idx):
-                                switch doc.obj_get(src, opts_idx, "protoPath") {
-                                    case Some(pp_idx):
-                                        switch doc.node_string_bytes(src, pp_idx) {
-                                            case Some(pp):
-                                                if pp.len > 0 {
-                                                    self.proto_bin = pp
-                                                }
-                                            case None:
-                                        }
-                                    case None:
+                if p_idx := doc.obj_get(src, 0, "params") {
+                    if opts_idx := doc.obj_get(src, p_idx, "initializationOptions") {
+                        if pp_idx := doc.obj_get(src, opts_idx, "protoPath") {
+                            if pp := doc.node_string_bytes(src, pp_idx) {
+                                if pp.len > 0 {
+                                    self.proto_bin = pp
                                 }
-                            case None:
+                            }
                         }
-                    case None:
+                    }
                 }
                 self.initialized = true
-                switch id_opt {
-                    case Some(id_i):
-                        self.send_result(
-                            doc.node_json_token(src, id_i),
-                            `{"capabilities":{"textDocumentSync":{"openClose":true,"change":1},"documentFormattingProvider":true,"documentSymbolProvider":true,"codeActionProvider":{"codeActionKinds":["quickfix"]},"hoverProvider":true,"definitionProvider":true,"completionProvider":{"triggerCharacters":["."]}},"serverInfo":{"name":"proto-lsp","version":"0.1.0"}}`,
-                        )
-                    case None:
+                if id_i := id_opt {
+                    self.send_result(
+                        doc.node_json_token(src, id_i),
+                        `{"capabilities":{"textDocumentSync":{"openClose":true,"change":1},"documentFormattingProvider":true,"documentSymbolProvider":true,"codeActionProvider":{"codeActionKinds":["quickfix"]},"hoverProvider":true,"definitionProvider":true,"completionProvider":{"triggerCharacters":["."]}},"serverInfo":{"name":"proto-lsp","version":"0.2.0"}}`,
+                    )
                 }
                 return DispatchAction.Continue
             }
-            switch id_opt {
-                case Some(id_i):
-                    self.send_error(doc.node_json_token(src, id_i), -32002, "server not initialized")
-                case None:
+            if id_i := id_opt {
+                self.send_error(doc.node_json_token(src, id_i), -32002, "server not initialized")
             }
             return DispatchAction.Continue
         }
 
         if doc.node_string_eq(src, method_idx, "initialize") {
-            switch id_opt {
-                case Some(id_i):
-                    self.send_error(doc.node_json_token(src, id_i), -32600, "already initialized")
-                case None:
+            if id_i := id_opt {
+                self.send_error(doc.node_json_token(src, id_i), -32600, "already initialized")
             }
             return DispatchAction.Continue
         }
@@ -982,121 +1033,102 @@ impl Server {
 
         if doc.node_string_eq(src, method_idx, "shutdown") {
             self.shutdown_requested = true
-            switch id_opt {
-                case Some(id_i):
-                    self.send_result(doc.node_json_token(src, id_i), "null")
-                case None:
+            if id_i := id_opt {
+                self.send_result(doc.node_json_token(src, id_i), "null")
             }
             return DispatchAction.Continue
         }
 
         if doc.node_string_eq(src, method_idx, "textDocument/didOpen") {
-            switch doc.obj_get(src, 0, "params") {
-                case Some(p_idx): self.handle_did_open(doc, src, p_idx)
-                case None:
+            if p_idx := doc.obj_get(src, 0, "params") {
+                self.handle_did_open(doc, src, p_idx)
             }
             return DispatchAction.Continue
         }
 
         if doc.node_string_eq(src, method_idx, "textDocument/didChange") {
-            switch doc.obj_get(src, 0, "params") {
-                case Some(p_idx): self.handle_did_change(doc, src, p_idx)
-                case None:
+            if p_idx := doc.obj_get(src, 0, "params") {
+                self.handle_did_change(doc, src, p_idx)
             }
             return DispatchAction.Continue
         }
 
         if doc.node_string_eq(src, method_idx, "textDocument/didClose") {
-            switch doc.obj_get(src, 0, "params") {
-                case Some(p_idx): self.handle_did_close(doc, src, p_idx)
-                case None:
+            if p_idx := doc.obj_get(src, 0, "params") {
+                self.handle_did_close(doc, src, p_idx)
             }
             return DispatchAction.Continue
         }
 
         if doc.node_string_eq(src, method_idx, "textDocument/formatting") {
-            switch id_opt {
-                case Some(id_i):
-                    id_raw := doc.node_json_token(src, id_i)
-                    switch doc.obj_get(src, 0, "params") {
-                        case Some(p_idx): self.handle_formatting(doc, src, id_raw, p_idx)
-                        case None: self.send_result(id_raw, "[]")
-                    }
-                case None:
+            if id_i := id_opt {
+                id_raw := doc.node_json_token(src, id_i)
+                switch doc.obj_get(src, 0, "params") {
+                    case Some(p_idx): self.handle_formatting(doc, src, id_raw, p_idx)
+                    case None: self.send_result(id_raw, "[]")
+                }
             }
             return DispatchAction.Continue
         }
 
         if doc.node_string_eq(src, method_idx, "textDocument/documentSymbol") {
-            switch id_opt {
-                case Some(id_i):
-                    id_raw := doc.node_json_token(src, id_i)
-                    switch doc.obj_get(src, 0, "params") {
-                        case Some(p_idx): self.handle_document_symbol(doc, src, id_raw, p_idx)
-                        case None: self.send_result(id_raw, "[]")
-                    }
-                case None:
+            if id_i := id_opt {
+                id_raw := doc.node_json_token(src, id_i)
+                switch doc.obj_get(src, 0, "params") {
+                    case Some(p_idx): self.handle_document_symbol(doc, src, id_raw, p_idx)
+                    case None: self.send_result(id_raw, "[]")
+                }
             }
             return DispatchAction.Continue
         }
 
         if doc.node_string_eq(src, method_idx, "textDocument/codeAction") {
-            switch id_opt {
-                case Some(id_i):
-                    id_raw := doc.node_json_token(src, id_i)
-                    switch doc.obj_get(src, 0, "params") {
-                        case Some(p_idx): self.handle_code_action(doc, src, id_raw, p_idx)
-                        case None: self.send_result(id_raw, "[]")
-                    }
-                case None:
+            if id_i := id_opt {
+                id_raw := doc.node_json_token(src, id_i)
+                switch doc.obj_get(src, 0, "params") {
+                    case Some(p_idx): self.handle_code_action(doc, src, id_raw, p_idx)
+                    case None: self.send_result(id_raw, "[]")
+                }
             }
             return DispatchAction.Continue
         }
 
         if doc.node_string_eq(src, method_idx, "textDocument/hover") {
-            switch id_opt {
-                case Some(id_i):
-                    id_raw := doc.node_json_token(src, id_i)
-                    switch doc.obj_get(src, 0, "params") {
-                        case Some(p_idx): self.handle_hover(doc, src, id_raw, p_idx)
-                        case None: self.send_result(id_raw, "null")
-                    }
-                case None:
+            if id_i := id_opt {
+                id_raw := doc.node_json_token(src, id_i)
+                switch doc.obj_get(src, 0, "params") {
+                    case Some(p_idx): self.handle_hover(doc, src, id_raw, p_idx)
+                    case None: self.send_result(id_raw, "null")
+                }
             }
             return DispatchAction.Continue
         }
 
         if doc.node_string_eq(src, method_idx, "textDocument/completion") {
-            switch id_opt {
-                case Some(id_i):
-                    id_raw := doc.node_json_token(src, id_i)
-                    switch doc.obj_get(src, 0, "params") {
-                        case Some(p_idx): self.handle_completion(doc, src, id_raw, p_idx)
-                        case None: self.send_result(id_raw, "[]")
-                    }
-                case None:
+            if id_i := id_opt {
+                id_raw := doc.node_json_token(src, id_i)
+                switch doc.obj_get(src, 0, "params") {
+                    case Some(p_idx): self.handle_completion(doc, src, id_raw, p_idx)
+                    case None: self.send_result(id_raw, "[]")
+                }
             }
             return DispatchAction.Continue
         }
 
         if doc.node_string_eq(src, method_idx, "textDocument/definition") {
-            switch id_opt {
-                case Some(id_i):
-                    id_raw := doc.node_json_token(src, id_i)
-                    switch doc.obj_get(src, 0, "params") {
-                        case Some(p_idx): self.handle_definition(doc, src, id_raw, p_idx)
-                        case None: self.send_result(id_raw, "null")
-                    }
-                case None:
+            if id_i := id_opt {
+                id_raw := doc.node_json_token(src, id_i)
+                switch doc.obj_get(src, 0, "params") {
+                    case Some(p_idx): self.handle_definition(doc, src, id_raw, p_idx)
+                    case None: self.send_result(id_raw, "null")
+                }
             }
             return DispatchAction.Continue
         }
 
         // Unknown request -> MethodNotFound; unknown notification -> ignore.
-        switch id_opt {
-            case Some(id_i):
-                self.send_error(doc.node_json_token(src, id_i), -32601, "method not found")
-            case None:
+        if id_i := id_opt {
+            self.send_error(doc.node_json_token(src, id_i), -32601, "method not found")
         }
         return DispatchAction.Continue
     }

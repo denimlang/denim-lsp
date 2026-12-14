@@ -87,7 +87,7 @@ fn parse_nonneg_int(bs: []u8) -> Option[int] {
         }
         acc = acc * 10 + digit
     }
-    return Some(acc)
+    return acc
 }
 
 fn parse_signed_int(bs: []u8) -> Option[int] {
@@ -105,20 +105,20 @@ fn parse_signed_int(bs: []u8) -> Option[int] {
     }
     val := parse_nonneg_int(bs[start..bs.len])?
     if neg {
-        return Some(0 - val)
+        return (0 - val)
     }
-    return Some(val)
+    return val
 }
 
 fn hex_val(b: u8) -> Option[int] {
     if b >= '0' && b <= '9' {
-        return Some(int(b) - int('0'))
+        return (int(b) - int('0'))
     }
     if b >= 'a' && b <= 'f' {
-        return Some(10 + int(b) - int('a'))
+        return (10 + int(b) - int('a'))
     }
     if b >= 'A' && b <= 'F' {
-        return Some(10 + int(b) - int('A'))
+        return (10 + int(b) - int('A'))
     }
     return None
 }
@@ -166,22 +166,18 @@ fn uri_to_path(uri: []u8) -> Option[[..]u8] {
         if uri[i] == '%' && i + 2 < uri.len {
             h1 := hex_val(uri[i + 1])
             h2 := hex_val(uri[i + 2])
-            switch h1 {
-                case Some(a):
-                    switch h2 {
-                        case Some(b):
-                            out.push(u8(a * 16 + b))
-                            i += 3
-                            continue
-                        case None:
-                    }
-                case None:
+            if a := h1 {
+                if b := h2 {
+                    out.push(u8(a * 16 + b))
+                    i += 3
+                    continue
+                }
             }
         }
         out.push(uri[i])
         i += 1
     }
-    return Some(own out)
+    return out
 }
 
 struct TextPos {

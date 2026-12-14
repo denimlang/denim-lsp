@@ -2,7 +2,7 @@
   "name": "proto",
   "displayName": "Proto",
   "description": "Syntax highlighting, snippets, and Proto language server support (diagnostics, formatting, symbols, quick fixes, hover, completion) for proto-lang (.pk).",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "publisher": "proto-lang",
   "engines": {
     "vscode": "^1.80.0"

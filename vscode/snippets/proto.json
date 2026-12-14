@@ -100,5 +100,48 @@
       "}"
     ],
     "description": "Fallback or block"
+  },
+  "If Option binding": {
+    "prefix": "iflet",
+    "body": [
+      "if ${1:v} := ${2:opt} {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Unwrap an Option with if-binding"
+  },
+  "For Option binding": {
+    "prefix": "forlet",
+    "body": [
+      "for ${1:v} := ${2:expr} {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Loop while an Option expression produces Some"
+  },
+  "Concept": {
+    "prefix": "concept",
+    "body": [
+      "concept ${1:Name} {",
+      "\tfn ${2:method}(${3:self})",
+      "}"
+    ],
+    "description": "Concept declaration"
+  },
+  "Distinct type": {
+    "prefix": "distinct",
+    "body": [
+      "type ${1:Name} = distinct ${2:u64}"
+    ],
+    "description": "Distinct newtype declaration"
+  },
+  "Test block": {
+    "prefix": "test",
+    "body": [
+      "test \"${1:name}\" {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Inline test block"
   }
 }

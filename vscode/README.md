@@ -14,7 +14,7 @@ Symlink this folder into your editor's extensions directory and reload:
 
 ```sh
 mkdir -p ~/.antigravity-ide/extensions
-ln -s "$(pwd)/editor/vscode" ~/.antigravity-ide/extensions/proto-0.1.0
+ln -s "$(pwd)/editor/vscode" ~/.antigravity-ide/extensions/proto-0.2.0
 ```
 
 ## Settings

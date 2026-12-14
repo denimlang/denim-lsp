@@ -48,7 +48,7 @@ impl FrameReader {
             switch maybe_line {
                 case None:
                     if !saw_header {
-                        return Ok(None)
+                        return None
                     }
                     return Err(FrameError.UnexpectedEof)
                 case Some(line):
@@ -102,13 +102,13 @@ impl FrameReader {
                     return Err(FrameError.Io(e))
             }
         }
-        return Ok(Some(own body))
+        return body
     }
 
     // Drain another frame when io.Reader already holds buffered bytes.
     fn try_read_buffered_message(mut self) -> Result[Option[[..]u8], FrameError] {
         if self.reader.buffered() == 0 {
-            return Ok(None)
+            return None
         }
         return self.read_message()
     }
@@ -121,5 +121,5 @@ fn write_message(stream: io.Stream, body: []u8) -> Result[void, io.Error] {
     buf_push_bytes(mut hdr, "\r\n\r\n")
     stream.write_all(hdr)?
     stream.write_all(body)?
-    return Ok()
+    return
 }

@@ -36,6 +36,8 @@ function toSymbolKind(kind) {
       return vscode.SymbolKind.Method;
     case 10:
       return vscode.SymbolKind.Enum;
+    case 11:
+      return vscode.SymbolKind.Interface;
     case 12:
       return vscode.SymbolKind.Function;
     case 13:
@@ -61,12 +63,16 @@ function toCompletionKind(kind) {
       return vscode.CompletionItemKind.Field;
     case 6:
       return vscode.CompletionItemKind.Variable;
+    case 8:
+      return vscode.CompletionItemKind.Interface;
     case 9:
       return vscode.CompletionItemKind.Module;
     case 13:
       return vscode.CompletionItemKind.Enum;
     case 14:
       return vscode.CompletionItemKind.Keyword;
+    case 15:
+      return vscode.CompletionItemKind.Snippet;
     case 20:
       return vscode.CompletionItemKind.EnumMember;
     case 21:
@@ -155,9 +161,11 @@ function activate(context) {
       activeClient = null;
     }
     const { lspBin, protoBin } = getConfig();
+    output.appendLine(`[proto-lsp] starting "${lspBin}" with proto="${protoBin}"`);
     const client = new LspClient({
       bin: lspBin,
       protoPath: protoBin,
+      autoRestart: true,
       onNotification(method, params) {
         if (method === "textDocument/publishDiagnostics" && params && params.uri) {
           const uri = vscode.Uri.parse(params.uri);
@@ -170,8 +178,11 @@ function activate(context) {
       onError(err) {
         output.appendLine(`[proto-lsp] ${err.message}`);
       },
-      onExit(code, signal) {
-        output.appendLine(`[proto-lsp] exited (code=${code}, signal=${signal})`);
+      onLog(line) {
+        output.appendLine(line);
+      },
+      onRestart() {
+        vscode.workspace.textDocuments.forEach(sendDidOpen);
       },
     });
     activeClient = client;
@@ -208,7 +219,10 @@ function activate(context) {
           return edits.map(
             (e) => new vscode.TextEdit(toRange(e.range), e.newText || "")
           );
-        } catch {
+        } catch (err) {
+          if (activeClient && activeClient.ready) {
+            output.appendLine(`[proto-lsp] formatting failed: ${err.message}`);
+          }
           return [];
         }
       },
@@ -233,7 +247,10 @@ function activate(context) {
               toRange(s.selectionRange || s.range)
             )
         );
-      } catch {
+      } catch (err) {
+        if (activeClient && activeClient.ready) {
+          output.appendLine(`[proto-lsp] documentSymbol failed: ${err.message}`);
+        }
         return [];
       }
     },
@@ -272,7 +289,10 @@ function activate(context) {
             }
             return action;
           });
-        } catch {
+        } catch (err) {
+          if (activeClient && activeClient.ready) {
+            output.appendLine(`[proto-lsp] codeAction failed: ${err.message}`);
+          }
           return [];
         }
       },
@@ -295,7 +315,10 @@ function activate(context) {
             : res.contents.value || "";
         if (!value) return null;
         return new vscode.Hover(new vscode.MarkdownString(value));
-      } catch {
+      } catch (err) {
+        if (activeClient && activeClient.ready) {
+          output.appendLine(`[proto-lsp] hover failed: ${err.message}`);
+        }
         return null;
       }
     },
@@ -320,12 +343,37 @@ function activate(context) {
             if (entry.detail) {
               item.detail = entry.detail;
             }
+            if (entry.documentation) {
+              const docVal =
+                typeof entry.documentation === "string"
+                  ? entry.documentation
+                  : entry.documentation.value || "";
+              if (docVal) {
+                item.documentation = new vscode.MarkdownString(docVal);
+              }
+            }
             if (entry.sortText) {
               item.sortText = entry.sortText;
             }
+            if (entry.filterText) {
+              item.filterText = entry.filterText;
+            }
+            const isSnippet = entry.insertTextFormat === 2;
+            if (entry.textEdit && entry.textEdit.range) {
+              item.range = toRange(entry.textEdit.range);
+              const text = entry.textEdit.newText || "";
+              item.insertText = isSnippet ? new vscode.SnippetString(text) : text;
+            } else if (entry.insertText !== undefined) {
+              item.insertText = isSnippet
+                ? new vscode.SnippetString(entry.insertText)
+                : entry.insertText;
+            }
             return item;
           });
-        } catch {
+        } catch (err) {
+          if (activeClient && activeClient.ready) {
+            output.appendLine(`[proto-lsp] completion failed: ${err.message}`);
+          }
           return [];
         }
       },

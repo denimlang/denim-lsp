@@ -5,7 +5,7 @@
   "patterns": [
     { "include": "#comments" },
     { "include": "#switch-labels" },
-    { "include": "#functions" },
+    { "include": "#declarations" },
     { "include": "#expression" }
   ],
   "repository": {
@@ -64,6 +64,10 @@
             "0": { "name": "punctuation.section.interpolation.end.proto" }
           },
           "patterns": [
+            {
+              "name": "constant.other.format-specifier.proto",
+              "match": "(?::[-0]?(?:[0-9]+)?(?:\\.[0-9]+)?[xXb]?|(?<![=!<>])=)(?=\\s*\\})"
+            },
             { "include": "#nested-braces" },
             { "include": "#expression" }
           ]
@@ -104,6 +108,14 @@
           "match": "\\b0[oO][0-7][0-7_]*\\b"
         },
         {
+          "name": "constant.numeric.float.proto",
+          "match": "\\b[0-9][0-9_]*\\.[0-9][0-9_]*(?:[eE][+-]?[0-9][0-9_]*)?\\b"
+        },
+        {
+          "name": "constant.numeric.float.proto",
+          "match": "\\b[0-9][0-9_]*[eE][+-]?[0-9][0-9_]*\\b"
+        },
+        {
           "name": "constant.numeric.decimal.proto",
           "match": "\\b(?:0|[1-9][0-9_]*)\\b"
         }
@@ -120,10 +132,11 @@
         },
         {
           "name": "meta.switch.case.proto",
-          "begin": "^\\s*(case)\\b",
+          "begin": "^\\s*(?:(defer)\\s+)?(case)\\b",
           "end": "(:)|$",
           "beginCaptures": {
-            "1": { "name": "keyword.control.case.proto" }
+            "1": { "name": "keyword.control.proto" },
+            "2": { "name": "keyword.control.case.proto" }
           },
           "endCaptures": {
             "1": { "name": "punctuation.definition.label.proto" }
@@ -134,12 +147,31 @@
         }
       ]
     },
-    "functions": {
-      "match": "\\b(fn)\\s+([A-Za-z_][A-Za-z0-9_]*)",
-      "captures": {
-        "1": { "name": "keyword.declaration.function.proto" },
-        "2": { "name": "entity.name.function.proto" }
-      }
+    "declarations": {
+      "patterns": [
+        {
+          "match": "\\b(fn)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "keyword.declaration.function.proto" },
+            "2": { "name": "entity.name.function.proto" }
+          }
+        },
+        {
+          "match": "\\b(struct|enum|concept)\\s+([A-Z][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "keyword.declaration.proto" },
+            "2": { "name": "entity.name.type.proto" }
+          }
+        },
+        {
+          "match": "\\b(type)\\s+([A-Z][A-Za-z0-9_]*)\\s*=\\s*(distinct)\\b",
+          "captures": {
+            "1": { "name": "keyword.declaration.proto" },
+            "2": { "name": "entity.name.type.proto" },
+            "3": { "name": "keyword.declaration.proto" }
+          }
+        }
+      ]
     },
     "keywords": {
       "patterns": [
@@ -149,11 +181,15 @@
         },
         {
           "name": "keyword.declaration.proto",
-          "match": "\\b(?:fn|struct|enum|impl|const|type|use|test)\\b"
+          "match": "\\b(?:fn|struct|enum|impl|concept|const|type|use|test)\\b"
         },
         {
           "name": "storage.modifier.proto",
           "match": "\\b(?:pub|mut|own|unsafe)\\b"
+        },
+        {
+          "name": "support.function.builtin.proto",
+          "match": "\\b(?:print|eprint|panic|assert|list|try_list)\\b(?=\\s*\\()"
         },
         {
           "name": "variable.language.self.proto",
@@ -177,11 +213,11 @@
       "patterns": [
         {
           "name": "storage.type.primitive.proto",
-          "match": "\\b(?:int|i8|i16|i32|i64|u8|u16|u32|u64|w8|w16|w32|w64|bool|string|void)\\b"
+          "match": "\\b(?:int|i8|i16|i32|i64|u8|u16|u32|u64|w8|w16|w32|w64|f32|f64|bool|string|void|never)\\b"
         },
         {
           "name": "support.type.builtin.proto",
-          "match": "\\b(?:Option|Result|ref|weak|Atomic|Lock|Slot|Alloc|Fs|Net|Proc|Vars|Clock)\\b"
+          "match": "\\b(?:Option|Result|ref|weak|Atomic|Lock|Slot|Alloc|Fs|Net|Proc|Vars|Clock|Random|Key|Ordered|Int)\\b"
         },
         {
           "name": "entity.name.type.proto",

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.2
+
+- Added light and dark SVG file icons (`denim-light.svg` / `denim-dark.svg`) for `.den` files via `contributes.languages[].icon`.
+
 ## 0.2.1
 
 - Automatically download `denim-lsp` from [GitHub Releases](https://github.com/denimlang/denim-lsp/releases) on first activation when no local binary is found, with SHA-256 verification and versioned caching.

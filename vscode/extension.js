@@ -1,3 +1,5 @@
+const os = require("os");
+const path = require("path");
 const vscode = require("vscode");
 const { LspClient, resolveDenimBin } = require("./lsp_client");
 const {
@@ -1254,10 +1256,41 @@ const workspaceSymbolProvider = vscode.languages.registerWorkspaceSymbolProvider
     },
   });
 
-  function runInDenimTerminal(args) {
-    const { denimBin } = getSettings();
-    const quoteArg = (a) => `'${String(a).replace(/'/g, "'\\''")}'`;
-    const cmdLine = [quoteArg(denimBin), ...args.map(quoteArg)].join(" ");
+  function formatShellArg(arg) {
+    const s = String(arg);
+    if (/^[a-zA-Z0-9._~\/:@%+=,-]+$/.test(s)) {
+      return s;
+    }
+    return `'${s.replace(/'/g, "'\\''")}'`;
+  }
+
+  function displayPathForTerminal(filePath) {
+    const folders = vscode.workspace.workspaceFolders;
+    if (folders && folders.length > 0) {
+      const root = folders[0].uri.fsPath;
+      const rel = path.relative(root, filePath);
+      if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) {
+        return rel;
+      }
+    }
+    if (process.platform !== "win32") {
+      const home = os.homedir();
+      if (home && filePath.startsWith(home + path.sep)) {
+        const rest = filePath.slice(home.length + 1);
+        if (/^[a-zA-Z0-9._\/:@%+=,-]+$/.test(rest)) {
+          return `~/${rest}`;
+        }
+      }
+    }
+    return filePath;
+  }
+
+  function runInDenimTerminal(subcommand, filePath) {
+    const cfg = vscode.workspace.getConfiguration(SETTING_SECTION);
+    const rawPath = (cfg.get("path") || "").trim();
+    const binForShell = !rawPath || rawPath === "denim" ? "denim" : rawPath;
+    const targetArg = displayPathForTerminal(filePath);
+    const cmdLine = [binForShell, subcommand, targetArg].map(formatShellArg).join(" ");
     let term = vscode.window.terminals.find((t) => t.name === "Denim");
     if (!term) {
       term = vscode.window.createTerminal("Denim");
@@ -1274,7 +1307,7 @@ const workspaceSymbolProvider = vscode.languages.registerWorkspaceSymbolProvider
         (vscode.window.activeTextEditor &&
           vscode.window.activeTextEditor.document.uri.fsPath);
       if (target) {
-        runInDenimTerminal(["run", target]);
+        runInDenimTerminal("run", target);
       }
     }
   );
@@ -1287,7 +1320,7 @@ const workspaceSymbolProvider = vscode.languages.registerWorkspaceSymbolProvider
         (vscode.window.activeTextEditor &&
           vscode.window.activeTextEditor.document.uri.fsPath);
       if (target) {
-        runInDenimTerminal(["test", target]);
+        runInDenimTerminal("test", target);
       }
     }
   );

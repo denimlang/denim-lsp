@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.9
+
+- **Cleaner `▶ Run` & `▶ Test` terminal commands:** Only shell-quote arguments when needed, invoke `denim` directly when using the default `denim.path`, and shorten file paths to workspace-relative or `~/...` paths (e.g. `denim run src/main.den` instead of `'/Users/.../denim' 'run' '/Users/.../main.den'`).
+
 ## 0.3.8
 
 - **Cleaner inlay hint hover by default:** Removed VS Code's hardcoded `Go to Definition (cmd + click)` hover footer by attaching only the rich compact hover tooltip by default (with full struct/enum bodies resolved from the declaration site). Added opt-in `denim.inlayHints.clickable` (`false` by default) for Cmd/Ctrl+Click on type hints.

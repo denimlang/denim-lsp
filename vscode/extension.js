@@ -1172,15 +1172,11 @@ const workspaceSymbolProvider = vscode.languages.registerWorkspaceSymbolProvider
           return hint;
         }
       }
-      if (resolved) {
-        if (resolved.tooltip) {
-          hint.tooltip = resolved.tooltip;
-          if (hint._denimTypePart) {
-            hint._denimTypePart.tooltip = resolved.tooltip;
-          }
-        }
-        if (resolved.location && hint._denimTypePart) {
+      if (resolved && hint._denimTypePart) {
+        if (resolved.location) {
           hint._denimTypePart.location = resolved.location;
+        } else if (resolved.tooltip) {
+          hint._denimTypePart.tooltip = resolved.tooltip;
         }
       }
       return hint;

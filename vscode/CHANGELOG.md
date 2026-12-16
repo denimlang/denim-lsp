@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.7
+
+- Fixed duplicate/triple hover popups on inlay hints: attach `location` cleanly on the `InlayHintLabelPart` without duplicating `hint.tooltip` + `part.tooltip` on top of VS Code's built-in definition preview.
+
 ## 0.3.6
 
 - **Hoverable & Cmd-clickable inlay hints (`inlayHint/resolve`):** Hovering any inferred type hint (including local types like `Action` and stdlib types like `args.Args` / `fs.DirEntry`) shows the full compiler hover tooltip on demand, and Cmd+Click jumps straight to its definition.

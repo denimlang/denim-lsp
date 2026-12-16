@@ -952,28 +952,30 @@ const workspaceSymbolProvider = vscode.languages.registerWorkspaceSymbolProvider
     return state;
   }
 
-  function isCalmSkippableBinding(doc, line, label) {
-    if (line < 0 || line >= doc.lineCount) return false;
-    const text = doc.lineAt(line).text;
-    const eqIdx = text.indexOf(":=");
-    if (eqIdx < 0) return false;
-    const rhs = text.slice(eqIdx + 2).trim();
-    // Skip obvious comparisons / boolean expressions (`: bool`) and simple arithmetic.
-    if (label === ": bool" && /(?:==|!=|<=|>=|&&|\|\||^!)/.test(rhs)) {
-      return true;
-    }
-    // Skip obvious `if ... then "..."` string ternaries and `list()`/`map()`/`set()`.
-    if (/^(?:list|try_list|map|set)\s*\(/.test(rhs)) {
-      return true;
-    }
-    if (/^if\b.*\bthen\s*["'`]/.test(rhs)) {
-      return true;
-    }
-    // Skip simple `a + b` / `a - 1` numeric expressions when type is `: int`.
-    if (label === ": int" && /^[A-Za-z0-9_.\s+\-*/%()]+$/.test(rhs) && !/\w\s*\(/.test(rhs)) {
-      return true;
-    }
-    return false;
+  const PRIMITIVE_TYPE_LABELS = new Set([
+    ": int",
+    ": i8",
+    ": i16",
+    ": i32",
+    ": i64",
+    ": u8",
+    ": u16",
+    ": u32",
+    ": u64",
+    ": w8",
+    ": w16",
+    ": w32",
+    ": w64",
+    ": f32",
+    ": f64",
+    ": bool",
+    ": string",
+    ": void",
+    ": never",
+  ]);
+
+  function isCalmSkippableBinding(_doc, _line, label) {
+    return PRIMITIVE_TYPE_LABELS.has(label);
   }
 
   function buildInlayHintsForRange(doc, state, range, mode, showChecks, maxLen) {
@@ -1076,7 +1078,7 @@ const workspaceSymbolProvider = vscode.languages.registerWorkspaceSymbolProvider
           ? "all"
           : "minimal";
       const showChecks = cfg.get("inlayHints.runtimeChecks", true);
-      const maxLen = cfg.get("inlayHints.maxLength", 24);
+      const maxLen = cfg.get("inlayHints.maxLength", 48);
       if (mode === "off" && !showChecks) return [];
 
       const state = getDocHintState(doc);

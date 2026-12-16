@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.5
+
+- Refined `minimal` inlay hints to skip primitive scalar types (`int`, `string`, `bool`, `u8`..`f64`, `void`, `never`) while keeping collections (`[]T`, `[..]T`, `Map`, `Set`), structs/enums, `Option[...]`, and `Result[...]` (with `maxLength` default raised to `48`).
+
 ## 0.3.4
 
 - **Butter-smooth inlay hint scrolling:** Switched to a synchronous 150-line chunk cache with in-flight deduplication in `vscode/extension.js` so scrolling across cached chunks returns synchronously on the same render frame with zero IPC and zero flicker.

@@ -2,7 +2,7 @@
   "name": "denim",
   "displayName": "Denim",
   "description": "Syntax highlighting, snippets, file icons, and full Denim language server support (diagnostics, formatting, hover, completion, go-to-definition, type definition, implementations, references, rename, signature help, workspace symbols, folding, highlights) for Denim (.den).",
-  "version": "0.3.4",
+  "version": "0.3.5",
   "publisher": "denimlang",
   "author": "Siddharth Upadhyay",
   "license": "MIT",
@@ -125,11 +125,11 @@
             "off"
           ],
           "default": "minimal",
-          "description": "Inferred type inlay hints on `:=` bindings: `minimal` (concise, hides verbose/obvious types), `all`, or `off`."
+          "description": "Inferred type inlay hints on `:=` bindings: `minimal` (only compound/user types like collections, structs, Option, Result; skips primitives like int/string/bool), `all`, or `off`."
         },
         "denim.inlayHints.maxLength": {
           "type": "integer",
-          "default": 24,
+          "default": 48,
           "minimum": 8,
           "description": "Maximum character length of inferred type inlay hints in `minimal` mode (longer types stay available on hover)."
         },

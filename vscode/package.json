@@ -2,7 +2,7 @@
   "name": "denim",
   "displayName": "Denim",
   "description": "Syntax highlighting, snippets, and Denim language server support (diagnostics, formatting, symbols, quick fixes, hover, completion) for Denim (.den).",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "publisher": "denimlang",
   "author": "Siddharth Upadhyay",
   "license": "MIT",
@@ -67,6 +67,13 @@
         "path": "./snippets/denim.json"
       }
     ],
+    "commands": [
+      {
+        "command": "denim.downloadLsp",
+        "title": "Download / Update Language Server",
+        "category": "Denim"
+      }
+    ],
     "configuration": {
       "title": "Denim",
       "properties": {
@@ -78,7 +85,12 @@
         "denim.lspPath": {
           "type": "string",
           "default": "",
-          "description": "Path to the denim-lsp binary (auto-detects ../lsp/out/denim_lsp or ~/.local/bin/denim-lsp if empty)."
+          "description": "Path to the denim-lsp binary. Leave empty to auto-detect or download from GitHub Releases."
+        },
+        "denim.autoDownloadLsp": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically download a matching denim-lsp binary from GitHub Releases when none is found locally."
         }
       }
     }

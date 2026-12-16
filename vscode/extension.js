@@ -1,5 +1,11 @@
 const vscode = require("vscode");
-const { LspClient, resolveLspBin, resolveDenimBin } = require("./lsp_client");
+const { LspClient, resolveDenimBin } = require("./lsp_client");
+const {
+  DEFAULT_RELEASES_BASE_URL,
+  findLocalLspBin,
+  getCachedLspBin,
+  downloadLspBinary,
+} = require("./lsp_installer");
 
 // Language and tool names live here so renaming is a one-place edit.
 const LANG_ID = "denim";
@@ -112,14 +118,89 @@ function isDenimFile(doc) {
 function activate(context) {
   const collection = vscode.languages.createDiagnosticCollection(DIAGNOSTIC_SOURCE);
   const output = vscode.window.createOutputChannel("Denim");
+  const extensionVersion =
+    (context.extension &&
+      context.extension.packageJSON &&
+      context.extension.packageJSON.version) ||
+    "0.0.0";
+  const storageDir = context.globalStorageUri ? context.globalStorageUri.fsPath : "";
   let missingWarned = false;
+  let startGeneration = 0;
 
-  function getConfig() {
+  function getSettings() {
     const cfg = vscode.workspace.getConfiguration(SETTING_SECTION);
     return {
-      lspBin: resolveLspBin(cfg.get("lspPath"), __dirname),
+      configuredLspPath: cfg.get("lspPath") || "",
+      autoDownloadLsp: cfg.get("autoDownloadLsp", true),
       denimBin: resolveDenimBin(cfg.get("path")),
     };
+  }
+
+  async function downloadWithProgress() {
+    return vscode.window.withProgress(
+      {
+        location: vscode.ProgressLocation.Notification,
+        title: `Downloading denim-lsp (v${extensionVersion})...`,
+        cancellable: false,
+      },
+      async (progress) => {
+        let lastPct = 0;
+        return downloadLspBinary({
+          storageDir,
+          extensionVersion,
+          onLog(line) {
+            output.appendLine(line);
+          },
+          onProgress(downloaded, total) {
+            if (total > 0) {
+              const pct = Math.min(100, Math.floor((downloaded / total) * 100));
+              if (pct > lastPct) {
+                progress.report({ increment: pct - lastPct, message: `${pct}%` });
+                lastPct = pct;
+              }
+            }
+          },
+        });
+      }
+    );
+  }
+
+  async function resolveOrDownloadLsp({ forceDownload = false } = {}) {
+    const { configuredLspPath, autoDownloadLsp } = getSettings();
+
+    if (!forceDownload) {
+      const local = findLocalLspBin(configuredLspPath, __dirname);
+      if (local) {
+        return { bin: local.path, source: local.source };
+      }
+    }
+
+    const cached = getCachedLspBin(storageDir);
+    if (!forceDownload && cached && cached.version === extensionVersion) {
+      return { bin: cached.path, source: "cache" };
+    }
+
+    if (forceDownload || autoDownloadLsp) {
+      try {
+        const res = await downloadWithProgress();
+        return { bin: res.path, source: "downloaded" };
+      } catch (err) {
+        output.appendLine(`[denim-lsp] auto-download failed: ${err.message}`);
+        if (!forceDownload && cached) {
+          output.appendLine(
+            `[denim-lsp] falling back to cached binary (${cached.version || "unknown"}): ${cached.path}`
+          );
+          return { bin: cached.path, source: "cache-fallback" };
+        }
+        return { bin: null, error: err };
+      }
+    }
+
+    if (cached) {
+      return { bin: cached.path, source: "cache" };
+    }
+
+    return { bin: null, error: null };
   }
 
   function sendDidOpen(doc) {
@@ -155,13 +236,55 @@ function activate(context) {
     }
   }
 
-  async function startServer() {
+  async function showMissingLspWarning(detail) {
+    if (missingWarned) return;
+    missingWarned = true;
+    const { autoDownloadLsp } = getSettings();
+    const actions = autoDownloadLsp
+      ? ["Retry Download", "Open Releases", "Open Settings"]
+      : ["Download Now", "Open Releases", "Open Settings"];
+    const choice = await vscode.window.showWarningMessage(
+      `${detail} Set "${SETTING_SECTION}.lspPath" or download denim-lsp from GitHub Releases.`,
+      ...actions
+    );
+    if (choice === "Download Now" || choice === "Retry Download") {
+      missingWarned = false;
+      await startServer({ forceDownload: true });
+    } else if (choice === "Open Releases") {
+      vscode.env.openExternal(vscode.Uri.parse(DEFAULT_RELEASES_BASE_URL));
+    } else if (choice === "Open Settings") {
+      vscode.commands.executeCommand(
+        "workbench.action.openSettings",
+        `${SETTING_SECTION}.lspPath`
+      );
+    }
+  }
+
+  async function startServer({ forceDownload = false } = {}) {
+    const gen = ++startGeneration;
     if (activeClient) {
       await activeClient.stop();
       activeClient = null;
     }
-    const { lspBin, denimBin } = getConfig();
-    output.appendLine(`[denim-lsp] starting "${lspBin}" with denim="${denimBin}"`);
+
+    const { denimBin } = getSettings();
+    const resolved = await resolveOrDownloadLsp({ forceDownload });
+    if (gen !== startGeneration) {
+      return;
+    }
+
+    if (!resolved.bin) {
+      const reason = resolved.error
+        ? `Could not download denim-lsp (${resolved.error.message}).`
+        : "Could not find denim-lsp.";
+      await showMissingLspWarning(reason);
+      return;
+    }
+
+    const lspBin = resolved.bin;
+    output.appendLine(
+      `[denim-lsp] starting "${lspBin}" (${resolved.source}) with denim="${denimBin}"`
+    );
     const client = new LspClient({
       bin: lspBin,
       denimPath: denimBin,
@@ -189,16 +312,20 @@ function activate(context) {
 
     try {
       await client.start();
-      vscode.workspace.textDocuments.forEach(sendDidOpen);
-    } catch (err) {
-      activeClient = null;
-      output.appendLine(`[denim-lsp] failed to start "${lspBin}": ${err.message}`);
-      if (!missingWarned) {
-        missingWarned = true;
-        vscode.window.showWarningMessage(
-          `Could not start denim-lsp ("${lspBin}"). Build editor/lsp or set "${SETTING_SECTION}.lspPath".`
-        );
+      if (gen !== startGeneration) {
+        await client.stop();
+        return;
       }
+      vscode.workspace.textDocuments.forEach(sendDidOpen);
+      if (forceDownload) {
+        vscode.window.showInformationMessage("Denim language server downloaded and started.");
+      }
+    } catch (err) {
+      if (activeClient === client) {
+        activeClient = null;
+      }
+      output.appendLine(`[denim-lsp] failed to start "${lspBin}": ${err.message}`);
+      await showMissingLspWarning(`Could not start denim-lsp ("${lspBin}").`);
     }
   }
 
@@ -381,9 +508,18 @@ function activate(context) {
     "."
   );
 
+  const downloadCmd = vscode.commands.registerCommand(
+    `${SETTING_SECTION}.downloadLsp`,
+    async () => {
+      missingWarned = false;
+      await startServer({ forceDownload: true });
+    }
+  );
+
   context.subscriptions.push(
     collection,
     output,
+    downloadCmd,
     formattingProvider,
     symbolProvider,
     codeActionProvider,
@@ -395,7 +531,8 @@ function activate(context) {
     vscode.workspace.onDidChangeConfiguration((e) => {
       if (
         e.affectsConfiguration(`${SETTING_SECTION}.path`) ||
-        e.affectsConfiguration(`${SETTING_SECTION}.lspPath`)
+        e.affectsConfiguration(`${SETTING_SECTION}.lspPath`) ||
+        e.affectsConfiguration(`${SETTING_SECTION}.autoDownloadLsp`)
       ) {
         missingWarned = false;
         startServer();

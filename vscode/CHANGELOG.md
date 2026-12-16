@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.1
+
+- Automatically download `denim-lsp` from [GitHub Releases](https://github.com/denimlang/denim-lsp/releases) on first activation when no local binary is found, with SHA-256 verification and versioned caching.
+- Added the `Denim: Download / Update Language Server` command (`denim.downloadLsp`) and `denim.autoDownloadLsp` setting.
+- Improved missing-LSP notification with direct retry, GitHub Releases, and settings actions.
+
 ## 0.2.0
 
 - Initial Open VSX release of the Denim language extension (`denimlang.denim`).

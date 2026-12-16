@@ -7,6 +7,7 @@ Language support for the [Denim](https://github.com/denimlang/denim) programming
 - **Syntax highlighting** for `.den` source files
 - **Code snippets** and bracket/comment editing configuration
 - **Language server (`denim-lsp`) integration**:
+  - Automatic `denim-lsp` download from [GitHub Releases](https://github.com/denimlang/denim-lsp/releases) when not installed locally
   - Live diagnostics
   - Code formatting
   - Document symbols / outline
@@ -16,20 +17,21 @@ Language support for the [Denim](https://github.com/denimlang/denim) programming
 
 ## Requirements
 
-Syntax highlighting and snippets work out of the box. For full language server features, install the `denim` compiler and `denim-lsp` (either on your `PATH`, in `~/.local/bin/denim-lsp`, or via the settings below).
+When you open a `.den` file, the extension automatically looks for `denim-lsp` (in `denim.lspPath`, `~/.local/bin/denim-lsp`, or `PATH`) and otherwise downloads the matching release binary from [denimlang/denim-lsp Releases](https://github.com/denimlang/denim-lsp/releases).
 
-To build `denim-lsp` from [denimlang/denim-lsp](https://github.com/denimlang/denim-lsp):
-
-```sh
-denim build lsp
-```
+For full diagnostics and formatting, the `denim` compiler should also be installed on `PATH`, in `~/.local/bin/denim`, or configured via `denim.path`.
 
 ## Extension Settings
 
 | Setting | Default | Description |
 |---|---|---|
 | `denim.path` | `"denim"` | Path to the `denim` compiler binary (falls back to `~/.local/bin/denim`). |
-| `denim.lspPath` | `""` | Path to the `denim-lsp` binary (auto-detects `../lsp/out/denim_lsp` or `~/.local/bin/denim-lsp` if empty). |
+| `denim.lspPath` | `""` | Path to the `denim-lsp` binary. Leave empty to auto-detect or download from GitHub Releases. |
+| `denim.autoDownloadLsp` | `true` | Automatically download a matching `denim-lsp` binary from GitHub Releases when none is found locally. |
+
+## Commands
+
+- **Denim: Download / Update Language Server** (`denim.downloadLsp`) — downloads or refreshes the managed `denim-lsp` binary and restarts the language server.
 
 ## License
 

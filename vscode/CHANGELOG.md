@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.1
+
+- Overhauled TextMate syntax highlighting ([`denim.tmLanguage.json`](syntaxes/denim.tmLanguage.json)) for vivid, theme-native coloring of function/method calls, parameter lists, properties, enum variants, `use` namespaces, `ALL_CAPS` constants, `///` doc comments, and `{...}` string interpolations.
+- Added LSP Semantic Highlighting (`textDocument/semanticTokens/full`) in `denim-lsp` + VS Code client for semantic differentiation of namespaces, types, structs, enums, concepts, enum members, functions, methods, properties, parameters, and mutable vs immutable variables.
+
 ## 0.3.0
 
 - **Phase 0 & Phase 1 LSP upgrade (6 → 16 capabilities):**

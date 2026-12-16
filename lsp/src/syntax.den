@@ -1011,6 +1011,359 @@ fn scan_impl_locations(text: []u8, target_name: []u8) -> [..]ImplMatch {
 }
 
 // ---------------------------------------------------------------------------
+// Semantic Tokens (`textDocument/semanticTokens/full`)
+// Legend tokenTypes:
+//   0: namespace, 1: type, 2: struct, 3: enum, 4: interface, 5: enumMember,
+//   6: function, 7: method, 8: property, 9: parameter, 10: variable
+// Legend tokenModifiers (bitmask):
+//   1: declaration, 2: readonly, 4: modification, 8: defaultLibrary, 16: static
+// ---------------------------------------------------------------------------
+
+fn is_builtin_fn_name(bs: []u8) -> bool {
+    if bytes_eq(bs, "print") || bytes_eq(bs, "eprint") || bytes_eq(bs, "panic") || bytes_eq(bs, "assert") {
+        return true
+    }
+    if bytes_eq(bs, "list") || bytes_eq(bs, "try_list") || bytes_eq(bs, "map") || bytes_eq(bs, "set") {
+        return true
+    }
+    return false
+}
+
+fn is_all_caps_ident(bs: []u8) -> bool {
+    if bs.len < 2 {
+        return false
+    }
+    mut has_upper := false
+    for b in bs {
+        if b >= 'a' && b <= 'z' {
+            return false
+        }
+        if b >= 'A' && b <= 'Z' {
+            has_upper = true
+        }
+    }
+    return has_upper
+}
+
+fn name_in_list(items: [..][..]u8, name: []u8) -> bool {
+    for i in 0..items.len {
+        if bytes_eq(items[i], name) {
+            return true
+        }
+    }
+    return false
+}
+
+fn lookup_type_kind_in_symbols(
+    name: []u8
+    doc_symbols: []LspSymbol
+    pkg_symbols: []PkgSymbol
+) -> int {
+    for i in 0..doc_symbols.len {
+        if bytes_eq(doc_symbols[i].name, name) {
+            if doc_symbols[i].kind == 23 { return 2 } // struct
+            if doc_symbols[i].kind == 10 { return 3 } // enum
+            if doc_symbols[i].kind == 11 { return 4 } // interface (concept)
+            if doc_symbols[i].kind == 26 { return 1 } // type
+        }
+    }
+    for i in 0..pkg_symbols.len {
+        if bytes_eq(pkg_symbols[i].name, name) {
+            if pkg_symbols[i].kind == 23 { return 2 }
+            if pkg_symbols[i].kind == 10 { return 3 }
+            if pkg_symbols[i].kind == 11 { return 4 }
+            if pkg_symbols[i].kind == 26 { return 1 }
+        }
+    }
+    return -1
+}
+
+fn collect_semantic_tokens(
+    text: []u8
+    doc_symbols: []LspSymbol
+    pkg_symbols: []PkgSymbol
+) -> [..]int {
+    tokens := scan_tokens(text)
+
+    // Pass 1: collect imported module namespaces (`use std.fs` -> `fs`, `use a.b as c` -> `c`),
+    // plus local struct/enum/concept names declared in this file.
+    mut namespaces := list()
+    mut local_structs := list()
+    mut local_enums := list()
+    mut local_concepts := list()
+    mut local_consts := list()
+
+    mut p1 := 0
+    for p1 < tokens.len {
+        t := tokens[p1]
+        if t.kind == .Ident {
+            kw := text[t.start..t.end]
+            if bytes_eq(kw, "use") {
+                // Capture last identifier on the same line (handles `use std.fs` and `use std.fs as myfs`).
+                use_line := t.line
+                mut last_ns := list()
+                mut j := p1 + 1
+                for j < tokens.len && tokens[j].line == use_line {
+                    if tokens[j].kind == .Ident {
+                        id := text[tokens[j].start..tokens[j].end]
+                        if !bytes_eq(id, "as") {
+                            last_ns = bytes_clone(id)
+                        }
+                    }
+                    j += 1
+                }
+                if last_ns.len > 0 && !name_in_list(namespaces, last_ns) {
+                    namespaces.push(own last_ns)
+                }
+                p1 = j
+                continue
+            }
+            if bytes_eq(kw, "struct") || bytes_eq(kw, "enum") || bytes_eq(kw, "concept") || bytes_eq(kw, "const") {
+                nxt := next_code_token_idx(tokens, p1)
+                if nxt >= 0 && tokens[nxt].kind == .Ident {
+                    nm := text[tokens[nxt].start..tokens[nxt].end]
+                    if bytes_eq(kw, "struct") {
+                        local_structs.push(bytes_clone(nm))
+                    } else if bytes_eq(kw, "enum") {
+                        local_enums.push(bytes_clone(nm))
+                    } else if bytes_eq(kw, "concept") {
+                        local_concepts.push(bytes_clone(nm))
+                    } else {
+                        local_consts.push(bytes_clone(nm))
+                    }
+                }
+            }
+        }
+        p1 += 1
+    }
+
+    // Pass 2: emit semantic tokens in strictly ascending document order.
+    mut data := list()
+    mut prev_line := 0
+    mut prev_col := 0
+
+    mut brace_depth := 0
+    mut in_impl := false
+    mut impl_depth := -1
+    mut in_struct_body := false
+    mut struct_depth := -1
+    mut in_enum_body := false
+    mut enum_depth := -1
+    mut in_fn_params := false
+    mut fn_param_paren_depth := 0
+    mut fn_body_depth := -1
+    mut fn_params := list()
+    mut fn_mut_vars := list()
+    mut use_stmt_line := -1
+
+    for i in 0..tokens.len {
+        t := tokens[i]
+        if t.kind == .LBrace {
+            brace_depth += 1
+            if fn_body_depth == -2 {
+                fn_body_depth = brace_depth
+            }
+            continue
+        }
+        if t.kind == .RBrace {
+            if in_impl && brace_depth == impl_depth {
+                in_impl = false
+                impl_depth = -1
+            }
+            if in_struct_body && brace_depth == struct_depth {
+                in_struct_body = false
+                struct_depth = -1
+            }
+            if in_enum_body && brace_depth == enum_depth {
+                in_enum_body = false
+                enum_depth = -1
+            }
+            if fn_body_depth >= 0 && brace_depth == fn_body_depth {
+                fn_body_depth = -1
+                fn_params.clear()
+                fn_mut_vars.clear()
+            }
+            if brace_depth > 0 {
+                brace_depth -= 1
+            }
+            continue
+        }
+        if t.kind == .LParen && in_fn_params {
+            fn_param_paren_depth += 1
+            continue
+        }
+        if t.kind == .RParen && in_fn_params {
+            if fn_param_paren_depth > 0 {
+                fn_param_paren_depth -= 1
+            }
+            if fn_param_paren_depth == 0 {
+                in_fn_params = false
+                fn_body_depth = -2
+            }
+            continue
+        }
+
+        if t.kind != .Ident {
+            continue
+        }
+
+        name := text[t.start..t.end]
+        if bytes_eq(name, "use") {
+            use_stmt_line = t.line
+            continue
+        }
+        if bytes_eq(name, "impl") {
+            in_impl = true
+            impl_depth = brace_depth + 1
+            continue
+        }
+        if bytes_eq(name, "struct") {
+            in_struct_body = true
+            struct_depth = brace_depth + 1
+            continue
+        }
+        if bytes_eq(name, "enum") {
+            in_enum_body = true
+            enum_depth = brace_depth + 1
+            continue
+        }
+        if bytes_eq(name, "fn") {
+            fn_params.clear()
+            fn_mut_vars.clear()
+            in_fn_params = true
+            fn_param_paren_depth = 0
+            continue
+        }
+        if is_denim_keyword(name) {
+            continue
+        }
+
+        prv := prev_code_token_idx(tokens, i)
+        nxt := next_code_token_idx(tokens, i)
+        prev_is_dot := prv >= 0 && tokens[prv].kind == .Dot
+        next_is_lparen := nxt >= 0 && tokens[nxt].kind == .LParen
+        next_is_colon := nxt >= 0 && tokens[nxt].kind == .Other && (tokens[nxt].end - tokens[nxt].start == 1) && text[tokens[nxt].start] == ':'
+        next_is_coloneq := nxt >= 0 && tokens[nxt].kind == .ColonEq
+        prev_is_mut := prv >= 0 && tokens[prv].kind == .Ident && bytes_eq(text[tokens[prv].start..tokens[prv].end], "mut")
+        prev_kw := if prv >= 0 && tokens[prv].kind == .Ident then text[tokens[prv].start..tokens[prv].end] else text[0..0]
+
+        mut tok_type := -1
+        mut tok_mod := 0
+
+        if t.line == use_stmt_line {
+            tok_type = 0 // namespace
+        } else if bytes_eq(prev_kw, "fn") {
+            tok_type = if in_impl then 7 else 6 // method or function
+            tok_mod = 1 // declaration
+        } else if bytes_eq(prev_kw, "struct") {
+            tok_type = 2 // struct
+            tok_mod = 1
+        } else if bytes_eq(prev_kw, "enum") {
+            tok_type = 3 // enum
+            tok_mod = 1
+        } else if bytes_eq(prev_kw, "concept") {
+            tok_type = 4 // interface
+            tok_mod = 1
+        } else if bytes_eq(prev_kw, "type") {
+            tok_type = 1 // type
+            tok_mod = 1
+        } else if bytes_eq(prev_kw, "const") {
+            tok_type = 10 // variable
+            tok_mod = 1 + 2 + 16 // declaration | readonly | static
+        } else if in_fn_params && fn_param_paren_depth == 1 && (next_is_colon || bytes_eq(name, "self")) {
+            tok_type = 9 // parameter
+            tok_mod = 1 + (if prev_is_mut then 4 else 2)
+            fn_params.push(bytes_clone(name))
+            if prev_is_mut {
+                fn_mut_vars.push(bytes_clone(name))
+            }
+        } else if in_struct_body && brace_depth == struct_depth && next_is_colon {
+            tok_type = 8 // property
+            tok_mod = 1
+        } else if in_enum_body && brace_depth == enum_depth && !prev_is_dot && name.len > 0 && name[0] >= 'A' && name[0] <= 'Z' && !next_is_colon {
+            tok_type = 5 // enumMember
+            tok_mod = 1
+        } else if prev_is_dot {
+            if name.len > 0 && name[0] >= 'A' && name[0] <= 'Z' {
+                tok_type = 5 // enumMember (e.g. `.Red`, `.Code`)
+            } else if next_is_lparen {
+                tok_type = 7 // method call
+            } else {
+                tok_type = 8 // property access
+            }
+        } else if bytes_eq(name, "self") {
+            tok_type = 9 // parameter
+            tok_mod = if name_in_list(fn_mut_vars, name) then 4 else 2
+        } else if bytes_eq(name, "None") || bytes_eq(name, "Some") || bytes_eq(name, "Ok") || bytes_eq(name, "Err") {
+            tok_type = 5 // enumMember
+            tok_mod = 8 // defaultLibrary
+        } else if is_builtin_type(name) {
+            tok_type = 1 // type
+            tok_mod = 8 // defaultLibrary
+        } else if is_builtin_fn_name(name) && next_is_lparen {
+            tok_type = 6 // function
+            tok_mod = 8 // defaultLibrary
+        } else if next_is_lparen {
+            tok_type = 6 // function call
+        } else if name_in_list(namespaces, name) {
+            tok_type = 0 // namespace
+        } else if name_in_list(local_consts, name) || is_all_caps_ident(name) {
+            tok_type = 10 // variable
+            tok_mod = 2 + 16 // readonly | static
+        } else if name.len > 0 && name[0] >= 'A' && name[0] <= 'Z' {
+            if name_in_list(local_structs, name) {
+                tok_type = 2
+            } else if name_in_list(local_enums, name) {
+                tok_type = 3
+            } else if name_in_list(local_concepts, name) {
+                tok_type = 4
+            } else {
+                k := lookup_type_kind_in_symbols(name, doc_symbols, pkg_symbols)
+                tok_type = if k >= 0 then k else 1
+            }
+        } else if next_is_colon {
+            // Struct literal field key (`val: 1`).
+            tok_type = 8 // property
+        } else if name_in_list(fn_params, name) {
+            tok_type = 9 // parameter
+            if name_in_list(fn_mut_vars, name) {
+                tok_mod = 4
+            }
+        } else {
+            if next_is_coloneq && prev_is_mut {
+                fn_mut_vars.push(bytes_clone(name))
+            }
+            tok_type = 10 // variable
+            if next_is_coloneq {
+                tok_mod = 1 + (if prev_is_mut then 4 else 2)
+            } else if name_in_list(fn_mut_vars, name) {
+                tok_mod = 4 // modification/mutable
+            } else {
+                tok_mod = 2 // readonly
+            }
+        }
+
+        if tok_type >= 0 {
+            sp := byte_offset_to_lsp_pos(text, t.start)
+            ep := byte_offset_to_lsp_pos(text, t.end)
+            if sp.line == ep.line && ep.character > sp.character {
+                dl := sp.line - prev_line
+                dc := if dl == 0 then sp.character - prev_col else sp.character
+                data.push(dl)
+                data.push(dc)
+                data.push(ep.character - sp.character)
+                data.push(tok_type)
+                data.push(tok_mod)
+                prev_line = sp.line
+                prev_col = sp.character
+            }
+        }
+    }
+
+    return data
+}
+
+// ---------------------------------------------------------------------------
 // Workspace `.den` File Walker & Fast Top-Level Symbol Scanner
 // ---------------------------------------------------------------------------
 
@@ -1152,3 +1505,4 @@ fn scan_file_top_symbols(file_path: []u8, text: []u8) -> [..]WorkspaceSym {
     }
     return out
 }
+

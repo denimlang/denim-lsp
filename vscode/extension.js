@@ -728,7 +728,24 @@ function activate(context) {
     ","
   );
 
-  const workspaceSymbolProvider = vscode.languages.registerWorkspaceSymbolProvider({
+const SEMANTIC_TOKEN_LEGEND = new vscode.SemanticTokensLegend(
+  [
+    "namespace",
+    "type",
+    "struct",
+    "enum",
+    "interface",
+    "enumMember",
+    "function",
+    "method",
+    "property",
+    "parameter",
+    "variable",
+  ],
+  ["declaration", "readonly", "modification", "defaultLibrary", "static"]
+);
+
+const workspaceSymbolProvider = vscode.languages.registerWorkspaceSymbolProvider({
     async provideWorkspaceSymbols(query, token) {
       if (!activeClient || !activeClient.ready) return [];
       try {
@@ -892,6 +909,33 @@ function activate(context) {
     }
   );
 
+  const semanticTokensProvider = vscode.languages.registerDocumentSemanticTokensProvider(
+    LANG_ID,
+    {
+      async provideDocumentSemanticTokens(doc, token) {
+        if (!activeClient || !activeClient.ready || !isDenimFile(doc)) return null;
+        try {
+          const res = await activeClient.request(
+            "textDocument/semanticTokens/full",
+            {
+              textDocument: { uri: doc.uri.toString() },
+            },
+            10000,
+            token
+          );
+          if (!res || !Array.isArray(res.data)) return null;
+          return new vscode.SemanticTokens(new Uint32Array(res.data));
+        } catch (err) {
+          if (activeClient && activeClient.ready) {
+            output.appendLine(`[denim-lsp] semanticTokens failed: ${err.message}`);
+          }
+          return null;
+        }
+      },
+    },
+    SEMANTIC_TOKEN_LEGEND
+  );
+
   const watcher = vscode.workspace.createFileSystemWatcher("**/*.{den,toml}");
   const notifyWatchedChange = (uri, type) => {
     if (!activeClient || !activeClient.ready) return;
@@ -920,6 +964,7 @@ function activate(context) {
     selectionRangeProvider,
     signatureHelpProvider,
     workspaceSymbolProvider,
+    semanticTokensProvider,
     codeActionProvider,
     hoverProvider,
     completionProvider,

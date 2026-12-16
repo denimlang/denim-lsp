@@ -2101,6 +2101,36 @@ impl Server {
         self.send_result(id_raw, out)
     }
 
+    fn handle_semantic_tokens_full(self, doc: JsonDoc, src: []u8, id_raw: []u8, params_idx: int) {
+        td := doc.obj_get(src, params_idx, "textDocument") or {
+            self.send_result(id_raw, `{"data":[]}`)
+            return
+        }
+        uri_idx := doc.obj_get(src, td, "uri") or {
+            self.send_result(id_raw, `{"data":[]}`)
+            return
+        }
+        uri := doc.node_string_bytes(src, uri_idx) or {
+            self.send_result(id_raw, `{"data":[]}`)
+            return
+        }
+        idx := self.find_doc(uri) or {
+            self.send_result(id_raw, `{"data":[]}`)
+            return
+        }
+        data := collect_semantic_tokens(self.docs[idx].text, self.docs[idx].symbols, self.pkg_symbols)
+        mut out := list()
+        buf_push_bytes(mut out, `{"data":[`)
+        for i in 0..data.len {
+            if i > 0 {
+                out.push(',')
+            }
+            buf_push_int(mut out, data[i])
+        }
+        buf_push_bytes(mut out, `]}`)
+        self.send_result(id_raw, out)
+    }
+
     fn dispatch(mut self, src: []u8) -> DispatchAction {
         doc := json_parse(src) or _ {
             self.send_error("null", -32700, "parse error")
@@ -2173,7 +2203,7 @@ impl Server {
                 if id_i := id_opt {
                     self.send_result(
                         doc.node_json_token(src, id_i),
-                        `{"capabilities":{"textDocumentSync":{"openClose":true,"change":2,"save":{"includeText":false}},"documentFormattingProvider":true,"documentSymbolProvider":true,"codeActionProvider":{"codeActionKinds":["quickfix"]},"hoverProvider":true,"definitionProvider":true,"typeDefinitionProvider":true,"implementationProvider":true,"referencesProvider":true,"renameProvider":{"prepareProvider":true},"documentHighlightProvider":true,"foldingRangeProvider":true,"selectionRangeProvider":true,"signatureHelpProvider":{"triggerCharacters":["(",","]},"workspaceSymbolProvider":true,"completionProvider":{"triggerCharacters":["."]}},"serverInfo":{"name":"denim-lsp","version":"0.3.0"}}`,
+                        `{"capabilities":{"textDocumentSync":{"openClose":true,"change":2,"save":{"includeText":false}},"documentFormattingProvider":true,"documentSymbolProvider":true,"codeActionProvider":{"codeActionKinds":["quickfix"]},"hoverProvider":true,"definitionProvider":true,"typeDefinitionProvider":true,"implementationProvider":true,"referencesProvider":true,"renameProvider":{"prepareProvider":true},"documentHighlightProvider":true,"foldingRangeProvider":true,"selectionRangeProvider":true,"signatureHelpProvider":{"triggerCharacters":["(",","]},"workspaceSymbolProvider":true,"semanticTokensProvider":{"legend":{"tokenTypes":["namespace","type","struct","enum","interface","enumMember","function","method","property","parameter","variable"],"tokenModifiers":["declaration","readonly","modification","defaultLibrary","static"]},"full":true},"completionProvider":{"triggerCharacters":["."]}},"serverInfo":{"name":"denim-lsp","version":"0.3.1"}}`,
                     )
                 }
                 return .Continue
@@ -2404,6 +2434,17 @@ impl Server {
                 switch doc.obj_get(src, 0, "params") {
                     case Some(p_idx): self.handle_workspace_symbol(doc, src, id_raw, p_idx)
                     case None: self.send_result(id_raw, "[]")
+                }
+            }
+            return .Continue
+        }
+
+        if doc.node_string_eq(src, method_idx, "textDocument/semanticTokens/full") {
+            if id_i := id_opt {
+                id_raw := doc.node_json_token(src, id_i)
+                switch doc.obj_get(src, 0, "params") {
+                    case Some(p_idx): self.handle_semantic_tokens_full(doc, src, id_raw, p_idx)
+                    case None: self.send_result(id_raw, `{"data":[]}`)
                 }
             }
             return .Continue

@@ -75,10 +75,9 @@ Everything a developer expects when jumping around a real multi-file codebase:
 
 Make Denim code self-documenting at a glance without hovering:
 
-- [ ] **Semantic Highlighting (`textDocument/semanticTokens/full` & `full/delta`):**
-  - Classify variables, parameters, properties, functions, methods, structs, enums, enum members, concepts, type parameters, lifetimes/ownership markers, keywords, operators.
-  - Semantic modifiers: `mutable` (underlined like `rust-analyzer`), `consuming` (`own` moves), `declaration`, `definition`, `defaultLibrary`, `deprecated`, `unused`.
-  - Support `textDocument/semanticTokens/range` for instant viewport coloring on huge files.
+- [x] **Semantic Highlighting (`textDocument/semanticTokens/full`):**
+  - Implemented in `denim-lsp` + `vscode/extension.js` for namespaces, types, structs, enums, concepts (`interface`), enum members, functions, methods, properties, parameters, and variables with `declaration`, `readonly`, `modification` (`mut`), `defaultLibrary`, and `static` modifiers.
+  - [ ] Add `textDocument/semanticTokens/full/delta` and `textDocument/semanticTokens/range` once backed by the incremental CST engine.
 - [ ] **Inlay Hints (`textDocument/inlayHint`):**
   - Inferred types on `:=` bindings (e.g., `x: [..]u8 := list()`).
   - Parameter name hints at call sites (skipping obvious matches).

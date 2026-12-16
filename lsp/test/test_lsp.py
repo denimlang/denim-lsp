@@ -2273,7 +2273,7 @@ def test_phase0_and_phase1(lsp_bin: Path, tmp_dir: Path) -> None:
         )
         init_res = read_frame(proc.stdout)
         assert init_res["id"] == 1
-        assert init_res["result"]["serverInfo"]["version"] == "0.3.0"
+        assert init_res["result"]["serverInfo"]["version"] == "0.3.1"
         send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
 
         # 1. didOpen with version -> publishDiagnostics includes version.
@@ -2567,7 +2567,40 @@ def test_phase0_and_phase1(lsp_bin: Path, tmp_dir: Path) -> None:
             }
         )
         ren_kw = read_frame(proc.stdout)
-        assert "error" in ren_kw and ren_kw["error"]["code"] == -32602, f"expected invalid ident error: {ren_kw}"
+        assert ren_kw["error"]["code"] == -32602, f"expected invalid ident error: {ren_kw}"
+
+        # 14. semanticTokens/full -> verify semantic classification of namespace, struct, enum, method, function, param, variable, property.
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": 25,
+                "method": "textDocument/semanticTokens/full",
+                "params": {"textDocument": {"uri": src_uri}},
+            }
+        )
+        sem = read_frame(proc.stdout)["result"]
+        data = sem["data"]
+        assert len(data) > 0 and len(data) % 5 == 0, f"bad semanticTokens: {sem}"
+        decoded = []
+        line_acc = 0
+        col_acc = 0
+        for k in range(0, len(data), 5):
+            dl, dc, ln, tt, tm = data[k : k + 5]
+            line_acc += dl
+            col_acc = dc if dl > 0 else col_acc + dc
+            decoded.append((line_acc, col_acc, ln, tt, tm))
+        # Line 2: `use std.io` -> `std` and `io` are namespace (0)
+        assert any(l == 2 and tt == 0 for (l, c, ln, tt, tm) in decoded), f"missing namespace token: {decoded[:10]}"
+        # Line 9: `struct Counter` -> Counter is struct (2) with declaration (1)
+        assert any(l == 9 and tt == 2 and (tm & 1) for (l, c, ln, tt, tm) in decoded), f"missing struct decl token"
+        # Line 15: `fn add(mut self, delta: int, scale: int)` -> add is method (7), delta is parameter (9)
+        assert any(l == 15 and tt == 7 and (tm & 1) for (l, c, ln, tt, tm) in decoded), f"missing method decl token"
+        assert any(l == 15 and tt == 9 and (tm & 1) for (l, c, ln, tt, tm) in decoded), f"missing param decl token"
+        # Line 28: `helper` call is function (6)
+        assert any(l == 28 and tt == 6 for (l, c, ln, tt, tm) in decoded), f"missing fn call token"
+        # Line 29: `c` is mutable variable (10, mod & 4), `add` is method (7)
+        assert any(l == 29 and tt == 10 and (tm & 4) for (l, c, ln, tt, tm) in decoded), f"missing mut var token"
+        assert any(l == 29 and tt == 7 for (l, c, ln, tt, tm) in decoded), f"missing method call token"
 
         # Clean shutdown
         send({"jsonrpc": "2.0", "id": 99, "method": "shutdown", "params": None})

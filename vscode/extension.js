@@ -290,6 +290,7 @@ function activate(context) {
   function sendDidClose(doc) {
     if (!isDenimFile(doc)) return;
     collection.delete(doc.uri);
+    inlayHintCache.delete(doc.uri.toString());
     if (activeClient && activeClient.ready) {
       activeClient.notify("textDocument/didClose", {
         textDocument: { uri: doc.uri.toString() },
@@ -937,19 +938,28 @@ const workspaceSymbolProvider = vscode.languages.registerWorkspaceSymbolProvider
   );
 
   const inlayHintEmitter = new vscode.EventEmitter();
+  const inlayHintCache = new Map(); // uri -> { version, ranges: Map<string, vscode.InlayHint[]> }
   const inlayHintsProvider = vscode.languages.registerInlayHintsProvider(LANG_ID, {
     onDidChangeInlayHints: inlayHintEmitter.event,
     async provideInlayHints(doc, range, token) {
-      if (!activeClient || !activeClient.ready || !isDenimFile(doc)) return [];
+      if (!activeClient || !activeClient.ready || !isDenimFile(doc)) return undefined;
       const cfg = vscode.workspace.getConfiguration(SETTING_SECTION);
       const showTypes = cfg.get("inlayHints.types", true);
       const showChecks = cfg.get("inlayHints.runtimeChecks", true);
       if (!showTypes && !showChecks) return [];
+
+      const uriStr = doc.uri.toString();
+      const rangeKey = `${range.start.line}:${range.end.line}:${showTypes}:${showChecks}`;
+      const docCache = inlayHintCache.get(uriStr);
+      if (docCache && docCache.version === doc.version && docCache.ranges.has(rangeKey)) {
+        return docCache.ranges.get(rangeKey);
+      }
+
       try {
         const res = await activeClient.request(
           "textDocument/inlayHint",
           {
-            textDocument: { uri: doc.uri.toString() },
+            textDocument: { uri: uriStr },
             range: {
               start: { line: range.start.line, character: range.start.character },
               end: { line: range.end.line, character: range.end.character },
@@ -958,8 +968,9 @@ const workspaceSymbolProvider = vscode.languages.registerWorkspaceSymbolProvider
           20000,
           token
         );
-        if (!Array.isArray(res)) return [];
-        return res
+        if (token && token.isCancellationRequested) return undefined;
+        if (!Array.isArray(res)) return undefined;
+        const hints = res
           .filter((h) => {
             if (!h || !h.position || !h.label) return false;
             if (h.data === "type" && !showTypes) return false;
@@ -986,11 +997,18 @@ const workspaceSymbolProvider = vscode.languages.registerWorkspaceSymbolProvider
             }
             return hint;
           });
+        let entry = inlayHintCache.get(uriStr);
+        if (!entry || entry.version !== doc.version) {
+          entry = { version: doc.version, ranges: new Map() };
+          inlayHintCache.set(uriStr, entry);
+        }
+        entry.ranges.set(rangeKey, hints);
+        return hints;
       } catch (err) {
         if (activeClient && activeClient.ready) {
           output.appendLine(`[denim-lsp] inlayHint failed: ${err.message}`);
         }
-        return [];
+        return undefined;
       }
     },
   });
@@ -1115,6 +1133,7 @@ const workspaceSymbolProvider = vscode.languages.registerWorkspaceSymbolProvider
       if (
         e.affectsConfiguration(`${SETTING_SECTION}.inlayHints`)
       ) {
+        inlayHintCache.clear();
         inlayHintEmitter.fire();
       }
       if (e.affectsConfiguration(`${SETTING_SECTION}.codeLens`)) {

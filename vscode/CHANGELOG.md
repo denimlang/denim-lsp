@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.3
+
+- Fixed inlay hints disappearing when scrolling up and down: removed the 12-binding viewport truncation cap in `denim-lsp`, added client-side per-version range caching, and return `undefined` on cancellation/error so VS Code preserves rendered hints during fast scrolls.
+
 ## 0.3.2
 
 - **Inlay Hints (`textDocument/inlayHint`):** Subtle inferred `: Type` hints on non-obvious `:=` bindings (cached per edit) and unobtrusive `runtime: <kind>` hints with full solver fact tooltips on unproved checks (`denim.inlayHints.types` and `denim.inlayHints.runtimeChecks`).

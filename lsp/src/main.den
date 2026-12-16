@@ -2188,7 +2188,10 @@ impl Server {
         mut emitted := 0
 
         // 1. Inferred type hints on non-obvious `:=` bindings (cached per doc edit).
-        sites := scan_binding_sites(self.docs[idx].text, start_line, end_line, 12)
+        // Scan all bindings in range so scrolling never drops hints mid-viewport;
+        // every already-cached hint is emitted immediately and fresh hover queries are budgeted.
+        sites := scan_binding_sites(self.docs[idx].text, start_line, end_line, 256)
+        mut fresh_queries := 0
         for i in 0..sites.len {
             s := sites[i]
             mut label := list()
@@ -2196,6 +2199,10 @@ impl Server {
                 case Some(ci):
                     label = bytes_clone(self.docs[idx].type_hints[ci].label)
                 case None:
+                    if fresh_queries >= 48 {
+                        continue
+                    }
+                    fresh_queries += 1
                     switch hover_document(self.denim_bin, self.docs[idx].path, self.docs[idx].text, s.line_1, s.col_1) {
                         case Ok(Some(info)):
                             if ty := extract_inlay_type_from_hover(info.code) {
@@ -2399,7 +2406,7 @@ impl Server {
                 if id_i := id_opt {
                     self.send_result(
                         doc.node_json_token(src, id_i),
-                        `{"capabilities":{"textDocumentSync":{"openClose":true,"change":2,"save":{"includeText":false}},"documentFormattingProvider":true,"documentSymbolProvider":true,"codeActionProvider":{"codeActionKinds":["quickfix"]},"hoverProvider":true,"definitionProvider":true,"typeDefinitionProvider":true,"implementationProvider":true,"referencesProvider":true,"renameProvider":{"prepareProvider":true},"documentHighlightProvider":true,"foldingRangeProvider":true,"selectionRangeProvider":true,"signatureHelpProvider":{"triggerCharacters":["(",","]},"workspaceSymbolProvider":true,"inlayHintProvider":true,"codeLensProvider":{"resolveProvider":false},"semanticTokensProvider":{"legend":{"tokenTypes":["namespace","type","struct","enum","interface","enumMember","function","method","property","parameter","variable"],"tokenModifiers":["declaration","readonly","modification","defaultLibrary","static"]},"full":true},"completionProvider":{"triggerCharacters":["."]}},"serverInfo":{"name":"denim-lsp","version":"0.3.2"}}`,
+                        `{"capabilities":{"textDocumentSync":{"openClose":true,"change":2,"save":{"includeText":false}},"documentFormattingProvider":true,"documentSymbolProvider":true,"codeActionProvider":{"codeActionKinds":["quickfix"]},"hoverProvider":true,"definitionProvider":true,"typeDefinitionProvider":true,"implementationProvider":true,"referencesProvider":true,"renameProvider":{"prepareProvider":true},"documentHighlightProvider":true,"foldingRangeProvider":true,"selectionRangeProvider":true,"signatureHelpProvider":{"triggerCharacters":["(",","]},"workspaceSymbolProvider":true,"inlayHintProvider":true,"codeLensProvider":{"resolveProvider":false},"semanticTokensProvider":{"legend":{"tokenTypes":["namespace","type","struct","enum","interface","enumMember","function","method","property","parameter","variable"],"tokenModifiers":["declaration","readonly","modification","defaultLibrary","static"]},"full":true},"completionProvider":{"triggerCharacters":["."]}},"serverInfo":{"name":"denim-lsp","version":"0.3.3"}}`,
                     )
                 }
                 return .Continue

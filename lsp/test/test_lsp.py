@@ -2273,7 +2273,7 @@ def test_phase0_and_phase1(lsp_bin: Path, tmp_dir: Path) -> None:
         )
         init_res = read_frame(proc.stdout)
         assert init_res["id"] == 1
-        assert init_res["result"]["serverInfo"]["version"] == "0.3.2"
+        assert init_res["result"]["serverInfo"]["version"] == "0.3.3"
         send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
 
         # 1. didOpen with version -> publishDiagnostics includes version.
@@ -2632,6 +2632,40 @@ def test_phase0_and_phase1(lsp_bin: Path, tmp_dir: Path) -> None:
         lenses = read_frame(proc.stdout)["result"]
         assert len(lenses) == 1 and lenses[0]["range"]["start"]["line"] == 25, f"bad codeLens: {lenses}"
         assert lenses[0]["command"]["command"] == "denim.runFile"
+
+        # 17. Inlay hints stability across >15 bindings when scrolling overlapping ranges.
+        many_path = ws_dir / "many.den"
+        many_uri = path_to_uri(many_path)
+        many_lines = ["fn val(n: int) -> int { return n + 1 }", "fn main() {"]
+        for k in range(16):
+            many_lines.append(f"    v{k} := val({k})")
+            many_lines.append(f"    _ := v{k}")
+        many_lines.append("}")
+        many_src = "\n".join(many_lines) + "\n"
+        many_path.write_text(many_src, encoding="utf-8")
+        send(
+            {
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {"uri": many_uri, "languageId": "denim", "version": 1, "text": many_src}
+                },
+            }
+        )
+        _ = read_frame(proc.stdout)
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": 28,
+                "method": "textDocument/inlayHint",
+                "params": {
+                    "textDocument": {"uri": many_uri},
+                    "range": {"start": {"line": 0, "character": 0}, "end": {"line": 40, "character": 0}},
+                },
+            }
+        )
+        many_hints = [h for h in read_frame(proc.stdout)["result"] if h.get("data") == "type"]
+        assert len(many_hints) == 16, f"expected all 16 inlay hints without truncation, got {len(many_hints)}"
 
         # Clean shutdown
         send({"jsonrpc": "2.0", "id": 99, "method": "shutdown", "params": None})

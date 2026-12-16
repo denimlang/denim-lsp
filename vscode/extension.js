@@ -4,7 +4,9 @@ const {
   DEFAULT_RELEASES_BASE_URL,
   findLocalLspBin,
   getCachedLspBin,
+  compareSemver,
   downloadLspBinary,
+  checkAndUpdateLspBinary,
 } = require("./lsp_installer");
 
 // Language and tool names live here so renaming is a one-place edit.
@@ -173,6 +175,7 @@ function activate(context) {
     return {
       configuredLspPath: cfg.get("lspPath") || "",
       autoDownloadLsp: cfg.get("autoDownloadLsp", true),
+      autoUpdateLsp: cfg.get("autoUpdateLsp", true),
       denimBin: resolveDenimBin(cfg.get("path")),
     };
   }
@@ -217,7 +220,12 @@ function activate(context) {
     }
 
     const cached = getCachedLspBin(storageDir);
-    if (!forceDownload && cached && cached.version === extensionVersion) {
+    if (
+      !forceDownload &&
+      cached &&
+      cached.version &&
+      compareSemver(cached.version, extensionVersion) >= 0
+    ) {
       return { bin: cached.path, source: "cache" };
     }
 
@@ -395,6 +403,30 @@ function activate(context) {
       vscode.workspace.textDocuments.forEach(sendDidOpen);
       if (forceDownload) {
         vscode.window.showInformationMessage("Denim language server downloaded and started.");
+      } else if (
+        (resolved.source === "cache" || resolved.source === "cache-fallback") &&
+        getSettings().autoUpdateLsp
+      ) {
+        checkAndUpdateLspBinary({
+          storageDir,
+          extensionVersion,
+          onLog(line) {
+            output.appendLine(line);
+          },
+        }).then((upd) => {
+          if (upd && upd.status === "updated" && gen === startGeneration) {
+            vscode.window
+              .showInformationMessage(
+                `Updated denim-lsp (${upd.previousVersion} → ${upd.latestVersion}).`,
+                "Restart Server"
+              )
+              .then((choice) => {
+                if (choice === "Restart Server") {
+                  startServer();
+                }
+              });
+          }
+        });
       }
     } catch (err) {
       if (activeClient === client) {
@@ -1172,8 +1204,11 @@ const workspaceSymbolProvider = vscode.languages.registerWorkspaceSymbolProvider
           return hint;
         }
       }
+      const clickable = vscode.workspace
+        .getConfiguration(SETTING_SECTION)
+        .get("inlayHints.clickable", false);
       if (resolved && hint._denimTypePart) {
-        if (resolved.location) {
+        if (clickable && resolved.location) {
           hint._denimTypePart.location = resolved.location;
         } else if (resolved.tooltip) {
           hint._denimTypePart.tooltip = resolved.tooltip;
@@ -1304,6 +1339,7 @@ const workspaceSymbolProvider = vscode.languages.registerWorkspaceSymbolProvider
         e.affectsConfiguration(`${SETTING_SECTION}.inlayHints`)
       ) {
         inlayHintCache.clear();
+        resolvedHintCache.clear();
         inlayHintEmitter.fire();
       }
       if (e.affectsConfiguration(`${SETTING_SECTION}.codeLens`)) {

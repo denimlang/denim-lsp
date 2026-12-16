@@ -696,7 +696,7 @@ def test_step2_features_and_stale_skip(lsp_bin: Path, tmp_dir: Path) -> None:
         assert diag["method"] == "textDocument/publishDiagnostics"
         assert diag["params"]["uri"] == stale_uri
         assert diag["params"]["diagnostics"] == [], f"stale edit was checked instead of newest: {diag}"
-        calls = [l for l in log_file.read_text(encoding="utf-8").splitlines() if l.startswith("check ")]
+        calls = [l for l in log_file.read_text(encoding="utf-8").splitlines() if l.startswith("check ") and "--meta" not in l]
         assert len(calls) == 1, f"expected exactly 1 denim check call for 3 pipelined edits, got {len(calls)}: {calls}"
 
         # 2. textDocument/formatting via `denim fmt --stdin` (EXP-15 comma rules).
@@ -2273,7 +2273,13 @@ def test_phase0_and_phase1(lsp_bin: Path, tmp_dir: Path) -> None:
         )
         init_res = read_frame(proc.stdout)
         assert init_res["id"] == 1
-        assert init_res["result"]["serverInfo"]["version"] == "0.3.6"
+        pkg_toml = (LSP_DIR / "package.toml").read_text(encoding="utf-8")
+        expected_ver = next(
+            l.split("=", 1)[1].strip().strip('"')
+            for l in pkg_toml.splitlines()
+            if l.strip().startswith("version")
+        )
+        assert init_res["result"]["serverInfo"]["version"] == expected_ver
         send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
 
         # 1. didOpen with version -> publishDiagnostics includes version.
@@ -2644,6 +2650,7 @@ def test_phase0_and_phase1(lsp_bin: Path, tmp_dir: Path) -> None:
         )
         res_std = read_frame(proc.stdout)["result"]
         assert "tooltip" in res_std and "Stream" in res_std["tooltip"]["value"], f"bad std resolved hint: {res_std}"
+        assert "{" in res_std["tooltip"]["value"], f"expected full struct body in std resolved tooltip: {res_std}"
         assert "location" in res_std and res_std["location"]["uri"].endswith(".den"), f"bad std resolved loc: {res_std}"
 
         # 16. codeLens -> `▶ Run` on `fn main()`.
@@ -2704,6 +2711,146 @@ def test_phase0_and_phase1(lsp_bin: Path, tmp_dir: Path) -> None:
             proc.wait(timeout=5)
 
 
+def test_compiler_meta_dynamic(lsp_bin: Path, tmp_dir: Path) -> None:
+    """Verify `denim check --json --meta` dynamically extends keywords, builtin types, and builtin fns."""
+    meta_dir = tmp_dir / "meta_test"
+    meta_dir.mkdir(parents=True, exist_ok=True)
+    real_denim = shutil.which("denim") or str(Path.home() / ".local" / "bin" / "denim")
+    wrapper = meta_dir / "denim-meta-wrapper.sh"
+    wrapper.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "check" ] && [ "$2" = "--json" ] && [ "$3" = "--meta" ]; then\n'
+        '  printf \'{"keywords":["yield"],"primitiveTypes":["f128"],"builtinTypes":["Decimal"],"builtinFns":["dbg"]}\\n\'\n'
+        "  exit 0\n"
+        "fi\n"
+        f'exec "{real_denim}" "$@"\n',
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o755)
+
+    src_path = meta_dir / "meta_demo.den"
+    src_uri = path_to_uri(src_path)
+    src_text = (
+        "fn main() {\n"
+        "    x := 1\n"
+        "    _ := x\n"
+        "}\n"
+    )
+    src_path.write_text(src_text, encoding="utf-8")
+
+    proc = subprocess.Popen(
+        [str(lsp_bin)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    assert proc.stdin is not None and proc.stdout is not None
+    try:
+        def send(msg: dict) -> None:
+            proc.stdin.write(encode_frame(msg))
+            proc.stdin.flush()
+
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "processId": None,
+                    "rootUri": path_to_uri(meta_dir),
+                    "initializationOptions": {"denimPath": str(wrapper)},
+                    "capabilities": {},
+                },
+            }
+        )
+        init_res = read_frame(proc.stdout)
+        assert init_res["id"] == 1
+        send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
+
+        send(
+            {
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {"uri": src_uri, "languageId": "denim", "version": 1, "text": src_text}
+                },
+            }
+        )
+        _ = read_frame(proc.stdout)
+
+        # Rename to dynamically-loaded keyword `yield` must be rejected.
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "textDocument/rename",
+                "params": {
+                    "textDocument": {"uri": src_uri},
+                    "position": {"line": 1, "character": 4},
+                    "newName": "yield",
+                },
+            }
+        )
+        ren_err = read_frame(proc.stdout)
+        assert "error" in ren_err, f"expected rename to reject dynamic keyword `yield`: {ren_err}"
+
+        # Semantic tokens must classify dynamic builtinTypes (`Decimal`, `f128`) and builtinFns (`dbg`)
+        # with defaultLibrary modifier (8), and skip dynamic keyword `yield`.
+        sem_path = meta_dir / "sem_meta.den"
+        sem_uri = path_to_uri(sem_path)
+        sem_text = (
+            "fn f(a: Decimal, b: f128) {\n"
+            "    dbg(a)\n"
+            "    yield\n"
+            "}\n"
+        )
+        sem_path.write_text(sem_text, encoding="utf-8")
+        send(
+            {
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {"uri": sem_uri, "languageId": "denim", "version": 1, "text": sem_text}
+                },
+            }
+        )
+        _ = read_frame(proc.stdout)
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "textDocument/semanticTokens/full",
+                "params": {"textDocument": {"uri": sem_uri}},
+            }
+        )
+        sem_data = read_frame(proc.stdout)["result"]["data"]
+        decoded = []
+        line = 0
+        col = 0
+        for i in range(0, len(sem_data), 5):
+            dl, dc, ln, tt, tm = sem_data[i : i + 5]
+            line += dl
+            col = dc if dl > 0 else col + dc
+            decoded.append((line, col, ln, tt, tm))
+        # Line 0: `Decimal` at col 8 (len 7) -> type(1) + defaultLibrary(8)
+        assert (0, 8, 7, 1, 8) in decoded, f"expected Decimal as builtin type: {decoded}"
+        # Line 0: `f128` at col 20 (len 4) -> type(1) + defaultLibrary(8)
+        assert (0, 20, 4, 1, 8) in decoded, f"expected f128 as builtin primitive type: {decoded}"
+        # Line 1: `dbg` at col 4 (len 3) -> function(6) + defaultLibrary(8)
+        assert (1, 4, 3, 6, 8) in decoded, f"expected dbg as builtin fn: {decoded}"
+        # Line 2: `yield` at col 4 must be skipped as a keyword
+        assert not any(t[0] == 2 for t in decoded), f"expected dynamic keyword yield to be skipped: {decoded}"
+
+        send({"jsonrpc": "2.0", "id": 99, "method": "shutdown", "params": None})
+        _ = read_frame(proc.stdout)
+        send({"jsonrpc": "2.0", "method": "exit", "params": None})
+        assert proc.wait(timeout=5) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
 def main() -> int:
     prebuilt = None
     if len(sys.argv) == 3 and sys.argv[1] == "--bin":
@@ -2751,6 +2898,9 @@ def main() -> int:
 
         print("Running Phase 0 & Phase 1 tests (incremental sync, hierarchy, folding, highlights, selection, sigHelp, workspaceSymbol, typeDef, impl, refs, rename) ...")
         test_phase0_and_phase1(lsp_bin, tmp_dir)
+
+        print("Running dynamic compiler metadata (--meta) tests ...")
+        test_compiler_meta_dynamic(lsp_bin, tmp_dir)
 
     print("ALL LSP PIPE TESTS PASSED")
     return 0

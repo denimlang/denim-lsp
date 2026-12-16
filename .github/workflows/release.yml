@@ -1,0 +1,196 @@
+name: Build & Release denim-lsp
+
+on:
+  push:
+    tags:
+      - "v*"
+  repository_dispatch:
+    types:
+      - denim-release
+  workflow_dispatch:
+    inputs:
+      denim_tag:
+        description: "Optional denimlang/denim release tag to build against (defaults to latest)"
+        required: false
+        default: ""
+      release_tag:
+        description: "Release tag to publish/update (defaults to v<vscode/package.json version>)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build & Test (${{ matrix.asset }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            asset: denim-lsp-darwin-arm64
+            denim_asset: denim-darwin-arm64
+            ext: ""
+          - os: ubuntu-latest
+            asset: denim-lsp-linux-x64
+            denim_asset: denim-linux-x64
+            ext: ""
+          - os: windows-latest
+            asset: denim-lsp-win32-x64.exe
+            denim_asset: denim-win32-x64.exe
+            ext: ".exe"
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout denim-lsp
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Denim compiler
+        id: install_denim
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.DENIM_REPO_TOKEN || github.token }}
+          DENIM_TAG: ${{ inputs.denim_tag || github.event.client_payload.denim_tag || '' }}
+          DENIM_ASSET: ${{ matrix.denim_asset }}
+          EXE_EXT: ${{ matrix.ext }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/bin"
+          DENIM_BIN="$HOME/.local/bin/denim${EXE_EXT}"
+
+          if [ -n "$DENIM_TAG" ]; then
+            URL="https://github.com/denimlang/denim/releases/download/${DENIM_TAG}/${DENIM_ASSET}"
+          else
+            URL="https://github.com/denimlang/denim/releases/latest/download/${DENIM_ASSET}"
+          fi
+
+          echo "Trying prebuilt Denim compiler from $URL"
+          if curl -fsSL "$URL" -o "$DENIM_BIN"; then
+            chmod +x "$DENIM_BIN" || true
+            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+            echo "installed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::No prebuilt Denim binary found at $URL; skipping build on ${{ matrix.os }}"
+            echo "installed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build denim-lsp
+        if: steps.install_denim.outputs.installed == 'true'
+        shell: bash
+        env:
+          ASSET: ${{ matrix.asset }}
+          EXE_EXT: ${{ matrix.ext }}
+        run: |
+          set -euo pipefail
+          denim build lsp
+          mkdir -p dist
+          cp "lsp/out/release/denim_lsp${EXE_EXT}" "dist/${ASSET}"
+          chmod +x "dist/${ASSET}" || true
+
+      - name: Run installer unit tests
+        shell: bash
+        run: node vscode/test/installer.test.js
+
+      - name: Run LSP & VS Code client tests
+        if: steps.install_denim.outputs.installed == 'true'
+        shell: bash
+        env:
+          ASSET: ${{ matrix.asset }}
+        run: |
+          set -euo pipefail
+          python3 lsp/test/test_lsp.py --bin "$PWD/dist/${ASSET}"
+          node vscode/test/client.test.js
+
+      - name: Upload built binary artifact
+        if: steps.install_denim.outputs.installed == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
+          if-no-files-found: error
+
+  release:
+    name: Publish Release & Open VSX
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout denim-lsp
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Download built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Determine release tag & build VSIX
+        id: meta
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.release_tag || github.event.client_payload.lsp_tag || '' }}
+        run: |
+          set -euo pipefail
+          PKG_VER=$(node -p "require('./vscode/package.json').version")
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="v${PKG_VER}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${PKG_VER}" >> "$GITHUB_OUTPUT"
+
+          mkdir -p release-bundle
+          if [ -d release-artifacts ]; then
+            cp release-artifacts/denim-lsp-* release-bundle/ 2>/dev/null || true
+          fi
+
+          if ls release-bundle/denim-lsp-* >/dev/null 2>&1; then
+            (cd release-bundle && sha256sum denim-lsp-* > SHA256SUMS)
+          fi
+
+          (cd vscode && npx --yes @vscode/vsce package --no-dependencies -o "../release-bundle/denim-${PKG_VER}.vsix")
+          ls -la release-bundle
+
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          DENIM_TAG: ${{ inputs.denim_tag || github.event.client_payload.denim_tag || '' }}
+        run: |
+          set -euo pipefail
+          NOTES="Automated release of denim-lsp (${TAG})."
+          if [ -n "$DENIM_TAG" ]; then
+            NOTES="Automated rebuild of denim-lsp (${TAG}) against Denim compiler ${DENIM_TAG}."
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-bundle/* --clobber
+          else
+            gh release create "$TAG" release-bundle/* --title "$TAG" --notes "$NOTES"
+          fi
+
+      - name: Publish VSIX to Open VSX
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.OVSX_PAT != ''
+        shell: bash
+        env:
+          OVSX_PAT: ${{ secrets.OVSX_PAT }}
+          VER: ${{ steps.meta.outputs.version }}
+        run: npx --yes ovsx publish "release-bundle/denim-${VER}.vsix" -p "$OVSX_PAT"

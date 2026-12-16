@@ -1255,3 +1255,52 @@ fn hover_document(
         end_col_1: r_end_col_1,
     }
 }
+
+fn append_json_string_array(mut dst: [..][..]u8, doc: JsonDoc, src: []u8, obj_idx: int, key: []u8) {
+    arr_idx := doc.obj_get(src, obj_idx, key) or { return }
+    if doc.nodes[arr_idx].kind != .Array {
+        return
+    }
+    mut cur := doc.nodes[arr_idx].first_child
+    for cur >= 0 && cur < doc.nodes.len {
+        next := doc.nodes[cur].next_sibling
+        if item := doc.node_string_bytes(src, cur) {
+            if item.len > 0 && !name_in_list(dst, item) {
+                dst.push(own item)
+            }
+        }
+        cur = next
+    }
+}
+
+// Queries `denim check --json --meta` once on initialize to learn newly added
+// keywords, primitive/builtin types, and builtin functions directly from the
+// installed compiler. Silently returns empty tables on older compilers.
+fn load_compiler_meta(denim_bin_bytes: []u8) -> CompilerMeta {
+    mut meta := empty_compiler_meta()
+    denim_bin_str := denim_bin_bytes.utf8() or _ {
+        return meta
+    }
+    out := proc.run(proc.Cmd{
+        bin: denim_bin_str,
+        args: list("check", "--json", "--meta"),
+        dir: None,
+        input: "",
+    }) or _ {
+        return meta
+    }
+    if out.stdout.len == 0 {
+        return meta
+    }
+    doc := json_parse(out.stdout) or _ {
+        return meta
+    }
+    if doc.nodes.len == 0 || doc.nodes[0].kind != .Object {
+        return meta
+    }
+    append_json_string_array(mut meta.keywords, doc, out.stdout, 0, "keywords")
+    append_json_string_array(mut meta.builtin_types, doc, out.stdout, 0, "primitiveTypes")
+    append_json_string_array(mut meta.builtin_types, doc, out.stdout, 0, "builtinTypes")
+    append_json_string_array(mut meta.builtin_fns, doc, out.stdout, 0, "builtinFns")
+    return meta
+}

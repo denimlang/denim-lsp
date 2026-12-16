@@ -43,6 +43,7 @@ struct Server {
     docs: [..]OpenDoc
     workspace_roots: [..][..]u8
     pkg_symbols: [..]PkgSymbol
+    meta: CompilerMeta
 }
 
 struct RefLoc {
@@ -259,6 +260,7 @@ impl Server {
             docs: list(),
             workspace_roots: list(),
             pkg_symbols: list(),
+            meta: empty_compiler_meta(),
         }
     }
 
@@ -2020,7 +2022,7 @@ impl Server {
             self.send_error(id_raw, -32602, "invalid newName")
             return
         }
-        if !is_valid_denim_ident(new_name) {
+        if !is_valid_ident_with_meta(new_name, self.meta) {
             self.send_error(id_raw, -32602, "newName is not a valid Denim identifier")
             return
         }
@@ -2128,7 +2130,7 @@ impl Server {
             self.send_result(id_raw, `{"data":[]}`)
             return
         }
-        data := collect_semantic_tokens(self.docs[idx].text, self.docs[idx].symbols, self.pkg_symbols)
+        data := collect_semantic_tokens(self.docs[idx].text, self.docs[idx].symbols, self.pkg_symbols, self.meta)
         mut out := list()
         buf_push_bytes(mut out, `{"data":[`)
         for i in 0..data.len {
@@ -2352,10 +2354,22 @@ impl Server {
         buf_push_bytes(mut probe_src, `) {}`)
         probe_src.push('\n')
 
-        mut md := list()
+        mut probe_info := HoverInfo{
+            code: list(),
+            doc: list(),
+            package: list(),
+            facts: list(),
+            has_range: false,
+            line_1: 1,
+            col_1: 1,
+            end_line_1: 1,
+            end_col_1: 1,
+        }
+        mut has_probe_info := false
         switch hover_document(self.denim_bin, self.docs[idx].path, probe_src, probe_line_1, probe_col_1) {
             case Ok(Some(info)):
-                append_sema_hover(mut md, info)
+                probe_info = own info
+                has_probe_info = true
             case Ok(None):
             case Err(_):
         }
@@ -2366,21 +2380,33 @@ impl Server {
         mut loc_sc := 0
         mut loc_el := 0
         mut loc_ec := 0
+        mut def_file := list()
+        mut def_text := list()
+        mut has_def_text := false
+        mut def_line_1 := 0
+        mut def_col_1 := 0
         switch definition_document(self.denim_bin, self.docs[idx].path, probe_src, probe_line_1, probe_col_1) {
             case Ok(Some(loc)):
                 has_loc = true
+                def_file = bytes_clone(loc.file)
+                def_line_1 = loc.line_1
+                def_col_1 = loc.col_1
                 loc_sl = if loc.line_1 > 0 then loc.line_1 - 1 else 0
                 loc_el = if loc.end_line_1 > 0 then loc.end_line_1 - 1 else loc_sl
                 if bytes_eq(self.docs[idx].path, loc.file) {
                     loc_uri = bytes_clone(self.docs[idx].uri)
                     loc_sc = utf8_col_to_utf16(self.docs[idx].text, loc.line_1, loc.col_1)
                     loc_ec = utf8_col_to_utf16(self.docs[idx].text, loc.end_line_1, loc.end_col_1)
+                    def_text = bytes_clone(self.docs[idx].text)
+                    has_def_text = true
                 } else {
                     loc_uri = path_to_uri(loc.file)
                     switch read_external_file(loc.file) {
                         case Some(ext_text):
                             loc_sc = utf8_col_to_utf16(ext_text, loc.line_1, loc.col_1)
                             loc_ec = utf8_col_to_utf16(ext_text, loc.end_line_1, loc.end_col_1)
+                            def_text = bytes_clone(ext_text)
+                            has_def_text = true
                         case None:
                             loc_sc = if loc.col_1 > 0 then loc.col_1 - 1 else 0
                             loc_ec = if loc.end_col_1 > 0 then loc.end_col_1 - 1 else loc_sc
@@ -2394,6 +2420,41 @@ impl Server {
                 }
             case Ok(None):
             case Err(_):
+        }
+
+        // If hovering the type reference only returned a bare header (e.g. `struct Args`
+        // without fields), also hover the declaration site so the single tooltip card shows
+        // the full compacted struct/enum body just like hovering the declaration itself.
+        mut probe_has_body := false
+        if has_probe_info {
+            for ci in 0..probe_info.code.len {
+                if probe_info.code[ci] == '{' {
+                    probe_has_body = true
+                    break
+                }
+            }
+        }
+        if has_loc && has_def_text && !probe_has_body {
+            switch hover_document(self.denim_bin, def_file, def_text, def_line_1, def_col_1) {
+                case Ok(Some(def_info)):
+                    if def_info.code.len > 0 {
+                        probe_info.code = own def_info.code
+                    }
+                    if probe_info.doc.len == 0 && def_info.doc.len > 0 {
+                        probe_info.doc = own def_info.doc
+                    }
+                    if probe_info.package.len == 0 && def_info.package.len > 0 {
+                        probe_info.package = own def_info.package
+                    }
+                    has_probe_info = true
+                case Ok(None):
+                case Err(_):
+            }
+        }
+
+        mut md := list()
+        if has_probe_info {
+            append_sema_hover(mut md, probe_info)
         }
 
         if md.len == 0 && !has_loc {
@@ -2547,11 +2608,12 @@ impl Server {
                         }
                     }
                 }
+                self.meta = load_compiler_meta(self.denim_bin)
                 self.initialized = true
                 if id_i := id_opt {
                     self.send_result(
                         doc.node_json_token(src, id_i),
-                        `{"capabilities":{"textDocumentSync":{"openClose":true,"change":2,"save":{"includeText":false}},"documentFormattingProvider":true,"documentSymbolProvider":true,"codeActionProvider":{"codeActionKinds":["quickfix"]},"hoverProvider":true,"definitionProvider":true,"typeDefinitionProvider":true,"implementationProvider":true,"referencesProvider":true,"renameProvider":{"prepareProvider":true},"documentHighlightProvider":true,"foldingRangeProvider":true,"selectionRangeProvider":true,"signatureHelpProvider":{"triggerCharacters":["(",","]},"workspaceSymbolProvider":true,"inlayHintProvider":{"resolveProvider":true},"codeLensProvider":{"resolveProvider":false},"semanticTokensProvider":{"legend":{"tokenTypes":["namespace","type","struct","enum","interface","enumMember","function","method","property","parameter","variable"],"tokenModifiers":["declaration","readonly","modification","defaultLibrary","static"]},"full":true},"completionProvider":{"triggerCharacters":["."]}},"serverInfo":{"name":"denim-lsp","version":"0.3.6"}}`,
+                        `{"capabilities":{"textDocumentSync":{"openClose":true,"change":2,"save":{"includeText":false}},"documentFormattingProvider":true,"documentSymbolProvider":true,"codeActionProvider":{"codeActionKinds":["quickfix"]},"hoverProvider":true,"definitionProvider":true,"typeDefinitionProvider":true,"implementationProvider":true,"referencesProvider":true,"renameProvider":{"prepareProvider":true},"documentHighlightProvider":true,"foldingRangeProvider":true,"selectionRangeProvider":true,"signatureHelpProvider":{"triggerCharacters":["(",","]},"workspaceSymbolProvider":true,"inlayHintProvider":{"resolveProvider":true},"codeLensProvider":{"resolveProvider":false},"semanticTokensProvider":{"legend":{"tokenTypes":["namespace","type","struct","enum","interface","enumMember","function","method","property","parameter","variable"],"tokenModifiers":["declaration","readonly","modification","defaultLibrary","static"]},"full":true},"completionProvider":{"triggerCharacters":["."]}},"serverInfo":{"name":"denim-lsp","version":"0.3.8"}}`,
                     )
                 }
                 return .Continue

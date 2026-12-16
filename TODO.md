@@ -38,11 +38,14 @@ Low-effort, high-impact fixes on top of the current architecture:
   - [ ] True time-based `didChange` debouncing + cooperative cancellation of in-flight checks (awaits async I/O / worker threads in Phase 4).
 - [x] **`textDocument/didSave` & `workspace/didChangeWatchedFiles`:** Re-check open documents when files or `package.toml` change on disk.
 - [x] **Keep `serverInfo.version` in sync with `lsp/package.toml`** (`0.3.0`).
-- [ ] **Multi-platform Release CI:** Add a GitHub Actions workflow in `denimlang/denim-lsp` building and publishing `denim-lsp` binaries + `SHA256SUMS` for:
-  - `darwin-arm64`, `darwin-x64`
-  - `linux-x64`, `linux-arm64`
-  - `win32-x64`, `win32-arm64`
-  - Automated Open VSX publish on version tags (`v*`).
+- [x] **Multi-platform Release CI:** Added [`.github/workflows/release.yml`](.github/workflows/release.yml) supporting `v*` tags, manual `workflow_dispatch`, and cross-repo `repository_dispatch` (`denim-release` from `denimlang/denim`) to build `denim-lsp` binaries + `SHA256SUMS`, run the test suite, update GitHub Releases, and publish to Open VSX.
+  - [ ] Add `darwin-x64`, `linux-arm64`, `win32-arm64` runners once `denimlang/denim` publishes prebuilt compiler binaries for those targets.
+- [x] **Zero-Drift Compiler & Toolchain Sync:**
+  - [x] **Dynamic compiler metadata consumer (`denim check --json --meta`):** `denim-lsp` queries `denim check --json --meta` once on `initialize` to ingest newly added `keywords`, `primitiveTypes`, `builtinTypes`, and `builtinFns`, falling back seamlessly to built-in tables on older compilers.
+  - [x] **24h background `denim-lsp` auto-updater:** `vscode/lsp_installer.js` checks `/releases/latest` redirect once every 24h in the background (zero GitHub API rate limits), verifies `SHA256SUMS`, swaps the managed binary atomically, and offers a one-click server restart (`denim.autoUpdateLsp`).
+  - [x] **Cross-repo rebuild workflow:** `.github/workflows/release.yml` listens for `repository_dispatch` (`denim-release`) from `denimlang/denim`.
+  - [ ] **Compiler-side `--meta` emission & release dispatch trigger** in `denimlang/denim` (emit `{ keywords, primitiveTypes, builtinTypes, builtinFns }` from the compiler lexer/prelude + trigger `repository_dispatch` on compiler releases, plus optional TextMate grammar sync script).
+  - [ ] **Endgame (`denim lsp`):** Ship `denim-lsp` directly inside the `denim` toolchain / in-process frontend (Phase 4) so drift is impossible by construction.
 - [x] **Windows URI/path compatibility audit:** Updated `uri_to_path` / `path_to_uri` in `lsp/src/bytes.den` for Windows drive letters (`file:///C:/...`), backslash normalization, and `.exe` resolution in `vscode/lsp_installer.js`.
 
 ---
@@ -78,10 +81,10 @@ Make Denim code self-documenting at a glance without hovering:
 - [x] **Semantic Highlighting (`textDocument/semanticTokens/full`):**
   - Implemented in `denim-lsp` + `vscode/extension.js` for namespaces, types, structs, enums, concepts (`interface`), enum members, functions, methods, properties, parameters, and variables with `declaration`, `readonly`, `modification` (`mut`), `defaultLibrary`, and `static` modifiers.
   - [ ] Add `textDocument/semanticTokens/full/delta` and `textDocument/semanticTokens/range` once backed by the incremental CST engine.
-- [x] **Inlay Hints (`textDocument/inlayHint`):**
-  - Inferred `: Type` hints on non-obvious `:=` bindings (cached per document edit, skipping obvious literals/constructors to stay calm and uncluttered).
-  - **Denim-exclusive Prover Inlay Hints:** Subtle `runtime: <kind>` hints on unproved checks with full Markdown solver tooltips (`known` + `missing` facts), independently toggleable via `denim.inlayHints.types` / `denim.inlayHints.runtimeChecks`.
-  - [ ] Parameter name hints at call sites, chained method return types, and clickable `location` links on type hints.
+- [x] **Inlay Hints (`textDocument/inlayHint` + `inlayHint/resolve`):**
+  - Calm inferred `: Type` hints on compound/user `:=` bindings (synchronous 150-line chunk cache for zero scroll flicker, skipping primitives and redundant RHS in `"minimal"` mode, compact hover cards via `inlayHint/resolve`, opt-in Cmd+Click via `denim.inlayHints.clickable`).
+  - **Denim-exclusive Prover Inlay Hints:** Quiet `· <kind>` hints on unproved checks with full Markdown solver tooltips (`known` + `missing` facts), independently toggleable via `denim.inlayHints.types` / `denim.inlayHints.runtimeChecks`.
+  - [ ] Parameter name hints at call sites and chained method return types.
 - [x] **Code Lenses (`textDocument/codeLens`):**
   - `▶ Run` above `fn main()` and `▶ Test` above `test "..."` blocks (`denim.runFile` / `denim.runTest` in integrated terminal, toggleable via `denim.codeLens.enabled`).
   - [ ] `N references` / `N implementations` lenses (opt-in once backed by incremental engine).

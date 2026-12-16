@@ -2,7 +2,7 @@
   "name": "denim",
   "displayName": "Denim",
   "description": "Syntax highlighting, snippets, file icons, and full Denim language server support (diagnostics, formatting, hover, completion, go-to-definition, type definition, implementations, references, rename, signature help, workspace symbols, folding, highlights) for Denim (.den).",
-  "version": "0.3.7",
+  "version": "0.3.8",
   "publisher": "denimlang",
   "author": "Siddharth Upadhyay",
   "license": "MIT",
@@ -122,6 +122,11 @@
           "default": true,
           "description": "Automatically download a matching denim-lsp binary from GitHub Releases when none is found locally."
         },
+        "denim.autoUpdateLsp": {
+          "type": "boolean",
+          "default": true,
+          "description": "Check GitHub Releases once every 24 hours in the background and quietly update the managed denim-lsp binary when a newer release is available."
+        },
         "denim.inlayHints.types": {
           "type": "string",
           "enum": [
@@ -131,6 +136,11 @@
           ],
           "default": "minimal",
           "description": "Inferred type inlay hints on `:=` bindings: `minimal` (only compound/user types like collections, structs, Option, Result; skips primitives like int/string/bool), `all`, or `off`."
+        },
+        "denim.inlayHints.clickable": {
+          "type": "boolean",
+          "default": false,
+          "description": "Allow Cmd/Ctrl+Click Go to Definition directly on inferred type inlay hints (note: VS Code also appends a 'Go to Definition' line to the hover popup when enabled)."
         },
         "denim.inlayHints.maxLength": {
           "type": "integer",

@@ -104,6 +104,20 @@ struct CodeLensItem {
     name: [..]u8
 }
 
+struct CompilerMeta {
+    keywords: [..][..]u8
+    builtin_types: [..][..]u8
+    builtin_fns: [..][..]u8
+}
+
+fn empty_compiler_meta() -> CompilerMeta {
+    return CompilerMeta{
+        keywords: list(),
+        builtin_types: list(),
+        builtin_fns: list(),
+    }
+}
+
 fn is_ident_start_byte(b: u8) -> bool {
     return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
 }
@@ -153,6 +167,25 @@ fn is_valid_denim_ident(bs: []u8) -> bool {
         }
     }
     return !is_denim_keyword(bs)
+}
+
+fn is_keyword_with_meta(bs: []u8, meta: CompilerMeta) -> bool {
+    return is_denim_keyword(bs) || name_in_list(meta.keywords, bs)
+}
+
+fn is_valid_ident_with_meta(bs: []u8, meta: CompilerMeta) -> bool {
+    if !is_valid_denim_ident(bs) {
+        return false
+    }
+    return !name_in_list(meta.keywords, bs)
+}
+
+fn is_builtin_type_with_meta(bs: []u8, meta: CompilerMeta) -> bool {
+    return is_builtin_type(bs) || name_in_list(meta.builtin_types, bs)
+}
+
+fn is_builtin_fn_with_meta(bs: []u8, meta: CompilerMeta) -> bool {
+    return is_builtin_fn_name(bs) || name_in_list(meta.builtin_fns, bs)
 }
 
 fn is_comment_tok(k: TokKind) -> bool {
@@ -1097,6 +1130,7 @@ fn collect_semantic_tokens(
     text: []u8
     doc_symbols: []LspSymbol
     pkg_symbols: []PkgSymbol
+    meta: CompilerMeta
 ) -> [..]int {
     tokens := scan_tokens(text)
 
@@ -1249,7 +1283,7 @@ fn collect_semantic_tokens(
             fn_param_paren_depth = 0
             continue
         }
-        if is_denim_keyword(name) {
+        if is_keyword_with_meta(name, meta) {
             continue
         }
 
@@ -1313,10 +1347,10 @@ fn collect_semantic_tokens(
         } else if bytes_eq(name, "None") || bytes_eq(name, "Some") || bytes_eq(name, "Ok") || bytes_eq(name, "Err") {
             tok_type = 5 // enumMember
             tok_mod = 8 // defaultLibrary
-        } else if is_builtin_type(name) {
+        } else if is_builtin_type_with_meta(name, meta) {
             tok_type = 1 // type
             tok_mod = 8 // defaultLibrary
-        } else if is_builtin_fn_name(name) && next_is_lparen {
+        } else if is_builtin_fn_with_meta(name, meta) && next_is_lparen {
             tok_type = 6 // function
             tok_mod = 8 // defaultLibrary
         } else if next_is_lparen {

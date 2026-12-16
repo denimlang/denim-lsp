@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.8
+
+- **Cleaner inlay hint hover by default:** Removed VS Code's hardcoded `Go to Definition (cmd + click)` hover footer by attaching only the rich compact hover tooltip by default (with full struct/enum bodies resolved from the declaration site). Added opt-in `denim.inlayHints.clickable` (`false` by default) for Cmd/Ctrl+Click on type hints.
+- **24h background `denim-lsp` auto-updater:** Checks GitHub Releases once every 24 hours in the background (via `/releases/latest` redirect—zero API rate limits), verifies `SHA256SUMS`, updates the cached binary atomically, and prompts to restart the server (`denim.autoUpdateLsp`, default `true`).
+- **Dynamic compiler metadata (`denim check --json --meta`):** `denim-lsp` queries the installed `denim` binary once on `initialize` to learn new keywords, primitive/builtin types, and builtin functions automatically, falling back gracefully on older compilers.
+- **Cross-repo release CI:** Added `.github/workflows/release.yml` supporting `v*` tags and `repository_dispatch` (`denim-release` from `denimlang/denim`) to rebuild and publish fresh binaries automatically.
+
 ## 0.3.7
 
 - Fixed duplicate/triple hover popups on inlay hints: attach `location` cleanly on the `InlayHintLabelPart` without duplicating `hint.tooltip` + `part.tooltip` on top of VS Code's built-in definition preview.

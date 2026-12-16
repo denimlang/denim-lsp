@@ -6,6 +6,7 @@ const os = require("os");
 const path = require("path");
 
 const DEFAULT_RELEASES_BASE_URL = "https://github.com/denimlang/denim-lsp/releases";
+const DEFAULT_UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const MAX_REDIRECTS = 8;
 const REQUEST_TIMEOUT_MS = 30000;
 
@@ -104,7 +105,46 @@ function managedBinPaths(storageDir, platform = process.platform) {
     binDir,
     binPath: path.join(binDir, binName),
     versionPath: path.join(binDir, "version.txt"),
+    lastCheckPath: path.join(binDir, "last-check.txt"),
   };
+}
+
+function normalizeTagVersion(tag) {
+  if (!tag) return "";
+  return String(tag).trim().replace(/^[vV]/, "");
+}
+
+function parseSemver(v) {
+  const clean = normalizeTagVersion(v);
+  const match = clean.match(/^(\d+)\.(\d+)\.(\d+)(?:-(.+))?$/);
+  if (!match) return null;
+  return {
+    major: parseInt(match[1], 10),
+    minor: parseInt(match[2], 10),
+    patch: parseInt(match[3], 10),
+    pre: match[4] || "",
+  };
+}
+
+function compareSemver(a, b) {
+  const pa = parseSemver(a);
+  const pb = parseSemver(b);
+  if (!pa && !pb) return 0;
+  if (!pa) return -1;
+  if (!pb) return 1;
+  if (pa.major !== pb.major) return pa.major > pb.major ? 1 : -1;
+  if (pa.minor !== pb.minor) return pa.minor > pb.minor ? 1 : -1;
+  if (pa.patch !== pb.patch) return pa.patch > pb.patch ? 1 : -1;
+  if (!pa.pre && pb.pre) return 1;
+  if (pa.pre && !pb.pre) return -1;
+  if (pa.pre === pb.pre) return 0;
+  return pa.pre > pb.pre ? 1 : -1;
+}
+
+function extractTagFromUrl(urlStr) {
+  if (!urlStr) return null;
+  const tagMatch = urlStr.match(/\/releases\/(?:tag|download)\/([^/?#]+)/);
+  return tagMatch ? decodeURIComponent(tagMatch[1]) : null;
 }
 
 function getCachedLspBin(storageDir, platform = process.platform) {
@@ -159,7 +199,7 @@ function httpGetBufferOrStream(urlStr, { userAgent, onResponse, redirectsLeft = 
           }).then(resolve, reject);
           return;
         }
-        onResponse(res, resolve, reject);
+        onResponse(res, resolve, reject, urlStr);
       }
     );
 
@@ -190,10 +230,107 @@ function fetchText(urlStr, { userAgent } = {}) {
   });
 }
 
+function resolveLatestReleaseTag({
+  releasesBaseUrl = DEFAULT_RELEASES_BASE_URL,
+  userAgent = "denim-vscode",
+  redirectsLeft = MAX_REDIRECTS,
+} = {}) {
+  const base = releasesBaseUrl.replace(/\/+$/, "");
+  const startUrl = `${base}/latest`;
+
+  function step(urlStr, left) {
+    return new Promise((resolve, reject) => {
+      let parsed;
+      try {
+        parsed = new URL(urlStr);
+      } catch (err) {
+        reject(new Error(`Invalid URL "${urlStr}": ${err.message}`));
+        return;
+      }
+
+      const transport = parsed.protocol === "http:" ? http : https;
+      const req = transport.request(
+        parsed,
+        {
+          method: "HEAD",
+          headers: {
+            "User-Agent": userAgent,
+          },
+          timeout: REQUEST_TIMEOUT_MS,
+        },
+        (res) => {
+          const status = res.statusCode || 0;
+          res.resume();
+          if (status >= 300 && status < 400 && res.headers.location) {
+            const nextUrl = new URL(res.headers.location, parsed).toString();
+            const tag = extractTagFromUrl(nextUrl);
+            if (tag) {
+              resolve({ tag, version: normalizeTagVersion(tag) });
+              return;
+            }
+            if (left > 0) {
+              step(nextUrl, left - 1).then(resolve, reject);
+              return;
+            }
+          }
+          const finalTag = extractTagFromUrl(urlStr);
+          if (finalTag) {
+            resolve({ tag: finalTag, version: normalizeTagVersion(finalTag) });
+            return;
+          }
+          resolve(null);
+        }
+      );
+
+      req.on("timeout", () => {
+        req.destroy(new Error(`Request timed out after ${REQUEST_TIMEOUT_MS}ms`));
+      });
+      req.on("error", reject);
+      req.end();
+    });
+  }
+
+  return step(startUrl, redirectsLeft);
+}
+
+function shouldCheckForUpdate(
+  storageDir,
+  {
+    nowMs = Date.now(),
+    intervalMs = DEFAULT_UPDATE_INTERVAL_MS,
+    platform = process.platform,
+  } = {}
+) {
+  if (!storageDir) return false;
+  const { lastCheckPath } = managedBinPaths(storageDir, platform);
+  try {
+    const raw = fs.readFileSync(lastCheckPath, "utf8").trim();
+    const lastMs = parseInt(raw, 10);
+    if (!Number.isFinite(lastMs) || lastMs <= 0) return true;
+    return nowMs - lastMs >= intervalMs;
+  } catch {
+    return true;
+  }
+}
+
+function recordUpdateCheck(
+  storageDir,
+  { nowMs = Date.now(), platform = process.platform } = {}
+) {
+  if (!storageDir) return;
+  const { binDir, lastCheckPath } = managedBinPaths(storageDir, platform);
+  try {
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.writeFileSync(lastCheckPath, `${Math.floor(nowMs)}\n`, "utf8");
+  } catch {
+    // Non-fatal: ignore write errors for timestamp bookkeeping.
+  }
+}
+
 function downloadFileTo(urlStr, destPath, { userAgent, onProgress } = {}) {
   return httpGetBufferOrStream(urlStr, {
     userAgent,
-    onResponse(res, resolve, reject) {
+    onResponse(res, resolve, reject, finalUrl) {
       const status = res.statusCode || 0;
       if (status !== 200) {
         res.resume();
@@ -228,7 +365,7 @@ function downloadFileTo(urlStr, destPath, { userAgent, onProgress } = {}) {
           reject(new Error(`Downloaded empty file from ${urlStr}`));
           return;
         }
-        resolve({ bytes: downloadedBytes, sha256: hash.digest("hex") });
+        resolve({ bytes: downloadedBytes, sha256: hash.digest("hex"), finalUrl });
       });
 
       res.pipe(out);
@@ -301,7 +438,7 @@ async function downloadLspBinary({
       if (onLog) {
         onLog(`[denim-lsp] downloading ${candidate.assetUrl}`);
       }
-      const { bytes, sha256 } = await downloadFileTo(candidate.assetUrl, tmpPath, {
+      const { bytes, sha256, finalUrl } = await downloadFileTo(candidate.assetUrl, tmpPath, {
         userAgent,
         onProgress,
       });
@@ -329,12 +466,25 @@ async function downloadLspBinary({
         fs.chmodSync(tmpPath, 0o755);
       }
       fs.renameSync(tmpPath, binPath);
-      fs.writeFileSync(versionPath, `${extensionVersion}\n`, "utf8");
+      const redirectedTag = extractTagFromUrl(finalUrl);
+      const installedVersion =
+        candidate.tag === "latest" && redirectedTag
+          ? normalizeTagVersion(redirectedTag)
+          : normalizeTagVersion(extensionVersion);
+      fs.writeFileSync(versionPath, `${installedVersion}\n`, "utf8");
+      recordUpdateCheck(storageDir, { platform });
 
       if (onLog) {
         onLog(`[denim-lsp] installed ${asset} (${bytes} bytes) to ${binPath}`);
       }
-      return { path: binPath, asset, tag: candidate.tag, bytes, sha256 };
+      return {
+        path: binPath,
+        asset,
+        tag: redirectedTag || candidate.tag,
+        version: installedVersion,
+        bytes,
+        sha256,
+      };
     } catch (err) {
       lastErr = err;
       try {
@@ -357,12 +507,101 @@ async function downloadLspBinary({
   throw lastErr || new Error(`Could not download ${asset} from ${base}.`);
 }
 
+async function checkAndUpdateLspBinary({
+  storageDir,
+  extensionVersion = "0.0.0",
+  releasesBaseUrl = DEFAULT_RELEASES_BASE_URL,
+  platform = process.platform,
+  arch = process.arch,
+  intervalMs = DEFAULT_UPDATE_INTERVAL_MS,
+  nowMs = Date.now(),
+  force = false,
+  onLog,
+}) {
+  if (!storageDir) {
+    return { status: "skipped-no-storage" };
+  }
+  const cached = getCachedLspBin(storageDir, platform);
+  if (!cached) {
+    return { status: "skipped-no-cache" };
+  }
+  if (!force && !shouldCheckForUpdate(storageDir, { nowMs, intervalMs, platform })) {
+    return { status: "skipped-recent" };
+  }
+
+  recordUpdateCheck(storageDir, { nowMs, platform });
+
+  const userAgent = `denim-vscode/${extensionVersion}`;
+  let latest;
+  try {
+    latest = await resolveLatestReleaseTag({ releasesBaseUrl, userAgent });
+  } catch (err) {
+    if (onLog) {
+      onLog(`[denim-lsp] background update check failed: ${err.message}`);
+    }
+    return { status: "error", error: err };
+  }
+
+  if (!latest || !latest.version) {
+    return { status: "unknown" };
+  }
+
+  const currentVersion = normalizeTagVersion(cached.version || extensionVersion);
+  if (compareSemver(latest.version, currentVersion) <= 0) {
+    if (onLog) {
+      onLog(`[denim-lsp] up-to-date (${currentVersion}, latest ${latest.version})`);
+    }
+    return {
+      status: "up-to-date",
+      currentVersion,
+      latestVersion: latest.version,
+    };
+  }
+
+  if (onLog) {
+    onLog(
+      `[denim-lsp] newer release available (${currentVersion} -> ${latest.version}); updating in background`
+    );
+  }
+
+  try {
+    const res = await downloadLspBinary({
+      storageDir,
+      extensionVersion: latest.version,
+      releasesBaseUrl,
+      platform,
+      arch,
+      onLog,
+    });
+    return {
+      status: "updated",
+      previousVersion: currentVersion,
+      latestVersion: latest.version,
+      path: res.path,
+      tag: res.tag,
+      sha256: res.sha256,
+    };
+  } catch (err) {
+    if (onLog) {
+      onLog(`[denim-lsp] background update download failed: ${err.message}`);
+    }
+    return { status: "error", error: err };
+  }
+}
+
 module.exports = {
   DEFAULT_RELEASES_BASE_URL,
+  DEFAULT_UPDATE_INTERVAL_MS,
   platformAssetName,
   findLocalLspBin,
   managedBinPaths,
   getCachedLspBin,
+  normalizeTagVersion,
+  compareSemver,
   parseSha256Sums,
+  resolveLatestReleaseTag,
+  shouldCheckForUpdate,
+  recordUpdateCheck,
   downloadLspBinary,
+  checkAndUpdateLspBinary,
 };

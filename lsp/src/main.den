@@ -95,8 +95,9 @@ fn append_check_hover(mut md: [..]u8, chk: LspCheck) {
 
 fn append_sema_hover(mut md: [..]u8, info: HoverInfo) {
     if info.code.len > 0 {
+        compact := compact_hover_code(info.code)
         buf_push_bytes(mut md, "```denim\n")
-        buf_push_bytes(mut md, info.code)
+        buf_push_bytes(mut md, compact)
         buf_push_bytes(mut md, "\n```")
     }
     if info.doc.len > 0 {
@@ -2236,13 +2237,18 @@ impl Server {
                     out.push(',')
                 }
                 emitted += 1
+                type_only := if label.len > 2 && label[0] == ':' && label[1] == ' ' then label[2..label.len] else label
                 buf_push_bytes(mut out, `{"position":{"line":`)
                 buf_push_int(mut out, s.line)
                 buf_push_bytes(mut out, `,"character":`)
                 buf_push_int(mut out, s.col_utf16)
                 buf_push_bytes(mut out, `},"label":`)
                 json_push_str(mut out, label)
-                buf_push_bytes(mut out, `,"kind":1,"paddingLeft":false,"paddingRight":false,"data":"type"}`)
+                buf_push_bytes(mut out, `,"kind":1,"paddingLeft":false,"paddingRight":false,"data":{"kind":"type","uri":`)
+                json_push_str(mut out, uri)
+                buf_push_bytes(mut out, `,"type":`)
+                json_push_str(mut out, type_only)
+                buf_push_bytes(mut out, `}}`)
             }
         }
 
@@ -2282,6 +2288,145 @@ impl Server {
         }
 
         out.push(']')
+        self.send_result(id_raw, out)
+    }
+
+    fn handle_inlay_hint_resolve(self, doc: JsonDoc, src: []u8, id_raw: []u8, params_idx: int) {
+        data_idx := doc.obj_get(src, params_idx, "data") or {
+            self.send_result(id_raw, doc.node_json_token(src, params_idx))
+            return
+        }
+        if doc.nodes[data_idx].kind != .Object {
+            self.send_result(id_raw, doc.node_json_token(src, params_idx))
+            return
+        }
+        kind_idx := doc.obj_get(src, data_idx, "kind") or {
+            self.send_result(id_raw, doc.node_json_token(src, params_idx))
+            return
+        }
+        if !doc.node_string_eq(src, kind_idx, "type") {
+            self.send_result(id_raw, doc.node_json_token(src, params_idx))
+            return
+        }
+        uri_idx := doc.obj_get(src, data_idx, "uri") or {
+            self.send_result(id_raw, doc.node_json_token(src, params_idx))
+            return
+        }
+        uri := doc.node_string_bytes(src, uri_idx) or {
+            self.send_result(id_raw, doc.node_json_token(src, params_idx))
+            return
+        }
+        type_idx := doc.obj_get(src, data_idx, "type") or {
+            self.send_result(id_raw, doc.node_json_token(src, params_idx))
+            return
+        }
+        type_str := doc.node_string_bytes(src, type_idx) or {
+            self.send_result(id_raw, doc.node_json_token(src, params_idx))
+            return
+        }
+        idx := self.find_doc(uri) or {
+            self.send_result(id_raw, doc.node_json_token(src, params_idx))
+            return
+        }
+
+        probe_expr := extract_probe_type_expr(type_str) or {
+            self.send_result(id_raw, doc.node_json_token(src, params_idx))
+            return
+        }
+
+        mut probe_src := bytes_clone(self.docs[idx].text)
+        if probe_src.len > 0 && probe_src[probe_src.len - 1] != '\n' {
+            probe_src.push('\n')
+        }
+        probe_line_1 := count_lines_bytes(probe_src)
+        prefix := "fn __denim_lsp_probe(__p: "
+        buf_push_bytes(mut probe_src, prefix)
+        mut type_col_offset := 0
+        for pi in 0..probe_expr.len {
+            if probe_expr[pi] == '.' {
+                type_col_offset = pi + 1
+            }
+        }
+        probe_col_1 := prefix.len + type_col_offset + 1
+        buf_push_bytes(mut probe_src, probe_expr)
+        buf_push_bytes(mut probe_src, `) {}`)
+        probe_src.push('\n')
+
+        mut md := list()
+        switch hover_document(self.denim_bin, self.docs[idx].path, probe_src, probe_line_1, probe_col_1) {
+            case Ok(Some(info)):
+                append_sema_hover(mut md, info)
+            case Ok(None):
+            case Err(_):
+        }
+
+        mut has_loc := false
+        mut loc_uri := list()
+        mut loc_sl := 0
+        mut loc_sc := 0
+        mut loc_el := 0
+        mut loc_ec := 0
+        switch definition_document(self.denim_bin, self.docs[idx].path, probe_src, probe_line_1, probe_col_1) {
+            case Ok(Some(loc)):
+                has_loc = true
+                loc_sl = if loc.line_1 > 0 then loc.line_1 - 1 else 0
+                loc_el = if loc.end_line_1 > 0 then loc.end_line_1 - 1 else loc_sl
+                if bytes_eq(self.docs[idx].path, loc.file) {
+                    loc_uri = bytes_clone(self.docs[idx].uri)
+                    loc_sc = utf8_col_to_utf16(self.docs[idx].text, loc.line_1, loc.col_1)
+                    loc_ec = utf8_col_to_utf16(self.docs[idx].text, loc.end_line_1, loc.end_col_1)
+                } else {
+                    loc_uri = path_to_uri(loc.file)
+                    switch read_external_file(loc.file) {
+                        case Some(ext_text):
+                            loc_sc = utf8_col_to_utf16(ext_text, loc.line_1, loc.col_1)
+                            loc_ec = utf8_col_to_utf16(ext_text, loc.end_line_1, loc.end_col_1)
+                        case None:
+                            loc_sc = if loc.col_1 > 0 then loc.col_1 - 1 else 0
+                            loc_ec = if loc.end_col_1 > 0 then loc.end_col_1 - 1 else loc_sc
+                    }
+                }
+                if loc_el < loc_sl {
+                    loc_el = loc_sl
+                    loc_ec = loc_sc
+                } else if loc_el == loc_sl && loc_ec < loc_sc {
+                    loc_ec = loc_sc
+                }
+            case Ok(None):
+            case Err(_):
+        }
+
+        if md.len == 0 && !has_loc {
+            self.send_result(id_raw, doc.node_json_token(src, params_idx))
+            return
+        }
+
+        mut out := list()
+        out.push('{')
+        mut fields := 0
+        if md.len > 0 {
+            buf_push_bytes(mut out, `"tooltip":{"kind":"markdown","value":`)
+            json_push_str(mut out, md)
+            out.push('}')
+            fields += 1
+        }
+        if has_loc {
+            if fields > 0 {
+                out.push(',')
+            }
+            buf_push_bytes(mut out, `"location":{"uri":`)
+            json_push_str(mut out, loc_uri)
+            buf_push_bytes(mut out, `,"range":{"start":{"line":`)
+            buf_push_int(mut out, loc_sl)
+            buf_push_bytes(mut out, `,"character":`)
+            buf_push_int(mut out, loc_sc)
+            buf_push_bytes(mut out, `},"end":{"line":`)
+            buf_push_int(mut out, loc_el)
+            buf_push_bytes(mut out, `,"character":`)
+            buf_push_int(mut out, loc_ec)
+            buf_push_bytes(mut out, `}}}`)
+        }
+        out.push('}')
         self.send_result(id_raw, out)
     }
 
@@ -2406,7 +2551,7 @@ impl Server {
                 if id_i := id_opt {
                     self.send_result(
                         doc.node_json_token(src, id_i),
-                        `{"capabilities":{"textDocumentSync":{"openClose":true,"change":2,"save":{"includeText":false}},"documentFormattingProvider":true,"documentSymbolProvider":true,"codeActionProvider":{"codeActionKinds":["quickfix"]},"hoverProvider":true,"definitionProvider":true,"typeDefinitionProvider":true,"implementationProvider":true,"referencesProvider":true,"renameProvider":{"prepareProvider":true},"documentHighlightProvider":true,"foldingRangeProvider":true,"selectionRangeProvider":true,"signatureHelpProvider":{"triggerCharacters":["(",","]},"workspaceSymbolProvider":true,"inlayHintProvider":true,"codeLensProvider":{"resolveProvider":false},"semanticTokensProvider":{"legend":{"tokenTypes":["namespace","type","struct","enum","interface","enumMember","function","method","property","parameter","variable"],"tokenModifiers":["declaration","readonly","modification","defaultLibrary","static"]},"full":true},"completionProvider":{"triggerCharacters":["."]}},"serverInfo":{"name":"denim-lsp","version":"0.3.3"}}`,
+                        `{"capabilities":{"textDocumentSync":{"openClose":true,"change":2,"save":{"includeText":false}},"documentFormattingProvider":true,"documentSymbolProvider":true,"codeActionProvider":{"codeActionKinds":["quickfix"]},"hoverProvider":true,"definitionProvider":true,"typeDefinitionProvider":true,"implementationProvider":true,"referencesProvider":true,"renameProvider":{"prepareProvider":true},"documentHighlightProvider":true,"foldingRangeProvider":true,"selectionRangeProvider":true,"signatureHelpProvider":{"triggerCharacters":["(",","]},"workspaceSymbolProvider":true,"inlayHintProvider":{"resolveProvider":true},"codeLensProvider":{"resolveProvider":false},"semanticTokensProvider":{"legend":{"tokenTypes":["namespace","type","struct","enum","interface","enumMember","function","method","property","parameter","variable"],"tokenModifiers":["declaration","readonly","modification","defaultLibrary","static"]},"full":true},"completionProvider":{"triggerCharacters":["."]}},"serverInfo":{"name":"denim-lsp","version":"0.3.6"}}`,
                     )
                 }
                 return .Continue
@@ -2659,6 +2804,17 @@ impl Server {
                 switch doc.obj_get(src, 0, "params") {
                     case Some(p_idx): self.handle_inlay_hint(doc, src, id_raw, p_idx)
                     case None: self.send_result(id_raw, "[]")
+                }
+            }
+            return .Continue
+        }
+
+        if doc.node_string_eq(src, method_idx, "inlayHint/resolve") {
+            if id_i := id_opt {
+                id_raw := doc.node_json_token(src, id_i)
+                switch doc.obj_get(src, 0, "params") {
+                    case Some(p_idx): self.handle_inlay_hint_resolve(doc, src, id_raw, p_idx)
+                    case None: self.send_result(id_raw, `{}`)
                 }
             }
             return .Continue

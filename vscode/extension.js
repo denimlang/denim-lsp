@@ -259,6 +259,7 @@ function activate(context) {
   function sendDidChange(event) {
     const doc = event.document;
     if (!activeClient || !activeClient.ready || !isDenimFile(doc)) return;
+    resolvedHintCache.clear();
     const syncCap = activeClient.capabilities && activeClient.capabilities.textDocumentSync;
     const syncKind = typeof syncCap === "number" ? syncCap : syncCap && syncCap.change;
     const contentChanges =
@@ -974,9 +975,32 @@ const workspaceSymbolProvider = vscode.languages.registerWorkspaceSymbolProvider
     ": never",
   ]);
 
-  function isCalmSkippableBinding(_doc, _line, label) {
-    return PRIMITIVE_TYPE_LABELS.has(label);
+  function isCalmSkippableBinding(doc, line, label) {
+    if (PRIMITIVE_TYPE_LABELS.has(label)) {
+      return true;
+    }
+    if (line < 0 || line >= doc.lineCount) return false;
+    const text = doc.lineAt(line).text;
+    const eqIdx = text.indexOf(":=");
+    if (eqIdx < 0) return false;
+    const rhs = text.slice(eqIdx + 2).trim();
+    const typeOnly = label.startsWith(": ") ? label.slice(2).trim() : label.trim();
+    const dotIdx = typeOnly.lastIndexOf(".");
+    const shortType = dotIdx >= 0 ? typeOnly.slice(dotIdx + 1) : typeOnly;
+    // Skip redundant hints when the RHS already explicitly names the type
+    // (e.g. `Action.Help`, `Counter{...}`, `args.Args.new(...)`).
+    if (
+      rhs.startsWith(`${typeOnly}.`) ||
+      rhs.startsWith(`${typeOnly}{`) ||
+      rhs.startsWith(`${shortType}.`) ||
+      rhs.startsWith(`${shortType}{`)
+    ) {
+      return true;
+    }
+    return false;
   }
+
+  const resolvedHintCache = new Map(); // `${uri}|${type}` -> { tooltip, location }
 
   function buildInlayHintsForRange(doc, state, range, mode, showChecks, maxLen) {
     const startChunk = Math.floor(range.start.line / CHUNK_LINES);
@@ -990,7 +1014,9 @@ const workspaceSymbolProvider = vscode.languages.registerWorkspaceSymbolProvider
         const line = h.position.line;
         if (line < range.start.line || line > range.end.line) continue;
 
-        if (h.data === "type") {
+        const isTypeHint =
+          h.data === "type" || (h.data && typeof h.data === "object" && h.data.kind === "type");
+        if (isTypeHint) {
           if (mode === "off") continue;
           const rawLabel = String(h.label);
           if (mode === "minimal") {
@@ -998,9 +1024,18 @@ const workspaceSymbolProvider = vscode.languages.registerWorkspaceSymbolProvider
             if (isCalmSkippableBinding(doc, line, rawLabel)) continue;
           }
           const pos = new vscode.Position(line, h.position.character);
-          const hint = new vscode.InlayHint(pos, rawLabel, vscode.InlayHintKind.Type);
+          const typeText = rawLabel.startsWith(": ") ? rawLabel.slice(2) : rawLabel;
+          const typePart = new vscode.InlayHintLabelPart(typeText);
+          const parts = rawLabel.startsWith(": ")
+            ? [new vscode.InlayHintLabelPart(": "), typePart]
+            : [typePart];
+          const hint = new vscode.InlayHint(pos, parts, vscode.InlayHintKind.Type);
           hint.paddingLeft = false;
           hint.paddingRight = false;
+          if (h.data && typeof h.data === "object") {
+            hint._denimResolveData = h.data;
+            hint._denimTypePart = typePart;
+          }
           out.push(hint);
         } else if (h.data === "check") {
           if (!showChecks) continue;
@@ -1101,6 +1136,54 @@ const workspaceSymbolProvider = vscode.languages.registerWorkspaceSymbolProvider
         if (token && token.isCancellationRequested) return undefined;
         return buildInlayHintsForRange(doc, state, range, mode, showChecks, maxLen);
       });
+    },
+    async resolveInlayHint(hint, token) {
+      if (!hint || !hint._denimResolveData || !activeClient || !activeClient.ready) {
+        return hint;
+      }
+      const data = hint._denimResolveData;
+      const cacheKey = `${data.uri}|${data.type}`;
+      let resolved = resolvedHintCache.get(cacheKey);
+      if (!resolved) {
+        try {
+          const res = await activeClient.request(
+            "inlayHint/resolve",
+            { data },
+            10000,
+            token
+          );
+          if (res && typeof res === "object") {
+            const tipVal =
+              res.tooltip && typeof res.tooltip === "object"
+                ? res.tooltip.value || ""
+                : typeof res.tooltip === "string"
+                ? res.tooltip
+                : "";
+            resolved = {
+              tooltip: tipVal ? new vscode.MarkdownString(tipVal) : undefined,
+              location: res.location ? toLocation(res.location) : undefined,
+            };
+            resolvedHintCache.set(cacheKey, resolved);
+          }
+        } catch (err) {
+          if (activeClient && activeClient.ready) {
+            output.appendLine(`[denim-lsp] inlayHint/resolve failed: ${err.message}`);
+          }
+          return hint;
+        }
+      }
+      if (resolved) {
+        if (resolved.tooltip) {
+          hint.tooltip = resolved.tooltip;
+          if (hint._denimTypePart) {
+            hint._denimTypePart.tooltip = resolved.tooltip;
+          }
+        }
+        if (resolved.location && hint._denimTypePart) {
+          hint._denimTypePart.location = resolved.location;
+        }
+      }
+      return hint;
     },
   });
 

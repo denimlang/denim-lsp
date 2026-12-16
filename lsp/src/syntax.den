@@ -1695,3 +1695,146 @@ fn scan_file_top_symbols(file_path: []u8, text: []u8) -> [..]WorkspaceSym {
     return out
 }
 
+// ---------------------------------------------------------------------------
+// Compact Hover Code Formatter & Inlay Hint Type Probe Helpers
+// ---------------------------------------------------------------------------
+
+fn count_lines_bytes(bs: []u8) -> int {
+    mut n := 1
+    for b in bs {
+        if b == '\n' {
+            n += 1
+        }
+    }
+    return n
+}
+
+fn compact_hover_code(code: []u8) -> [..]u8 {
+    total_lines := count_lines_bytes(code)
+    if total_lines <= 6 {
+        return bytes_clone(code)
+    }
+
+    mut starts := list()
+    mut ends := list()
+    mut pos := 0
+    for pos <= code.len {
+        ls := pos
+        for pos < code.len && code[pos] != '\n' {
+            pos += 1
+        }
+        starts.push(ls)
+        ends.push(pos)
+        if pos >= code.len {
+            break
+        }
+        pos += 1
+    }
+
+    if starts.len <= 6 {
+        return bytes_clone(code)
+    }
+
+    // 1. Compact simple unit-variant `enum Foo { A\n B\n ... }` into wrapped lines.
+    first_line := trim_trailing_ascii_ws(code[starts[0]..ends[0]])
+    last_line := trim_trailing_ascii_ws(trim_leading_ascii_ws(code[starts[starts.len - 1]..ends[starts.len - 1]]))
+    if bytes_starts_with(first_line, "enum ") && bytes_eq(last_line, `}`) {
+        mut all_short_variants := true
+        mut variants := list()
+        for li in 1..(starts.len - 1) {
+            body := trim_trailing_ascii_ws(trim_leading_ascii_ws(code[starts[li]..ends[li]]))
+            if body.len == 0 {
+                continue
+            }
+            if body.len > 28 || bytes_starts_with(body, "//") {
+                all_short_variants = false
+                break
+            }
+            variants.push(bytes_clone(body))
+        }
+        if all_short_variants && variants.len > 0 {
+            mut out := list()
+            buf_push_bytes(mut out, first_line)
+            out.push('\n')
+            mut cur_line_len := 0
+            mut wrapped_lines := 0
+            mut shown := 0
+            for vi in 0..variants.len {
+                v := variants[vi]
+                add_len := if cur_line_len == 0 then 4 + v.len else 2 + v.len
+                if cur_line_len > 0 && cur_line_len + add_len > 56 {
+                    wrapped_lines += 1
+                    if wrapped_lines >= 3 {
+                        remaining := variants.len - shown
+                        out.push('\n')
+                        buf_push_bytes(mut out, "    // +")
+                        buf_push_int(mut out, remaining)
+                        buf_push_bytes(mut out, " more")
+                        cur_line_len = 0
+                        break
+                    }
+                    out.push(',')
+                    out.push('\n')
+                    cur_line_len = 0
+                }
+                if cur_line_len == 0 {
+                    buf_push_bytes(mut out, "    ")
+                    cur_line_len = 4
+                } else {
+                    buf_push_bytes(mut out, ", ")
+                    cur_line_len += 2
+                }
+                buf_push_bytes(mut out, v)
+                cur_line_len += v.len
+                shown += 1
+            }
+            out.push('\n')
+            out.push('}')
+            return out
+        }
+    }
+
+    // 2. Cap tall struct / enum / concept definitions to header + 4 body lines + `// +N more` + `}`.
+    if bytes_eq(last_line, `}`) {
+        max_body := 4
+        body_count := starts.len - 2
+        if body_count > max_body {
+            mut out := list()
+            buf_push_bytes(mut out, code[starts[0]..ends[0]])
+            for li in 1..(1 + max_body) {
+                out.push('\n')
+                buf_push_bytes(mut out, code[starts[li]..ends[li]])
+            }
+            remaining := body_count - max_body
+            out.push('\n')
+            buf_push_bytes(mut out, "    // +")
+            buf_push_int(mut out, remaining)
+            buf_push_bytes(mut out, " more\n")
+            out.push('}')
+            return out
+        }
+    }
+
+    return bytes_clone(code)
+}
+
+// Extract the primary target type expression (e.g. `args.Args`, `fs.DirEntry`, `Action`)
+// from a type string like `args.Args`, `[..]fs.DirEntry`, `Option[Action]`, or `Result[Parsed, args.Error]`.
+fn extract_probe_type_expr(ty: []u8) -> Option[[..]u8] {
+    tokens := scan_tokens(ty)
+    for i in 0..tokens.len {
+        t := tokens[i]
+        if t.kind == .Ident {
+            name := ty[t.start..t.end]
+            if name.len > 0 && name[0] >= 'A' && name[0] <= 'Z' && !is_builtin_type(name) {
+                mut start := t.start
+                if i >= 2 && tokens[i - 1].kind == .Dot && tokens[i - 2].kind == .Ident {
+                    start = tokens[i - 2].start
+                }
+                return bytes_clone(ty[start..t.end])
+            }
+        }
+    }
+    return None
+}
+

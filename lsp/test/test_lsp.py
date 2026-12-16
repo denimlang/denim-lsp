@@ -2273,7 +2273,7 @@ def test_phase0_and_phase1(lsp_bin: Path, tmp_dir: Path) -> None:
         )
         init_res = read_frame(proc.stdout)
         assert init_res["id"] == 1
-        assert init_res["result"]["serverInfo"]["version"] == "0.3.3"
+        assert init_res["result"]["serverInfo"]["version"] == "0.3.6"
         send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
 
         # 1. didOpen with version -> publishDiagnostics includes version.
@@ -2615,10 +2615,36 @@ def test_phase0_and_phase1(lsp_bin: Path, tmp_dir: Path) -> None:
             }
         )
         hints = read_frame(proc.stdout)["result"]
-        type_hints = [h for h in hints if h.get("data") == "type"]
+        type_hints = [h for h in hints if isinstance(h.get("data"), dict) and h["data"].get("kind") == "type"]
         assert any(h["position"]["line"] == 28 and h["label"] == ": int" for h in type_hints), f"expected `: int` hint on r1: {hints}"
         assert any(h["position"]["line"] == 29 and h["label"] == ": int" for h in type_hints), f"expected `: int` hint on r2: {hints}"
         assert not any(h["position"]["line"] == 26 for h in type_hints), f"should skip obvious struct constructor on c: {hints}"
+
+        # 15b. inlayHint/resolve on a local type (`Counter`) -> returns full struct hover tooltip + definition location.
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": 261,
+                "method": "inlayHint/resolve",
+                "params": {"data": {"kind": "type", "uri": src_uri, "type": "Counter"}},
+            }
+        )
+        res_hint = read_frame(proc.stdout)["result"]
+        assert "tooltip" in res_hint and "struct Counter" in res_hint["tooltip"]["value"], f"bad resolved hint tooltip: {res_hint}"
+        assert "location" in res_hint and res_hint["location"]["range"]["start"]["line"] == 9, f"bad resolved hint loc: {res_hint}"
+
+        # 15c. inlayHint/resolve on a stdlib type (`io.Stream`) -> resolves stdlib hover + location.
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": 262,
+                "method": "inlayHint/resolve",
+                "params": {"data": {"kind": "type", "uri": src_uri, "type": "io.Stream"}},
+            }
+        )
+        res_std = read_frame(proc.stdout)["result"]
+        assert "tooltip" in res_std and "Stream" in res_std["tooltip"]["value"], f"bad std resolved hint: {res_std}"
+        assert "location" in res_std and res_std["location"]["uri"].endswith(".den"), f"bad std resolved loc: {res_std}"
 
         # 16. codeLens -> `▶ Run` on `fn main()`.
         send(
@@ -2664,7 +2690,7 @@ def test_phase0_and_phase1(lsp_bin: Path, tmp_dir: Path) -> None:
                 },
             }
         )
-        many_hints = [h for h in read_frame(proc.stdout)["result"] if h.get("data") == "type"]
+        many_hints = [h for h in read_frame(proc.stdout)["result"] if isinstance(h.get("data"), dict) and h["data"].get("kind") == "type"]
         assert len(many_hints) == 16, f"expected all 16 inlay hints without truncation, got {len(many_hints)}"
 
         # Clean shutdown

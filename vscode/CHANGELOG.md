@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.6
+
+- **Hoverable & Cmd-clickable inlay hints (`inlayHint/resolve`):** Hovering any inferred type hint (including local types like `Action` and stdlib types like `args.Args` / `fs.DirEntry`) shows the full compiler hover tooltip on demand, and Cmd+Click jumps straight to its definition.
+- **Compact hover boxes:** Multi-line unit `enum` definitions fold cleanly onto wrapped lines and tall `struct`/`enum` previews cap at 4 body lines + `// +N more` so hover popups stay tight at high zoom.
+- **Airier inlay hints:** Skip redundant hints when the RHS already names the type (`mut action := Action.Help`, `Counter{...}`) and set `[denim]` default `editor.inlayHints.padding: false` to eliminate chunky boxed padding.
+
 ## 0.3.5
 
 - Refined `minimal` inlay hints to skip primitive scalar types (`int`, `string`, `bool`, `u8`..`f64`, `void`, `never`) while keeping collections (`[]T`, `[..]T`, `Map`, `Set`), structs/enums, `Option[...]`, and `Result[...]` (with `maxLength` default raised to `48`).

@@ -312,12 +312,12 @@ fn collect_related(
                 }
 
                 item := LspRelated{
-                    uri: rel_uri,
+                    uri: own rel_uri,
                     start_line: sl,
                     start_char: sc,
                     end_line: el,
                     end_char: ec,
-                    message: lbl_text,
+                    message: own lbl_text,
                 }
                 related.push(own item)
             }
@@ -381,7 +381,7 @@ fn append_context_fixes_and_hint(
                                 is_null_delete = true
                             case .String:
                                 if rt := doc.node_string_bytes(src, t_idx) {
-                                    raw_text = rt
+                                    raw_text = own rt
                                     has_text = true
                                 }
                             default:
@@ -459,13 +459,13 @@ fn append_context_fixes_and_hint(
                                 diag_start_char: diag_sc,
                                 diag_end_line: diag_el,
                                 diag_end_char: diag_ec,
-                                target_uri: target_uri,
+                                target_uri: own target_uri,
                                 edit_start_line: line_0,
                                 edit_start_char: 0,
                                 edit_end_line: edit_el,
                                 edit_end_char: edit_ec,
-                                new_text: new_text,
-                                title: title,
+                                new_text: own new_text,
+                                title: own title,
                             }
                             out_fixes.push(own fix_item)
                         }
@@ -552,7 +552,7 @@ fn collect_outline_symbols(
                     }
 
                     sym := LspSymbol{
-                        name: name,
+                        name: own name,
                         kind: kind,
                         start_line: sl,
                         start_char: sc,
@@ -634,10 +634,10 @@ fn collect_checks(
                 chk := LspCheck{
                     line: line_0,
                     character: char_0,
-                    kind: kind,
+                    kind: own kind,
                     proved: proved,
-                    known: known,
-                    missing: missing,
+                    known: own known,
+                    missing: own missing,
                 }
                 checks.push(own chk)
             }
@@ -669,7 +669,7 @@ fn check_document(
         dir: None,
         input: text_str,
     }) or e {
-        return Err(.Proc(e))
+        return Err(.Proc(own e))
     }
 
     // `denim check --json` prints its JSON object to stdout whether exit status is 0 or 1.
@@ -787,8 +787,8 @@ fn check_document(
                     end_line: end_line,
                     end_char: end_char,
                     severity: severity,
-                    message: msg,
-                    related: related,
+                    message: own msg,
+                    related: own related,
                 }
                 out_diags.push(own diag)
             } else if severity == 1 {
@@ -798,7 +798,7 @@ fn check_document(
                         case Some(m_idx): doc.node_string_bytes(out.stdout, m_idx) or list()
                         case None: list()
                     }
-                    other_first_file = diag_file
+                    other_first_file = own diag_file
                     other_first_line = switch doc.obj_get(out.stdout, cur, "line") {
                         case Some(l_idx): doc.node_int(out.stdout, l_idx) or 1
                         case None: 1
@@ -829,7 +829,7 @@ fn check_document(
             end_line: 0,
             end_char: 0,
             severity: 1,
-            message: pkg_msg,
+            message: own pkg_msg,
             related: list(),
         }
         out_diags.push(own pkg_diag)
@@ -838,10 +838,10 @@ fn check_document(
     symbols := collect_outline_symbols(doc, out.stdout, top_file, path_bytes, text_bytes)
     checks := collect_checks(doc, out.stdout, top_file, path_bytes, text_bytes)
     return CheckResult{
-        diags: out_diags,
-        fixes: out_fixes,
-        symbols: symbols,
-        checks: checks,
+        diags: own out_diags,
+        fixes: own out_fixes,
+        symbols: own symbols,
+        checks: own checks,
     }
 }
 
@@ -859,7 +859,7 @@ fn format_document(denim_bin_bytes: []u8, text_bytes: []u8) -> Result[Option[str
         dir: None,
         input: text_str,
     }) or e {
-        return Err(.Proc(e))
+        return Err(.Proc(own e))
     }
 
     switch out.exit {
@@ -873,7 +873,7 @@ fn format_document(denim_bin_bytes: []u8, text_bytes: []u8) -> Result[Option[str
     if bytes_eq(out.stdout, text_bytes) {
         return None
     }
-    return own out.stdout
+    return out.stdout
 }
 
 fn complete_document(
@@ -899,7 +899,7 @@ fn complete_document(
         dir: None,
         input: text_str,
     }) or e {
-        return Err(.Proc(e))
+        return Err(.Proc(own e))
     }
     if out.stdout.len == 0 {
         return Err(.EmptyStdout(out.exit, own out.stderr))
@@ -941,12 +941,12 @@ fn complete_document(
                 snippet := if sn_idx := doc.obj_get(out.stdout, cur, "snippet") then doc.node_string_bytes(out.stdout, sn_idx) or list() else list()
                 replace_start := if rs_idx := doc.obj_get(out.stdout, cur, "replaceStart") then doc.node_int(out.stdout, rs_idx) or 0 else 0
                 item := LspCompItem{
-                    label: label,
+                    label: own label,
                     kind: map_completion_kind(kind_bytes),
-                    detail: detail,
-                    doc: doc_text,
-                    sort_text: sort_text,
-                    snippet: snippet,
+                    detail: own detail,
+                    doc: own doc_text,
+                    sort_text: own sort_text,
+                    snippet: own snippet,
                     replace_start: replace_start,
                 }
                 items.push(own item)
@@ -980,7 +980,7 @@ fn definition_document(
         dir: None,
         input: text_str,
     }) or e {
-        return Err(.Proc(e))
+        return Err(.Proc(own e))
     }
     if out.stdout.len == 0 {
         return Err(.EmptyStdout(out.exit, own out.stderr))
@@ -1032,7 +1032,7 @@ fn definition_document(
         case None: res_col_1
     }
     return DefLocation{
-        file: file,
+        file: own file,
         line_1: res_line_1,
         col_1: res_col_1,
         end_line_1: res_end_line_1,
@@ -1063,7 +1063,7 @@ fn hover_document(
         dir: None,
         input: text_str,
     }) or e {
-        return Err(.Proc(e))
+        return Err(.Proc(own e))
     }
     if out.stdout.len == 0 {
         return Err(.EmptyStdout(out.exit, own out.stderr))
@@ -1139,10 +1139,10 @@ fn hover_document(
         }
     }
     return HoverInfo{
-        code: code,
-        doc: doc_text,
-        package: pkg,
-        facts: facts,
+        code: own code,
+        doc: own doc_text,
+        package: own pkg,
+        facts: own facts,
         has_range: has_range,
         line_1: r_line_1,
         col_1: r_col_1,

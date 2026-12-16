@@ -298,7 +298,7 @@ fn json_parse(src: []u8) -> Result[JsonDoc, JsonError] {
     if p.pos != src.len {
         return Err(.InvalidSyntax(p.pos))
     }
-    return JsonDoc{nodes: p.nodes}
+    return JsonDoc{nodes: own p.nodes}
 }
 
 fn parse_hex4(src: []u8, pos: int) -> Option[int] {

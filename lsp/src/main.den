@@ -235,7 +235,7 @@ impl Server {
             initialized: false,
             shutdown_requested: false,
             denim_bin: bytes_clone("denim"),
-            out: out,
+            out: own out,
             docs: list(),
         }
     }
@@ -261,17 +261,17 @@ impl Server {
     fn upsert_doc(mut self, own uri: [..]u8, own path: [..]u8, own text: [..]u8) {
         switch self.find_doc(uri) {
             case Some(idx):
-                self.docs[idx].path = path
-                self.docs[idx].text = text
+                self.docs[idx].path = own path
+                self.docs[idx].text = own text
                 self.docs[idx].needs_check = true
                 self.docs[idx].fixes.clear()
                 self.docs[idx].symbols.clear()
                 self.docs[idx].checks.clear()
             case None:
                 doc := OpenDoc{
-                    uri: uri,
-                    path: path,
-                    text: text,
+                    uri: own uri,
+                    path: own path,
+                    text: own text,
                     needs_check: true,
                     fixes: list(),
                     symbols: list(),
@@ -285,7 +285,7 @@ impl Server {
         if idx := self.find_doc(uri) {
             if last_doc := self.docs.pop() {
                 if idx < self.docs.len {
-                    self.docs[idx] = last_doc
+                    self.docs[idx] = own last_doc
                 }
             }
         }
@@ -322,45 +322,43 @@ impl Server {
             if i > 0 {
                 body.push(',')
             }
-            with d := diags[i] {
-                buf_push_bytes(mut body, `{"range":{"start":{"line":`)
-                buf_push_int(mut body, d.start_line)
-                buf_push_bytes(mut body, `,"character":`)
-                buf_push_int(mut body, d.start_char)
-                buf_push_bytes(mut body, `},"end":{"line":`)
-                buf_push_int(mut body, d.end_line)
-                buf_push_bytes(mut body, `,"character":`)
-                buf_push_int(mut body, d.end_char)
-                buf_push_bytes(mut body, `}},"severity":`)
-                buf_push_int(mut body, d.severity)
-                buf_push_bytes(mut body, `,"source":"denim","message":`)
-                json_push_str(mut body, d.message)
-                if d.related.len > 0 {
-                    buf_push_bytes(mut body, `,"relatedInformation":[`)
-                    for j in 0..d.related.len {
-                        if j > 0 {
-                            body.push(',')
-                        }
-                        with r := d.related[j] {
-                            buf_push_bytes(mut body, `{"location":{"uri":`)
-                            json_push_str(mut body, r.uri)
-                            buf_push_bytes(mut body, `,"range":{"start":{"line":`)
-                            buf_push_int(mut body, r.start_line)
-                            buf_push_bytes(mut body, `,"character":`)
-                            buf_push_int(mut body, r.start_char)
-                            buf_push_bytes(mut body, `},"end":{"line":`)
-                            buf_push_int(mut body, r.end_line)
-                            buf_push_bytes(mut body, `,"character":`)
-                            buf_push_int(mut body, r.end_char)
-                            buf_push_bytes(mut body, `}}},"message":`)
-                            json_push_str(mut body, r.message)
-                            body.push('}')
-                        }
+            d := diags[i]
+            buf_push_bytes(mut body, `{"range":{"start":{"line":`)
+            buf_push_int(mut body, d.start_line)
+            buf_push_bytes(mut body, `,"character":`)
+            buf_push_int(mut body, d.start_char)
+            buf_push_bytes(mut body, `},"end":{"line":`)
+            buf_push_int(mut body, d.end_line)
+            buf_push_bytes(mut body, `,"character":`)
+            buf_push_int(mut body, d.end_char)
+            buf_push_bytes(mut body, `}},"severity":`)
+            buf_push_int(mut body, d.severity)
+            buf_push_bytes(mut body, `,"source":"denim","message":`)
+            json_push_str(mut body, d.message)
+            if d.related.len > 0 {
+                buf_push_bytes(mut body, `,"relatedInformation":[`)
+                for j in 0..d.related.len {
+                    if j > 0 {
+                        body.push(',')
                     }
-                    body.push(']')
+                    r := d.related[j]
+                    buf_push_bytes(mut body, `{"location":{"uri":`)
+                    json_push_str(mut body, r.uri)
+                    buf_push_bytes(mut body, `,"range":{"start":{"line":`)
+                    buf_push_int(mut body, r.start_line)
+                    buf_push_bytes(mut body, `,"character":`)
+                    buf_push_int(mut body, r.start_char)
+                    buf_push_bytes(mut body, `},"end":{"line":`)
+                    buf_push_int(mut body, r.end_line)
+                    buf_push_bytes(mut body, `,"character":`)
+                    buf_push_int(mut body, r.end_char)
+                    buf_push_bytes(mut body, `}}},"message":`)
+                    json_push_str(mut body, r.message)
+                    body.push('}')
                 }
-                body.push('}')
+                body.push(']')
             }
+            body.push('}')
         }
         buf_push_bytes(mut body, `]}}`)
         _ := write_message(self.out, body)
@@ -389,9 +387,9 @@ impl Server {
         self.docs[idx].needs_check = false
         switch check_document(self.denim_bin, self.docs[idx].uri, self.docs[idx].path, self.docs[idx].text) {
             case Ok(res):
-                self.docs[idx].fixes = res.fixes
-                self.docs[idx].symbols = res.symbols
-                self.docs[idx].checks = res.checks
+                self.docs[idx].fixes = own res.fixes
+                self.docs[idx].symbols = own res.symbols
+                self.docs[idx].checks = own res.checks
                 self.publish_diagnostics(self.docs[idx].uri, res.diags)
             case Err(.BytesToString):
                 eprint("denim-lsp: invalid UTF-8; skipping check")
@@ -602,29 +600,28 @@ impl Server {
             if i > 0 {
                 out.push(',')
             }
-            with s := self.docs[idx].symbols[i] {
-                buf_push_bytes(mut out, `{"name":`)
-                json_push_str(mut out, s.name)
-                buf_push_bytes(mut out, `,"kind":`)
-                buf_push_int(mut out, s.kind)
-                buf_push_bytes(mut out, `,"range":{"start":{"line":`)
-                buf_push_int(mut out, s.start_line)
-                buf_push_bytes(mut out, `,"character":`)
-                buf_push_int(mut out, s.start_char)
-                buf_push_bytes(mut out, `},"end":{"line":`)
-                buf_push_int(mut out, s.end_line)
-                buf_push_bytes(mut out, `,"character":`)
-                buf_push_int(mut out, s.end_char)
-                buf_push_bytes(mut out, `}},"selectionRange":{"start":{"line":`)
-                buf_push_int(mut out, s.start_line)
-                buf_push_bytes(mut out, `,"character":`)
-                buf_push_int(mut out, s.start_char)
-                buf_push_bytes(mut out, `},"end":{"line":`)
-                buf_push_int(mut out, s.start_line)
-                buf_push_bytes(mut out, `,"character":`)
-                buf_push_int(mut out, s.sel_end_char)
-                buf_push_bytes(mut out, `}}}`)
-            }
+            s := self.docs[idx].symbols[i]
+            buf_push_bytes(mut out, `{"name":`)
+            json_push_str(mut out, s.name)
+            buf_push_bytes(mut out, `,"kind":`)
+            buf_push_int(mut out, s.kind)
+            buf_push_bytes(mut out, `,"range":{"start":{"line":`)
+            buf_push_int(mut out, s.start_line)
+            buf_push_bytes(mut out, `,"character":`)
+            buf_push_int(mut out, s.start_char)
+            buf_push_bytes(mut out, `},"end":{"line":`)
+            buf_push_int(mut out, s.end_line)
+            buf_push_bytes(mut out, `,"character":`)
+            buf_push_int(mut out, s.end_char)
+            buf_push_bytes(mut out, `}},"selectionRange":{"start":{"line":`)
+            buf_push_int(mut out, s.start_line)
+            buf_push_bytes(mut out, `,"character":`)
+            buf_push_int(mut out, s.start_char)
+            buf_push_bytes(mut out, `},"end":{"line":`)
+            buf_push_int(mut out, s.start_line)
+            buf_push_bytes(mut out, `,"character":`)
+            buf_push_int(mut out, s.sel_end_char)
+            buf_push_bytes(mut out, `}}}`)
         }
         out.push(']')
         self.send_result(id_raw, out)
@@ -684,37 +681,36 @@ impl Server {
         out.push('[')
         mut emitted := 0
         for i in 0..self.docs[idx].fixes.len {
-            with fx := self.docs[idx].fixes[i] {
-                if ranges_overlap(
-                    fx.diag_start_line,
-                    fx.diag_start_char,
-                    fx.diag_end_line,
-                    fx.diag_end_char,
-                    rsl,
-                    rsc,
-                    rel,
-                    rec,
-                ) {
-                    if emitted > 0 {
-                        out.push(',')
-                    }
-                    emitted += 1
-                    buf_push_bytes(mut out, `{"title":`)
-                    json_push_str(mut out, fx.title)
-                    buf_push_bytes(mut out, `,"kind":"quickfix","edit":{"changes":{`)
-                    json_push_str(mut out, fx.target_uri)
-                    buf_push_bytes(mut out, `:[{"range":{"start":{"line":`)
-                    buf_push_int(mut out, fx.edit_start_line)
-                    buf_push_bytes(mut out, `,"character":`)
-                    buf_push_int(mut out, fx.edit_start_char)
-                    buf_push_bytes(mut out, `},"end":{"line":`)
-                    buf_push_int(mut out, fx.edit_end_line)
-                    buf_push_bytes(mut out, `,"character":`)
-                    buf_push_int(mut out, fx.edit_end_char)
-                    buf_push_bytes(mut out, `}},"newText":`)
-                    json_push_str(mut out, fx.new_text)
-                    buf_push_bytes(mut out, `}]}}}`)
+            fx := self.docs[idx].fixes[i]
+            if ranges_overlap(
+                fx.diag_start_line,
+                fx.diag_start_char,
+                fx.diag_end_line,
+                fx.diag_end_char,
+                rsl,
+                rsc,
+                rel,
+                rec,
+            ) {
+                if emitted > 0 {
+                    out.push(',')
                 }
+                emitted += 1
+                buf_push_bytes(mut out, `{"title":`)
+                json_push_str(mut out, fx.title)
+                buf_push_bytes(mut out, `,"kind":"quickfix","edit":{"changes":{`)
+                json_push_str(mut out, fx.target_uri)
+                buf_push_bytes(mut out, `:[{"range":{"start":{"line":`)
+                buf_push_int(mut out, fx.edit_start_line)
+                buf_push_bytes(mut out, `,"character":`)
+                buf_push_int(mut out, fx.edit_start_char)
+                buf_push_bytes(mut out, `},"end":{"line":`)
+                buf_push_int(mut out, fx.edit_end_line)
+                buf_push_bytes(mut out, `,"character":`)
+                buf_push_int(mut out, fx.edit_end_char)
+                buf_push_bytes(mut out, `}},"newText":`)
+                json_push_str(mut out, fx.new_text)
+                buf_push_bytes(mut out, `}]}}}`)
             }
         }
         out.push(']')
@@ -788,18 +784,16 @@ impl Server {
         // 2. Check hover from diagnostics, appended after sema hover.
         mut best_col := -1
         for i in 0..self.docs[idx].checks.len {
-            with c := self.docs[idx].checks[i] {
-                if c.line == pos_line && c.character <= pos_char && c.character > best_col {
-                    best_col = c.character
-                }
+            c := self.docs[idx].checks[i]
+            if c.line == pos_line && c.character <= pos_char && c.character > best_col {
+                best_col = c.character
             }
         }
         if best_col >= 0 {
             for i in 0..self.docs[idx].checks.len {
-                with c := self.docs[idx].checks[i] {
-                    if c.line == pos_line && c.character == best_col {
-                        append_check_hover(mut md, c)
-                    }
+                c := self.docs[idx].checks[i]
+                if c.line == pos_line && c.character == best_col {
+                    append_check_hover(mut md, c)
                 }
             }
         }
@@ -863,9 +857,8 @@ impl Server {
                 mut out := list()
                 out.push('[')
                 for i in 0..items.len {
-                    with item := items[i] {
-                        push_completion_item(mut out, i, self.docs[idx].text, pos_line, pos_char, item)
-                    }
+                    item := items[i]
+                    push_completion_item(mut out, i, self.docs[idx].text, pos_line, pos_char, item)
                 }
                 out.push(']')
                 self.send_result(id_raw, out)
@@ -999,7 +992,7 @@ impl Server {
                         if pp_idx := doc.obj_get(src, opts_idx, "denimPath") {
                             if pp := doc.node_string_bytes(src, pp_idx) {
                                 if pp.len > 0 {
-                                    self.denim_bin = pp
+                                    self.denim_bin = own pp
                                 }
                             }
                         }

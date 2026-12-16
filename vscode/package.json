@@ -4,11 +4,37 @@
   "description": "Syntax highlighting, snippets, and Denim language server support (diagnostics, formatting, symbols, quick fixes, hover, completion) for Denim (.den).",
   "version": "0.2.0",
   "publisher": "denimlang",
+  "author": "Siddharth Upadhyay",
+  "license": "MIT",
+  "icon": "assets/icon.png",
+  "galleryBanner": {
+    "color": "#111111",
+    "theme": "dark"
+  },
+  "homepage": "https://github.com/denimlang/denim-lsp#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/denimlang/denim-lsp.git"
+  },
+  "bugs": {
+    "url": "https://github.com/denimlang/denim-lsp/issues"
+  },
+  "keywords": [
+    "denim",
+    "denimlang",
+    "den",
+    "lsp",
+    "language-server",
+    "syntax-highlighting",
+    "snippets"
+  ],
   "engines": {
     "vscode": "^1.80.0"
   },
   "categories": [
-    "Programming Languages"
+    "Programming Languages",
+    "Formatters",
+    "Snippets"
   ],
   "activationEvents": [
     "onLanguage:denim"

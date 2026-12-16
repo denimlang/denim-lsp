@@ -1,30 +1,36 @@
-# Denim Editor Extension (Antigravity / VS Code / VSCodium)
+# Denim
 
-Syntax highlighting, snippets, and `denim-lsp` integration (live diagnostics, formatting, document symbols, quick fixes, hover on checks and outline, and completion) for `Denim` (`.den`).
+Language support for the [Denim](https://github.com/denimlang/denim) programming language (`.den`) in VS Code, VSCodium, Antigravity, Cursor, and Windsurf.
 
-## Build the language server
+## Features
+
+- **Syntax highlighting** for `.den` source files
+- **Code snippets** and bracket/comment editing configuration
+- **Language server (`denim-lsp`) integration**:
+  - Live diagnostics
+  - Code formatting
+  - Document symbols / outline
+  - Quick fixes
+  - Hover information
+  - Code completion
+
+## Requirements
+
+Syntax highlighting and snippets work out of the box. For full language server features, install the `denim` compiler and `denim-lsp` (either on your `PATH`, in `~/.local/bin/denim-lsp`, or via the settings below).
+
+To build `denim-lsp` from [denimlang/denim-lsp](https://github.com/denimlang/denim-lsp):
 
 ```sh
-denim build editor/lsp
+denim build lsp
 ```
 
-## Install
-
-Symlink this folder into your editor's extensions directory and reload:
-
-```sh
-mkdir -p ~/.antigravity-ide/extensions
-ln -s "$(pwd)/editor/vscode" ~/.antigravity-ide/extensions/denim-0.2.0
-```
-
-## Settings
+## Extension Settings
 
 | Setting | Default | Description |
 |---|---|---|
-| `denim.path` | `"denim"` | Path to the `denim` binary (falls back to `~/.local/bin/denim`). |
-| `denim.lspPath` | `""` | Path to the `denim-lsp` binary (auto-detects `../lsp/out/denim_lsp` or `~/.local/bin/denim-lsp`). |
+| `denim.path` | `"denim"` | Path to the `denim` compiler binary (falls back to `~/.local/bin/denim`). |
+| `denim.lspPath` | `""` | Path to the `denim-lsp` binary (auto-detects `../lsp/out/denim_lsp` or `~/.local/bin/denim-lsp` if empty). |
 
-## Renaming the language or extension
+## License
 
-- **Name / file extension / setting:** update `package.json` (`name`, `languages`, `grammars`, `snippets`, `configuration`) and the 4 constants at the top of `extension.js`.
-- **Syntax:** edit the named sections in `syntaxes/denim.tmLanguage.json` and `snippets/denim.json`.
+MIT — see [LICENSE](LICENSE).

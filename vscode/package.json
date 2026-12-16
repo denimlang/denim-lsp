@@ -1,8 +1,8 @@
 {
   "name": "denim",
   "displayName": "Denim",
-  "description": "Syntax highlighting, snippets, and Denim language server support (diagnostics, formatting, symbols, quick fixes, hover, completion) for Denim (.den).",
-  "version": "0.2.2",
+  "description": "Syntax highlighting, snippets, file icons, and full Denim language server support (diagnostics, formatting, hover, completion, go-to-definition, type definition, implementations, references, rename, signature help, workspace symbols, folding, highlights) for Denim (.den).",
+  "version": "0.3.0",
   "publisher": "denimlang",
   "author": "Siddharth Upadhyay",
   "license": "MIT",

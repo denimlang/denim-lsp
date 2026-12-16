@@ -233,12 +233,25 @@ def test_full_lifecycle_and_diagnostics(lsp_bin: Path, tmp_dir: Path) -> None:
         init_reply = read_frame(proc.stdout)
         assert init_reply["id"] == 1
         caps = init_reply["result"]["capabilities"]
-        assert caps["textDocumentSync"] == {"openClose": True, "change": 1}, f"bad caps: {caps}"
+        assert caps["textDocumentSync"] == {
+            "openClose": True,
+            "change": 2,
+            "save": {"includeText": False},
+        }, f"bad caps: {caps}"
         assert caps["documentFormattingProvider"] is True, f"missing formatting cap: {caps}"
         assert caps["documentSymbolProvider"] is True, f"missing documentSymbol cap: {caps}"
         assert caps["codeActionProvider"] == {"codeActionKinds": ["quickfix"]}, f"bad codeAction cap: {caps}"
         assert caps["hoverProvider"] is True, f"missing hover cap: {caps}"
         assert caps["definitionProvider"] is True, f"missing definition cap: {caps}"
+        assert caps["typeDefinitionProvider"] is True, f"missing typeDefinition cap: {caps}"
+        assert caps["implementationProvider"] is True, f"missing implementation cap: {caps}"
+        assert caps["referencesProvider"] is True, f"missing references cap: {caps}"
+        assert caps["renameProvider"] == {"prepareProvider": True}, f"bad rename cap: {caps}"
+        assert caps["documentHighlightProvider"] is True, f"missing documentHighlight cap: {caps}"
+        assert caps["foldingRangeProvider"] is True, f"missing foldingRange cap: {caps}"
+        assert caps["selectionRangeProvider"] is True, f"missing selectionRange cap: {caps}"
+        assert caps["signatureHelpProvider"] == {"triggerCharacters": ["(", ","]}, f"bad signatureHelp cap: {caps}"
+        assert caps["workspaceSymbolProvider"] is True, f"missing workspaceSymbol cap: {caps}"
         assert caps["completionProvider"] == {"triggerCharacters": ["."]}, f"bad completion cap: {caps}"
 
         # 3. Initialized notification + unknown notification + methodless response message
@@ -2187,6 +2200,386 @@ def test_exit_without_shutdown(lsp_bin: Path) -> None:
             proc.wait()
 
 
+def test_phase0_and_phase1(lsp_bin: Path, tmp_dir: Path) -> None:
+    ws_dir = tmp_dir / "phase1_ws"
+    ws_dir.mkdir(parents=True, exist_ok=True)
+    ws_uri = path_to_uri(ws_dir)
+
+    src_path = ws_dir / "app.den"
+    src_uri = path_to_uri(src_path)
+    src = (
+        "// Header comment line 1\n"
+        "// Header comment line 2\n"
+        "use std.io\n"
+        "\n"
+        "enum Color {\n"
+        "    Red\n"
+        "    Blue\n"
+        "}\n"
+        "\n"
+        "struct Counter {\n"
+        "    val: int\n"
+        "}\n"
+        "\n"
+        "impl Counter {\n"
+        "    /// Add delta to counter.\n"
+        "    fn add(mut self, delta: int, scale: int) -> int {\n"
+        "        self.val += delta * scale\n"
+        "        return self.val\n"
+        "    }\n"
+        "}\n"
+        "\n"
+        "fn helper(a: int, b: int) -> int {\n"
+        "    return a + b\n"
+        "}\n"
+        "\n"
+        "fn main() {\n"
+        "    mut c := Counter{val: 1}\n"
+        "    // helper in comment should not highlight\n"
+        "    r1 := helper(10, 20)\n"
+        "    r2 := c.add(r1, 2)\n"
+        "    _ := Color.Red\n"
+        "    _ := r2\n"
+        "    _ := io.stdout()\n"
+        "}\n"
+    )
+    src_path.write_text(src, encoding="utf-8")
+
+    proc = subprocess.Popen(
+        [str(lsp_bin)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+
+    def send(msg: dict) -> None:
+        proc.stdin.write(encode_frame(msg))
+        proc.stdin.flush()
+
+    try:
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "processId": None,
+                    "rootUri": ws_uri,
+                    "workspaceFolders": [{"uri": ws_uri, "name": "phase1_ws"}],
+                    "capabilities": {},
+                },
+            }
+        )
+        init_res = read_frame(proc.stdout)
+        assert init_res["id"] == 1
+        assert init_res["result"]["serverInfo"]["version"] == "0.3.0"
+        send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
+
+        # 1. didOpen with version -> publishDiagnostics includes version.
+        send(
+            {
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": src_uri,
+                        "languageId": "denim",
+                        "version": 1,
+                        "text": src,
+                    }
+                },
+            }
+        )
+        diag1 = read_frame(proc.stdout)
+        assert diag1["method"] == "textDocument/publishDiagnostics"
+        assert diag1["params"]["version"] == 1
+        assert diag1["params"]["diagnostics"] == [], f"unexpected diags: {diag1}"
+
+        # 2. Incremental didChange: edit `10` -> `15` on line 28 (`    r1 := helper(10, 20)`).
+        send(
+            {
+                "jsonrpc": "2.0",
+                "method": "textDocument/didChange",
+                "params": {
+                    "textDocument": {"uri": src_uri, "version": 2},
+                    "contentChanges": [
+                        {
+                            "range": {
+                                "start": {"line": 28, "character": 17},
+                                "end": {"line": 28, "character": 19},
+                            },
+                            "text": "15",
+                        }
+                    ],
+                },
+            }
+        )
+        diag2 = read_frame(proc.stdout)
+        assert diag2["method"] == "textDocument/publishDiagnostics"
+        assert diag2["params"]["version"] == 2
+        assert diag2["params"]["diagnostics"] == [], f"incremental edit broke check: {diag2}"
+
+        # 3. $/cancelRequest + didSave (no error; didSave triggers fresh check).
+        send({"jsonrpc": "2.0", "method": "$/cancelRequest", "params": {"id": 999}})
+        send({"jsonrpc": "2.0", "method": "textDocument/didSave", "params": {"textDocument": {"uri": src_uri}}})
+        diag3 = read_frame(proc.stdout)
+        assert diag3["method"] == "textDocument/publishDiagnostics"
+        assert diag3["params"]["diagnostics"] == []
+
+        # 4. Hierarchical documentSymbol (struct fields & enum variants in children + detail).
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "textDocument/documentSymbol",
+                "params": {"textDocument": {"uri": src_uri}},
+            }
+        )
+        ds = read_frame(proc.stdout)["result"]
+        by_name = {s["name"]: s for s in ds}
+        assert "Color" in by_name and "children" in by_name["Color"], f"missing Color children: {ds}"
+        assert [c["name"] for c in by_name["Color"]["children"]] == ["Red", "Blue"]
+        assert all(c["kind"] == 22 for c in by_name["Color"]["children"])
+        assert "Counter" in by_name and "children" in by_name["Counter"], f"missing Counter children: {ds}"
+        assert [c["name"] for c in by_name["Counter"]["children"]] == ["val"]
+        assert by_name["Counter"]["children"][0]["kind"] == 8
+        assert "fn helper" in by_name["helper"].get("detail", "")
+
+        # 5. foldingRange (header comment + brace blocks).
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "textDocument/foldingRange",
+                "params": {"textDocument": {"uri": src_uri}},
+            }
+        )
+        folds = read_frame(proc.stdout)["result"]
+        assert any(f["startLine"] == 0 and f["endLine"] == 1 and f.get("kind") == "comment" for f in folds), f"missing comment fold: {folds}"
+        assert any(f["startLine"] == 9 and f["endLine"] == 10 for f in folds), f"missing struct Counter fold: {folds}"
+        assert any(f["startLine"] == 25 and f["endLine"] == 32 for f in folds), f"missing main fold: {folds}"
+
+        # 6. documentHighlight (c on line 26 is Write kind 3; c on line 29 is Read kind 2).
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "textDocument/documentHighlight",
+                "params": {
+                    "textDocument": {"uri": src_uri},
+                    "position": {"line": 26, "character": 8},
+                },
+            }
+        )
+        hls = read_frame(proc.stdout)["result"]
+        assert len(hls) == 2, f"expected 2 highlights for `c`: {hls}"
+        assert hls[0]["kind"] == 3 and hls[0]["range"]["start"]["line"] == 26
+        assert hls[1]["kind"] == 2 and hls[1]["range"]["start"]["line"] == 29
+
+        # 7. selectionRange on `c.add` (line 29, char 12 inside `add`).
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": 13,
+                "method": "textDocument/selectionRange",
+                "params": {
+                    "textDocument": {"uri": src_uri},
+                    "positions": [{"line": 29, "character": 13}],
+                },
+            }
+        )
+        sels = read_frame(proc.stdout)["result"]
+        assert len(sels) == 1
+        chain = []
+        cur = sels[0]
+        while cur is not None:
+            chain.append(cur["range"])
+            cur = cur.get("parent")
+        assert len(chain) >= 4, f"expected nested selection chain: {chain}"
+        assert chain[0] == {"start": {"line": 29, "character": 12}, "end": {"line": 29, "character": 15}}
+        assert chain[1] == {"start": {"line": 29, "character": 10}, "end": {"line": 29, "character": 15}}
+
+        # 8. signatureHelp on `helper(15, 20)` at arg 1 (line 28, char 21) and `c.add(r1, 2)` at arg 1 (line 29, char 20).
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": 14,
+                "method": "textDocument/signatureHelp",
+                "params": {
+                    "textDocument": {"uri": src_uri},
+                    "position": {"line": 28, "character": 21},
+                },
+            }
+        )
+        sh1 = read_frame(proc.stdout)["result"]
+        assert sh1 is not None and len(sh1["signatures"]) == 1, f"bad sig help 1: {sh1}"
+        assert sh1["activeParameter"] == 1
+        assert [p["label"] for p in sh1["signatures"][0]["parameters"]] == ["a: int", "b: int"]
+
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": 15,
+                "method": "textDocument/signatureHelp",
+                "params": {
+                    "textDocument": {"uri": src_uri},
+                    "position": {"line": 29, "character": 20},
+                },
+            }
+        )
+        sh2 = read_frame(proc.stdout)["result"]
+        assert sh2 is not None and len(sh2["signatures"]) == 1, f"bad sig help 2: {sh2}"
+        assert sh2["activeParameter"] == 1
+        assert [p["label"] for p in sh2["signatures"][0]["parameters"]] == ["delta: int", "scale: int"]
+
+        # 9. workspace/symbol search for `count` -> finds Counter and Counter.add.
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": 16,
+                "method": "workspace/symbol",
+                "params": {"query": "count"},
+            }
+        )
+        ws_syms = read_frame(proc.stdout)["result"]
+        ws_names = [s["name"] for s in ws_syms]
+        assert "Counter" in ws_names, f"expected Counter in workspace symbols: {ws_syms}"
+
+        # 10. typeDefinition on `c` (line 29, char 10) -> struct Counter (line 9).
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": 17,
+                "method": "textDocument/typeDefinition",
+                "params": {
+                    "textDocument": {"uri": src_uri},
+                    "position": {"line": 29, "character": 10},
+                },
+            }
+        )
+        tdef = read_frame(proc.stdout)["result"]
+        assert tdef is not None and tdef["uri"] == src_uri and tdef["range"]["start"]["line"] == 9, f"bad typeDef: {tdef}"
+
+        # 11. implementation on `Counter` (line 9, char 8) -> `impl Counter` (line 13).
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": 18,
+                "method": "textDocument/implementation",
+                "params": {
+                    "textDocument": {"uri": src_uri},
+                    "position": {"line": 9, "character": 8},
+                },
+            }
+        )
+        impls = read_frame(proc.stdout)["result"]
+        assert len(impls) == 1 and impls[0]["range"]["start"]["line"] == 13, f"bad impls: {impls}"
+
+        # 12. references on `helper` (line 28, char 12) -> def (line 21) + call (line 28); skips comment on line 27!
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": 19,
+                "method": "textDocument/references",
+                "params": {
+                    "textDocument": {"uri": src_uri},
+                    "position": {"line": 28, "character": 12},
+                    "context": {"includeDeclaration": True},
+                },
+            }
+        )
+        refs_all = read_frame(proc.stdout)["result"]
+        assert [r["range"]["start"]["line"] for r in refs_all] == [21, 28], f"bad refs(all): {refs_all}"
+
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": 20,
+                "method": "textDocument/references",
+                "params": {
+                    "textDocument": {"uri": src_uri},
+                    "position": {"line": 28, "character": 12},
+                    "context": {"includeDeclaration": False},
+                },
+            }
+        )
+        refs_no_decl = read_frame(proc.stdout)["result"]
+        assert [r["range"]["start"]["line"] for r in refs_no_decl] == [28], f"bad refs(no decl): {refs_no_decl}"
+
+        # 13. prepareRename + rename on `helper` -> renames lines 21 & 28; rejects stdlib `stdout` and keyword `fn`.
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": 21,
+                "method": "textDocument/prepareRename",
+                "params": {
+                    "textDocument": {"uri": src_uri},
+                    "position": {"line": 28, "character": 12},
+                },
+            }
+        )
+        prep = read_frame(proc.stdout)["result"]
+        assert prep is not None and prep["placeholder"] == "helper", f"bad prepareRename: {prep}"
+
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": 22,
+                "method": "textDocument/prepareRename",
+                "params": {
+                    "textDocument": {"uri": src_uri},
+                    "position": {"line": 32, "character": 13},
+                },
+            }
+        )
+        prep_std = read_frame(proc.stdout)["result"]
+        assert prep_std is None, f"expected None refusing stdlib rename: {prep_std}"
+
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": 23,
+                "method": "textDocument/rename",
+                "params": {
+                    "textDocument": {"uri": src_uri},
+                    "position": {"line": 28, "character": 12},
+                    "newName": "compute_sum",
+                },
+            }
+        )
+        ren = read_frame(proc.stdout)["result"]
+        assert ren is not None and src_uri in ren["changes"], f"bad rename: {ren}"
+        edits = ren["changes"][src_uri]
+        assert [e["range"]["start"]["line"] for e in edits] == [21, 28]
+        assert all(e["newText"] == "compute_sum" for e in edits)
+
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": 24,
+                "method": "textDocument/rename",
+                "params": {
+                    "textDocument": {"uri": src_uri},
+                    "position": {"line": 28, "character": 12},
+                    "newName": "fn",
+                },
+            }
+        )
+        ren_kw = read_frame(proc.stdout)
+        assert "error" in ren_kw and ren_kw["error"]["code"] == -32602, f"expected invalid ident error: {ren_kw}"
+
+        # Clean shutdown
+        send({"jsonrpc": "2.0", "id": 99, "method": "shutdown", "params": None})
+        _ = read_frame(proc.stdout)
+        send({"jsonrpc": "2.0", "method": "exit", "params": None})
+        assert proc.wait(timeout=5) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
 def main() -> int:
     prebuilt = None
     if len(sys.argv) == 3 and sys.argv[1] == "--bin":
@@ -2231,6 +2624,9 @@ def main() -> int:
 
         print("Running exit-without-shutdown test ...")
         test_exit_without_shutdown(lsp_bin)
+
+        print("Running Phase 0 & Phase 1 tests (incremental sync, hierarchy, folding, highlights, selection, sigHelp, workspaceSymbol, typeDef, impl, refs, rename) ...")
+        test_phase0_and_phase1(lsp_bin, tmp_dir)
 
     print("ALL LSP PIPE TESTS PASSED")
     return 0

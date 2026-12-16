@@ -51,6 +51,46 @@ fn bytes_starts_with(bs: []u8, prefix: []u8) -> bool {
     return true
 }
 
+fn bytes_ends_with(bs: []u8, suffix: []u8) -> bool {
+    if bs.len < suffix.len {
+        return false
+    }
+    off := bs.len - suffix.len
+    for i in 0..suffix.len {
+        if bs[off + i] != suffix[i] {
+            return false
+        }
+    }
+    return true
+}
+
+fn bytes_contains_ascii_ci(haystack: []u8, needle: []u8) -> bool {
+    if needle.len == 0 {
+        return true
+    }
+    if haystack.len < needle.len {
+        return false
+    }
+    last := haystack.len - needle.len
+    for start in 0..(last + 1) {
+        mut ok := true
+        for j in 0..needle.len {
+            if to_lower_ascii(haystack[start + j]) != to_lower_ascii(needle[j]) {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            return true
+        }
+    }
+    return false
+}
+
+fn is_ascii_alpha(b: u8) -> bool {
+    return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
 fn bytes_clone(src: []u8) -> [..]u8 {
     mut out := list()
     out.reserve(src.len)
@@ -177,6 +217,10 @@ fn uri_to_path(uri: []u8) -> Option[[..]u8] {
         out.push(uri[i])
         i += 1
     }
+    // Handle Windows file URIs like `file:///C:/path` -> `C:/path`.
+    if out.len >= 3 && out[0] == '/' && is_ascii_alpha(out[1]) && out[2] == ':' {
+        return bytes_clone(out[1..out.len])
+    }
     return out
 }
 
@@ -205,13 +249,18 @@ fn upper_hex_u8(v: int) -> u8 {
 // Encode a local filesystem path into a `file://` URI.
 fn path_to_uri(path: []u8) -> [..]u8 {
     mut out := list()
-    out.reserve(7 + path.len)
+    out.reserve(8 + path.len)
     buf_push_bytes(mut out, "file://")
+    // Windows drive path `C:\...` or `C:/...` needs a leading `/` -> `file:///C:/...`.
+    if path.len >= 2 && is_ascii_alpha(path[0]) && path[1] == ':' {
+        out.push('/')
+    }
     for b in path {
-        if is_uri_unreserved(b) {
-            out.push(b)
+        ch := if b == '\\' then u8('/') else b
+        if is_uri_unreserved(ch) {
+            out.push(ch)
         } else {
-            v := int(b)
+            v := int(ch)
             out.push('%')
             out.push(upper_hex_u8(v / 16))
             out.push(upper_hex_u8(v % 16))
@@ -492,4 +541,69 @@ fn byte_offset_to_line_col_1based(text: []u8, pos: int) -> TextPos {
         }
     }
     return TextPos{line: line, character: col}
+}
+
+// Convert a 0-based byte offset in `text` to a 0-based LSP Position (line, UTF-16 char).
+fn byte_offset_to_lsp_pos(text: []u8, pos: int) -> TextPos {
+    limit := if pos < 0 then 0 else if pos > text.len then text.len else pos
+    mut line := 0
+    mut utf16 := 0
+    mut i := 0
+    for i < limit {
+        b := text[i]
+        if b == '\n' {
+            line += 1
+            utf16 = 0
+            i += 1
+        } else if b == '\r' {
+            i += 1
+        } else if b < 0x80 {
+            i += 1
+            utf16 += 1
+        } else if b < 0xE0 {
+            step := if i + 2 <= limit then 2 else limit - i
+            i += step
+            utf16 += 1
+        } else if b < 0xF0 {
+            step := if i + 3 <= limit then 3 else limit - i
+            i += step
+            utf16 += 1
+        } else {
+            step := if i + 4 <= limit then 4 else limit - i
+            i += step
+            utf16 += 2
+        }
+    }
+    return TextPos{line: line, character: utf16}
+}
+
+// Apply an LSP incremental TextDocumentContentChangeEvent range edit to `text`.
+fn apply_text_edit(
+    text: []u8
+    start_line: int
+    start_char: int
+    end_line: int
+    end_char: int
+    new_text: []u8
+) -> [..]u8 {
+    mut s_off := line_utf16_to_byte_offset(text, start_line, start_char)
+    mut e_off := line_utf16_to_byte_offset(text, end_line, end_char)
+    if s_off < 0 {
+        s_off = 0
+    }
+    if s_off > text.len {
+        s_off = text.len
+    }
+    if e_off < s_off {
+        e_off = s_off
+    }
+    if e_off > text.len {
+        e_off = text.len
+    }
+    mut out := list()
+    out.reserve(s_off + new_text.len + (text.len - e_off))
+    buf_push_bytes(mut out, text[0..s_off])
+    buf_push_bytes(mut out, new_text)
+    buf_push_bytes(mut out, text[e_off..text.len])
+    return out
 }

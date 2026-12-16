@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.0
+
+- **Phase 0 & Phase 1 LSP upgrade (6 → 16 capabilities):**
+  - Go to Definition (`textDocument/definition`), Type Definition (`textDocument/typeDefinition`), and Implementations (`textDocument/implementation`).
+  - Workspace-wide semantic Find All References (`textDocument/references`) and Safe Semantic Rename (`textDocument/prepareRename` + `textDocument/rename`).
+  - Signature Help (`textDocument/signatureHelp`) with active parameter tracking and doc comments.
+  - Workspace Symbol Search (`workspace/symbol`) and hierarchical Document Outline (`struct` fields & `enum` variants + full signatures).
+  - Document Highlight (`Read`/`Write`), Smart Selection Ranges, and Folding Ranges (blocks, comments, imports).
+  - Incremental document sync (`change: 2`), versioned diagnostics, `didSave` / file watcher re-checks, `$/cancelRequest` forwarding, and Windows URI handling.
+
 ## 0.2.2
 
 - Added light and dark SVG file icons (`denim-light.svg` / `denim-dark.svg`) for `.den` files via `contributes.languages[].icon`.

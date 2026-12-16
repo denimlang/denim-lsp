@@ -8,12 +8,11 @@ Language support for the [Denim](https://github.com/denimlang/denim) programming
 - **Code snippets** and bracket/comment editing configuration
 - **Language server (`denim-lsp`) integration**:
   - Automatic `denim-lsp` download from [GitHub Releases](https://github.com/denimlang/denim-lsp/releases) when not installed locally
-  - Live diagnostics
-  - Code formatting
-  - Document symbols / outline
-  - Quick fixes
-  - Hover information
-  - Code completion
+  - Live diagnostics, prover hover facts, and quick fixes
+  - Go to definition, type definition, and implementations
+  - Find all references and safe cross-file semantic rename
+  - Signature help, completion, and code formatting
+  - Hierarchical document symbols, workspace symbol search, document highlights, selection ranges, and folding ranges
 
 ## Requirements
 

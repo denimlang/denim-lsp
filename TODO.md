@@ -30,20 +30,20 @@ Key architectural constraints today (see also [`lsp/GAPS.md`](lsp/GAPS.md)):
 
 Low-effort, high-impact fixes on top of the current architecture:
 
-- [ ] **Wire `textDocument/definition` in [`vscode/extension.js`](vscode/extension.js):** `denim-lsp` already implements and advertises `definitionProvider: true`, but `extension.js` hasn't registered `vscode.languages.registerDefinitionProvider` yet.
-- [ ] **Incremental document sync (`textDocumentSync.change = 2`):** Apply ranged edits in-place instead of shipping the entire file text on every keystroke.
-- [ ] **Debouncing & stale-request cancellation:**
-  - Debounce `didChange` diagnostics (e.g., 100–150ms) instead of spawning `denim check` on every burst.
-  - Implement `$/cancelRequest` so superseded hover/completion/check requests abort immediately.
-  - Include document `version` in `publishDiagnostics` so out-of-order responses can never overwrite newer editor state.
-- [ ] **`textDocument/didSave` & `workspace/didChangeWatchedFiles`:** Re-check dependents when files or `package.toml` change on disk.
-- [ ] **Keep `serverInfo.version` in sync with `lsp/package.toml`** (currently hardcoded `"0.2.0"` in `lsp/src/main.den`).
+- [x] **Wire `textDocument/definition` in [`vscode/extension.js`](vscode/extension.js):** Registered `vscode.languages.registerDefinitionProvider` alongside all Phase 1 providers.
+- [x] **Incremental document sync (`textDocumentSync.change = 2`):** Apply ranged edits in-place (`apply_text_edit` in `lsp/src/bytes.den`) across `contentChanges` while remaining compatible with full-document sync.
+- [x] **Stale-request cancellation & diagnostic versioning:**
+  - Handle `$/cancelRequest` cleanly (and wire VS Code cancellation tokens in `vscode/lsp_client.js`).
+  - Include document `version` in `publishDiagnostics` and ignore stale diagnostics in `vscode/extension.js`.
+  - [ ] True time-based `didChange` debouncing + cooperative cancellation of in-flight checks (awaits async I/O / worker threads in Phase 4).
+- [x] **`textDocument/didSave` & `workspace/didChangeWatchedFiles`:** Re-check open documents when files or `package.toml` change on disk.
+- [x] **Keep `serverInfo.version` in sync with `lsp/package.toml`** (`0.3.0`).
 - [ ] **Multi-platform Release CI:** Add a GitHub Actions workflow in `denimlang/denim-lsp` building and publishing `denim-lsp` binaries + `SHA256SUMS` for:
   - `darwin-arm64`, `darwin-x64`
   - `linux-x64`, `linux-arm64`
   - `win32-x64`, `win32-arm64`
   - Automated Open VSX publish on version tags (`v*`).
-- [ ] **Windows compatibility audit:** Verify `path_to_uri` / `uri_to_path` drive letters (`file:///C:/...`), `\r\n` line endings, and `.exe` resolution in `lsp_client.js` and `lsp/src/check.den`.
+- [x] **Windows URI/path compatibility audit:** Updated `uri_to_path` / `path_to_uri` in `lsp/src/bytes.den` for Windows drive letters (`file:///C:/...`), backslash normalization, and `.exe` resolution in `vscode/lsp_installer.js`.
 
 ---
 
@@ -51,25 +51,23 @@ Low-effort, high-impact fixes on top of the current architecture:
 
 Everything a developer expects when jumping around a real multi-file codebase:
 
-- [ ] **Find All References (`textDocument/references`):**
-  - Workspace-wide semantic reference search (including optional `includeDeclaration`).
-  - Distinguish reads, writes/mutations, and `own` moves.
-- [ ] **Go to Type Definition (`textDocument/typeDefinition`):** Jump from a variable/expression directly to its `struct` / `enum` / `concept` declaration.
-- [ ] **Go to Implementation (`textDocument/implementation`):**
-  - From a `concept` or concept method → all `impl Concept for Type` blocks.
-  - From a `struct` / `enum` → all its `impl` blocks.
+- [x] **Find All References (`textDocument/references`):**
+  - Workspace-wide semantic reference search (honoring `includeDeclaration`, pre-filtered by lexed identifier matches and verified via `denim check --definition`).
+  - [ ] Distinguish read/write/move kinds once compiler emits semantic reference roles.
+- [x] **Go to Type Definition (`textDocument/typeDefinition`):** Jump from a variable/expression directly to its `struct` / `enum` / `concept` declaration via semantic hover type extraction + package/workspace lookup.
+- [x] **Go to Implementation (`textDocument/implementation`):**
+  - From a `concept` or `struct` / `enum` → all matching `impl Type` / `impl Concept for Type` blocks across the workspace.
 - [ ] **Go to Declaration (`textDocument/declaration`):** Support FFI/extern or concept method declarations vs concrete implementations.
-- [ ] **Semantic Rename (`textDocument/prepareRename` + `textDocument/rename`):**
-  - Validate identifier legality and reject renaming stdlib/external symbols in `prepareRename`.
-  - Cross-file `WorkspaceEdit` across locals, fields, methods, types, modules, and `use` paths—handling field shorthand and shadowing safely.
-- [ ] **Workspace Symbol Search (`workspace/symbol`):** Fuzzy `Cmd+T` / `Ctrl+T` lookup for functions, structs, enums, concepts, constants, and methods across the workspace (and optionally dependencies).
-- [ ] **Hierarchical `DocumentSymbol`:** Nest methods inside `impl` blocks, fields inside `struct`s, variants inside `enum`s, and local functions inside outer functions (instead of a flat list).
-- [ ] **Signature Help (`textDocument/signatureHelp`):**
-  - Trigger on `(` and `,` (and `<` / `[` for generic type arguments).
-  - Highlight active parameter, show parameter docs, `mut` / `own` parameter modifiers, and overloads/generic instantiations.
-- [ ] **Document Highlight (`textDocument/documentHighlight`):** Highlight all occurrences of the symbol under cursor in the active file with `Read` vs `Write` kinds.
-- [ ] **Smart Selection Range (`textDocument/selectionRange`):** AST-aware expand/shrink selection (`ident` → `call` → `expr` → `stmt` → `block` → `fn`).
-- [ ] **Folding Ranges (`textDocument/foldingRange`):** Fold functions, `impl` blocks, `struct`/`enum` definitions, `switch` arms, multi-line `use` imports, and doc comment blocks.
+- [x] **Semantic Rename (`textDocument/prepareRename` + `textDocument/rename`):**
+  - Validates identifier legality and rejects renaming stdlib/external symbols in `prepareRename` and keyword/invalid `newName` in `rename`.
+  - Cross-file `WorkspaceEdit` verified semantically via canonical definition matching.
+- [x] **Workspace Symbol Search (`workspace/symbol`):** Case-insensitive `Cmd+T` / `Ctrl+T` lookup across cached package `outline` symbols + workspace `.den` file scanner.
+- [x] **Hierarchical `DocumentSymbol`:** Nest struct fields (`Field`) and enum variants (`EnumMember`) inside their enclosing `struct`/`enum` ranges, with full signatures in `detail`.
+- [x] **Signature Help (`textDocument/signatureHelp`):**
+  - Triggers on `(` and `,`, tracks `activeParameter`, queries semantic callee signature via `denim check --hover`, strips leading `self`/`mut self`/`own self` on method calls, and displays doc comments.
+- [x] **Document Highlight (`textDocument/documentHighlight`):** Highlight all lexed occurrences of the symbol under cursor in the active file (skipping comments/strings) with `Read` vs `Write` kinds.
+- [x] **Smart Selection Range (`textDocument/selectionRange`):** Expanding chain (`ident` → dotted chain → trimmed line → enclosing `()`/`[]`/`{}` inner & outer → full document).
+- [x] **Folding Ranges (`textDocument/foldingRange`):** Fold `{ ... }` blocks, consecutive `//` comment blocks, multi-line `/* ... */` comments, and consecutive `use` import blocks.
 
 ---
 
@@ -160,8 +158,8 @@ This is the single biggest leap—the difference between a 200ms–1000ms subpro
   - Separate main I/O loop from a worker thread pool (once Denim stdlib gains threads/async I/O).
   - Snapshot-based read queries (MVCC): incoming edits bump a global revision and cooperatively cancel in-flight analysis queries in milliseconds.
 - [ ] **Close `lsp/GAPS.md` technical debt:**
-  - Replace linear `OpenDoc` list with `std.map`.
-  - Swap hand-rolled `json.den` for the official Denim JSON package when available.
+  - Replace linear `OpenDoc` list with `Map[string, OpenDoc]`.
+  - Replace hand-rolled `lsp/src/json.den` with the official [`denimlang/json`](https://github.com/denimlang/json) package (strict RFC 8259 flat-tape parser + `ObjectIndex`).
   - Replace blocking stdin + buffer-drain hack with real non-blocking/async I/O.
 
 ---

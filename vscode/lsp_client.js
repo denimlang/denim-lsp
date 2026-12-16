@@ -22,6 +22,10 @@ function resolveLspBin(configuredPath, extensionDir) {
   } catch {
     // Keep extensionDir as passed if it cannot be resolved.
   }
+  const releaseSibling = path.resolve(realExtDir, "..", "lsp", "out", "release", "denim_lsp");
+  if (isExecutable(releaseSibling)) {
+    return releaseSibling;
+  }
   const sibling = path.resolve(realExtDir, "..", "lsp", "out", "denim_lsp");
   if (isExecutable(sibling)) {
     return sibling;
@@ -55,6 +59,7 @@ class LspClient {
   constructor({
     bin,
     denimPath,
+    workspaceFolders = null,
     onNotification,
     onError,
     onExit,
@@ -69,6 +74,7 @@ class LspClient {
   } = {}) {
     this.bin = bin;
     this.denimPath = denimPath || "denim";
+    this.workspaceFolders = Array.isArray(workspaceFolders) ? workspaceFolders : null;
     this.onNotification = onNotification || (() => {});
     this.onError = onError || (() => {});
     this.onExit = onExit || (() => {});
@@ -172,15 +178,26 @@ class LspClient {
         }
       });
 
+      const rootUri =
+        this.workspaceFolders && this.workspaceFolders.length > 0
+          ? this.workspaceFolders[0].uri
+          : null;
       this.request("initialize", {
         processId: process.pid,
-        rootUri: null,
+        rootUri,
+        workspaceFolders: this.workspaceFolders,
         capabilities: {
           textDocument: {
             completion: {
               completionItem: {
                 snippetSupport: true,
               },
+            },
+            documentSymbol: {
+              hierarchicalDocumentSymbolSupport: true,
+            },
+            rename: {
+              prepareSupport: true,
             },
           },
         },
@@ -204,25 +221,50 @@ class LspClient {
     });
   }
 
-  request(method, params, timeoutMs = 15000) {
+  request(method, params, timeoutMs = 15000, cancellationToken = null) {
     if (!this.proc || !this.proc.stdin || this.proc.stdin.destroyed) {
       return Promise.reject(new Error("denim-lsp is not running"));
     }
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
+      let cancelSub = null;
+      const cleanup = () => {
+        clearTimeout(timer);
+        if (cancelSub && typeof cancelSub.dispose === "function") {
+          cancelSub.dispose();
+        }
+      };
       const timer = setTimeout(() => {
         if (this.pending.has(id)) {
           this.pending.delete(id);
+          if (cancelSub && typeof cancelSub.dispose === "function") {
+            cancelSub.dispose();
+          }
           reject(new Error(`denim-lsp request timed out: ${method}`));
         }
       }, timeoutMs);
-      this.pending.set(id, { resolve, reject, timer });
+      this.pending.set(id, {
+        resolve: (val) => {
+          cleanup();
+          resolve(val);
+        },
+        reject: (err) => {
+          cleanup();
+          reject(err);
+        },
+        timer,
+      });
+      if (cancellationToken && typeof cancellationToken.onCancellationRequested === "function") {
+        cancelSub = cancellationToken.onCancellationRequested(() => {
+          this.notify("$/cancelRequest", { id });
+        });
+      }
       try {
         this.proc.stdin.write(
           encodeFrame({ jsonrpc: "2.0", id, method, params })
         );
       } catch (err) {
-        clearTimeout(timer);
+        cleanup();
         this.pending.delete(id);
         reject(err);
       }

@@ -9,7 +9,8 @@ async function main() {
   const extDir = path.resolve(__dirname, "..");
   const lspBin = resolveLspBin("", extDir);
   assert(
-    lspBin.endsWith(path.join("lsp", "out", "denim_lsp")),
+    lspBin.endsWith(path.join("lsp", "out", "release", "denim_lsp")) ||
+      lspBin.endsWith(path.join("lsp", "out", "denim_lsp")),
     `expected sibling denim_lsp binary, got: ${lspBin}`
   );
 

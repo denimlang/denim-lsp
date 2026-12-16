@@ -40,6 +40,8 @@ function toSymbolKind(kind) {
   switch (kind) {
     case 6:
       return vscode.SymbolKind.Method;
+    case 8:
+      return vscode.SymbolKind.Field;
     case 10:
       return vscode.SymbolKind.Enum;
     case 11:
@@ -50,6 +52,8 @@ function toSymbolKind(kind) {
       return vscode.SymbolKind.Variable;
     case 14:
       return vscode.SymbolKind.Constant;
+    case 22:
+      return vscode.SymbolKind.EnumMember;
     case 23:
       return vscode.SymbolKind.Struct;
     case 26:
@@ -57,6 +61,43 @@ function toSymbolKind(kind) {
     default:
       return vscode.SymbolKind.Variable;
   }
+}
+
+function toDocumentSymbol(s) {
+  const sym = new vscode.DocumentSymbol(
+    s.name || "",
+    s.detail || "",
+    toSymbolKind(s.kind),
+    toRange(s.range),
+    toRange(s.selectionRange || s.range)
+  );
+  if (Array.isArray(s.children) && s.children.length > 0) {
+    sym.children = s.children.map(toDocumentSymbol);
+  }
+  return sym;
+}
+
+function toLocation(loc) {
+  if (!loc || !loc.uri || !loc.range) return null;
+  return new vscode.Location(vscode.Uri.parse(loc.uri), toRange(loc.range));
+}
+
+function toWorkspaceEdit(edit) {
+  if (!edit || !edit.changes) return null;
+  const wsEdit = new vscode.WorkspaceEdit();
+  for (const [uriStr, edits] of Object.entries(edit.changes)) {
+    const targetUri = vscode.Uri.parse(uriStr);
+    for (const e of edits) {
+      wsEdit.replace(targetUri, toRange(e.range), e.newText || "");
+    }
+  }
+  return wsEdit;
+}
+
+function toSelectionRange(node) {
+  if (!node || !node.range) return null;
+  const parent = node.parent ? toSelectionRange(node.parent) : undefined;
+  return new vscode.SelectionRange(toRange(node.range), parent);
 }
 
 function toCompletionKind(kind) {
@@ -215,14 +256,34 @@ function activate(context) {
     });
   }
 
-  function sendDidChange(doc) {
+  function sendDidChange(event) {
+    const doc = event.document;
     if (!activeClient || !activeClient.ready || !isDenimFile(doc)) return;
+    const syncCap = activeClient.capabilities && activeClient.capabilities.textDocumentSync;
+    const syncKind = typeof syncCap === "number" ? syncCap : syncCap && syncCap.change;
+    const contentChanges =
+      syncKind === 2 && Array.isArray(event.contentChanges) && event.contentChanges.length > 0
+        ? event.contentChanges.map((c) => ({
+            range: {
+              start: { line: c.range.start.line, character: c.range.start.character },
+              end: { line: c.range.end.line, character: c.range.end.character },
+            },
+            text: c.text,
+          }))
+        : [{ text: doc.getText() }];
     activeClient.notify("textDocument/didChange", {
       textDocument: {
         uri: doc.uri.toString(),
         version: doc.version,
       },
-      contentChanges: [{ text: doc.getText() }],
+      contentChanges,
+    });
+  }
+
+  function sendDidSave(doc) {
+    if (!activeClient || !activeClient.ready || !isDenimFile(doc)) return;
+    activeClient.notify("textDocument/didSave", {
+      textDocument: { uri: doc.uri.toString() },
     });
   }
 
@@ -285,13 +346,26 @@ function activate(context) {
     output.appendLine(
       `[denim-lsp] starting "${lspBin}" (${resolved.source}) with denim="${denimBin}"`
     );
+    const workspaceFolders = (vscode.workspace.workspaceFolders || []).map((f) => ({
+      uri: f.uri.toString(),
+      name: f.name,
+    }));
     const client = new LspClient({
       bin: lspBin,
       denimPath: denimBin,
+      workspaceFolders,
       autoRestart: true,
       onNotification(method, params) {
         if (method === "textDocument/publishDiagnostics" && params && params.uri) {
           const uri = vscode.Uri.parse(params.uri);
+          if (typeof params.version === "number") {
+            const openDoc = vscode.workspace.textDocuments.find(
+              (d) => d.uri.toString() === params.uri
+            );
+            if (openDoc && openDoc.version > params.version) {
+              return;
+            }
+          }
           const diags = Array.isArray(params.diagnostics)
             ? params.diagnostics.map(lspDiagToVsCode)
             : [];
@@ -357,26 +431,328 @@ function activate(context) {
   );
 
   const symbolProvider = vscode.languages.registerDocumentSymbolProvider(LANG_ID, {
-    async provideDocumentSymbols(doc) {
+    async provideDocumentSymbols(doc, token) {
       if (!activeClient || !activeClient.ready || !isDenimFile(doc)) return [];
       try {
-        const syms = await activeClient.request("textDocument/documentSymbol", {
-          textDocument: { uri: doc.uri.toString() },
-        });
-        if (!Array.isArray(syms)) return [];
-        return syms.map(
-          (s) =>
-            new vscode.DocumentSymbol(
-              s.name || "",
-              s.detail || "",
-              toSymbolKind(s.kind),
-              toRange(s.range),
-              toRange(s.selectionRange || s.range)
-            )
+        const syms = await activeClient.request(
+          "textDocument/documentSymbol",
+          {
+            textDocument: { uri: doc.uri.toString() },
+          },
+          15000,
+          token
         );
+        if (!Array.isArray(syms)) return [];
+        return syms.map(toDocumentSymbol);
       } catch (err) {
         if (activeClient && activeClient.ready) {
           output.appendLine(`[denim-lsp] documentSymbol failed: ${err.message}`);
+        }
+        return [];
+      }
+    },
+  });
+
+  const definitionProvider = vscode.languages.registerDefinitionProvider(LANG_ID, {
+    async provideDefinition(doc, position, token) {
+      if (!activeClient || !activeClient.ready || !isDenimFile(doc)) return null;
+      try {
+        const res = await activeClient.request(
+          "textDocument/definition",
+          {
+            textDocument: { uri: doc.uri.toString() },
+            position: { line: position.line, character: position.character },
+          },
+          15000,
+          token
+        );
+        if (Array.isArray(res)) {
+          return res.map(toLocation).filter(Boolean);
+        }
+        return toLocation(res);
+      } catch (err) {
+        if (activeClient && activeClient.ready) {
+          output.appendLine(`[denim-lsp] definition failed: ${err.message}`);
+        }
+        return null;
+      }
+    },
+  });
+
+  const typeDefinitionProvider = vscode.languages.registerTypeDefinitionProvider(LANG_ID, {
+    async provideTypeDefinition(doc, position, token) {
+      if (!activeClient || !activeClient.ready || !isDenimFile(doc)) return null;
+      try {
+        const res = await activeClient.request(
+          "textDocument/typeDefinition",
+          {
+            textDocument: { uri: doc.uri.toString() },
+            position: { line: position.line, character: position.character },
+          },
+          15000,
+          token
+        );
+        if (Array.isArray(res)) {
+          return res.map(toLocation).filter(Boolean);
+        }
+        return toLocation(res);
+      } catch (err) {
+        if (activeClient && activeClient.ready) {
+          output.appendLine(`[denim-lsp] typeDefinition failed: ${err.message}`);
+        }
+        return null;
+      }
+    },
+  });
+
+  const implementationProvider = vscode.languages.registerImplementationProvider(LANG_ID, {
+    async provideImplementation(doc, position, token) {
+      if (!activeClient || !activeClient.ready || !isDenimFile(doc)) return [];
+      try {
+        const res = await activeClient.request(
+          "textDocument/implementation",
+          {
+            textDocument: { uri: doc.uri.toString() },
+            position: { line: position.line, character: position.character },
+          },
+          15000,
+          token
+        );
+        if (!Array.isArray(res)) return toLocation(res) ? [toLocation(res)] : [];
+        return res.map(toLocation).filter(Boolean);
+      } catch (err) {
+        if (activeClient && activeClient.ready) {
+          output.appendLine(`[denim-lsp] implementation failed: ${err.message}`);
+        }
+        return [];
+      }
+    },
+  });
+
+  const referenceProvider = vscode.languages.registerReferenceProvider(LANG_ID, {
+    async provideReferences(doc, position, ctx, token) {
+      if (!activeClient || !activeClient.ready || !isDenimFile(doc)) return [];
+      try {
+        const res = await activeClient.request(
+          "textDocument/references",
+          {
+            textDocument: { uri: doc.uri.toString() },
+            position: { line: position.line, character: position.character },
+            context: { includeDeclaration: Boolean(ctx && ctx.includeDeclaration) },
+          },
+          30000,
+          token
+        );
+        if (!Array.isArray(res)) return [];
+        return res.map(toLocation).filter(Boolean);
+      } catch (err) {
+        if (activeClient && activeClient.ready) {
+          output.appendLine(`[denim-lsp] references failed: ${err.message}`);
+        }
+        return [];
+      }
+    },
+  });
+
+  const renameProvider = vscode.languages.registerRenameProvider(LANG_ID, {
+    async prepareRename(doc, position, token) {
+      if (!activeClient || !activeClient.ready || !isDenimFile(doc)) {
+        throw new Error("Denim language server is not ready.");
+      }
+      const res = await activeClient.request(
+        "textDocument/prepareRename",
+        {
+          textDocument: { uri: doc.uri.toString() },
+          position: { line: position.line, character: position.character },
+        },
+        15000,
+        token
+      );
+      if (!res || !res.range) {
+        throw new Error("Cannot rename this symbol.");
+      }
+      return {
+        range: toRange(res.range),
+        placeholder: res.placeholder || "",
+      };
+    },
+    async provideRenameEdits(doc, position, newName, token) {
+      if (!activeClient || !activeClient.ready || !isDenimFile(doc)) return null;
+      const res = await activeClient.request(
+        "textDocument/rename",
+        {
+          textDocument: { uri: doc.uri.toString() },
+          position: { line: position.line, character: position.character },
+          newName,
+        },
+        30000,
+        token
+      );
+      return toWorkspaceEdit(res);
+    },
+  });
+
+  const highlightProvider = vscode.languages.registerDocumentHighlightProvider(LANG_ID, {
+    async provideDocumentHighlights(doc, position, token) {
+      if (!activeClient || !activeClient.ready || !isDenimFile(doc)) return [];
+      try {
+        const res = await activeClient.request(
+          "textDocument/documentHighlight",
+          {
+            textDocument: { uri: doc.uri.toString() },
+            position: { line: position.line, character: position.character },
+          },
+          10000,
+          token
+        );
+        if (!Array.isArray(res)) return [];
+        return res.map((h) => {
+          const kind =
+            h.kind === 3
+              ? vscode.DocumentHighlightKind.Write
+              : h.kind === 2
+              ? vscode.DocumentHighlightKind.Read
+              : vscode.DocumentHighlightKind.Text;
+          return new vscode.DocumentHighlight(toRange(h.range), kind);
+        });
+      } catch (err) {
+        if (activeClient && activeClient.ready) {
+          output.appendLine(`[denim-lsp] documentHighlight failed: ${err.message}`);
+        }
+        return [];
+      }
+    },
+  });
+
+  const foldingRangeProvider = vscode.languages.registerFoldingRangeProvider(LANG_ID, {
+    async provideFoldingRanges(doc, _ctx, token) {
+      if (!activeClient || !activeClient.ready || !isDenimFile(doc)) return [];
+      try {
+        const res = await activeClient.request(
+          "textDocument/foldingRange",
+          {
+            textDocument: { uri: doc.uri.toString() },
+          },
+          10000,
+          token
+        );
+        if (!Array.isArray(res)) return [];
+        return res.map((r) => {
+          const kind =
+            r.kind === "comment"
+              ? vscode.FoldingRangeKind.Comment
+              : r.kind === "imports"
+              ? vscode.FoldingRangeKind.Imports
+              : r.kind === "region"
+              ? vscode.FoldingRangeKind.Region
+              : undefined;
+          return new vscode.FoldingRange(r.startLine, r.endLine, kind);
+        });
+      } catch (err) {
+        if (activeClient && activeClient.ready) {
+          output.appendLine(`[denim-lsp] foldingRange failed: ${err.message}`);
+        }
+        return [];
+      }
+    },
+  });
+
+  const selectionRangeProvider = vscode.languages.registerSelectionRangeProvider(LANG_ID, {
+    async provideSelectionRanges(doc, positions, token) {
+      if (!activeClient || !activeClient.ready || !isDenimFile(doc)) return [];
+      try {
+        const res = await activeClient.request(
+          "textDocument/selectionRange",
+          {
+            textDocument: { uri: doc.uri.toString() },
+            positions: positions.map((p) => ({ line: p.line, character: p.character })),
+          },
+          10000,
+          token
+        );
+        if (!Array.isArray(res)) return [];
+        return res.map(toSelectionRange).filter(Boolean);
+      } catch (err) {
+        if (activeClient && activeClient.ready) {
+          output.appendLine(`[denim-lsp] selectionRange failed: ${err.message}`);
+        }
+        return [];
+      }
+    },
+  });
+
+  const signatureHelpProvider = vscode.languages.registerSignatureHelpProvider(
+    LANG_ID,
+    {
+      async provideSignatureHelp(doc, position, token) {
+        if (!activeClient || !activeClient.ready || !isDenimFile(doc)) return null;
+        try {
+          const res = await activeClient.request(
+            "textDocument/signatureHelp",
+            {
+              textDocument: { uri: doc.uri.toString() },
+              position: { line: position.line, character: position.character },
+            },
+            15000,
+            token
+          );
+          if (!res || !Array.isArray(res.signatures) || res.signatures.length === 0) {
+            return null;
+          }
+          const help = new vscode.SignatureHelp();
+          help.activeSignature = res.activeSignature || 0;
+          help.activeParameter = res.activeParameter || 0;
+          help.signatures = res.signatures.map((s) => {
+            const docText =
+              s.documentation && typeof s.documentation === "object"
+                ? new vscode.MarkdownString(s.documentation.value || "")
+                : s.documentation || undefined;
+            const info = new vscode.SignatureInformation(s.label || "", docText);
+            if (Array.isArray(s.parameters)) {
+              info.parameters = s.parameters.map(
+                (p) => new vscode.ParameterInformation(p.label || "")
+              );
+            }
+            return info;
+          });
+          return help;
+        } catch (err) {
+          if (activeClient && activeClient.ready) {
+            output.appendLine(`[denim-lsp] signatureHelp failed: ${err.message}`);
+          }
+          return null;
+        }
+      },
+    },
+    "(",
+    ","
+  );
+
+  const workspaceSymbolProvider = vscode.languages.registerWorkspaceSymbolProvider({
+    async provideWorkspaceSymbols(query, token) {
+      if (!activeClient || !activeClient.ready) return [];
+      try {
+        const res = await activeClient.request(
+          "workspace/symbol",
+          { query: query || "" },
+          15000,
+          token
+        );
+        if (!Array.isArray(res)) return [];
+        return res
+          .filter((s) => s && s.location && s.location.uri && s.location.range)
+          .map(
+            (s) =>
+              new vscode.SymbolInformation(
+                s.name || "",
+                toSymbolKind(s.kind),
+                s.containerName || "",
+                toLocation(s.location)
+              )
+          );
+      } catch (err) {
+        if (activeClient && activeClient.ready) {
+          output.appendLine(`[denim-lsp] workspace/symbol failed: ${err.message}`);
         }
         return [];
       }
@@ -516,17 +892,40 @@ function activate(context) {
     }
   );
 
+  const watcher = vscode.workspace.createFileSystemWatcher("**/*.{den,toml}");
+  const notifyWatchedChange = (uri, type) => {
+    if (!activeClient || !activeClient.ready) return;
+    activeClient.notify("workspace/didChangeWatchedFiles", {
+      changes: [{ uri: uri.toString(), type }],
+    });
+  };
+  watcher.onDidCreate((uri) => notifyWatchedChange(uri, 1));
+  watcher.onDidChange((uri) => notifyWatchedChange(uri, 2));
+  watcher.onDidDelete((uri) => notifyWatchedChange(uri, 3));
+
   context.subscriptions.push(
     collection,
     output,
     downloadCmd,
+    watcher,
     formattingProvider,
     symbolProvider,
+    definitionProvider,
+    typeDefinitionProvider,
+    implementationProvider,
+    referenceProvider,
+    renameProvider,
+    highlightProvider,
+    foldingRangeProvider,
+    selectionRangeProvider,
+    signatureHelpProvider,
+    workspaceSymbolProvider,
     codeActionProvider,
     hoverProvider,
     completionProvider,
     vscode.workspace.onDidOpenTextDocument(sendDidOpen),
-    vscode.workspace.onDidChangeTextDocument((e) => sendDidChange(e.document)),
+    vscode.workspace.onDidChangeTextDocument(sendDidChange),
+    vscode.workspace.onDidSaveTextDocument(sendDidSave),
     vscode.workspace.onDidCloseTextDocument(sendDidClose),
     vscode.workspace.onDidChangeConfiguration((e) => {
       if (

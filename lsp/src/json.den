@@ -475,25 +475,6 @@ impl JsonDoc {
         }
         return None
     }
-
-    fn arr_last(self, arr_idx: int) -> Option[int] {
-        if arr_idx < 0 || arr_idx >= self.nodes.len {
-            return None
-        }
-        if self.nodes[arr_idx].kind != .Array {
-            return None
-        }
-        mut cur := self.nodes[arr_idx].first_child
-        mut last := -1
-        for cur >= 0 && cur < self.nodes.len {
-            last = cur
-            cur = self.nodes[cur].next_sibling
-        }
-        if last == -1 {
-            return None
-        }
-        return last
-    }
 }
 
 fn hex_digit_u8(v: int) -> u8 {

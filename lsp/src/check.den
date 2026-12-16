@@ -40,12 +40,23 @@ struct LspFix {
 
 struct LspSymbol {
     name: [..]u8
+    detail: [..]u8
     kind: int
     start_line: int
     start_char: int
     end_line: int
     end_char: int
     sel_end_char: int
+}
+
+struct PkgSymbol {
+    name: [..]u8
+    detail: [..]u8
+    kind: int
+    file: [..]u8
+    start_line: int
+    start_char: int
+    end_line: int
 }
 
 struct LspCheck {
@@ -91,6 +102,7 @@ struct CheckResult {
     diags: [..]LspDiag
     fixes: [..]LspFix
     symbols: [..]LspSymbol
+    pkg_symbols: [..]PkgSymbol
     checks: [..]LspCheck
 }
 
@@ -487,6 +499,92 @@ fn append_context_fixes_and_hint(
     }
 }
 
+fn resolve_pkg_file_path(entry_file: []u8, top_file: []u8, path_bytes: []u8) -> [..]u8 {
+    if entry_file.len == 0 || file_matches_target(entry_file, top_file, path_bytes) {
+        return bytes_clone(path_bytes)
+    }
+    if entry_file[0] == '/' || (entry_file.len >= 2 && is_ascii_alpha(entry_file[0]) && entry_file[1] == ':') {
+        return bytes_clone(entry_file)
+    }
+    // If path_bytes ends with top_file, reuse the common root prefix.
+    if top_file.len > 0 && path_bytes.len > top_file.len && bytes_ends_with(path_bytes, top_file) {
+        prefix_len := path_bytes.len - top_file.len
+        mut out := list()
+        out.reserve(prefix_len + entry_file.len)
+        buf_push_bytes(mut out, path_bytes[0..prefix_len])
+        buf_push_bytes(mut out, entry_file)
+        return out
+    }
+    return bytes_clone(entry_file)
+}
+
+fn collect_pkg_symbols(
+    doc: JsonDoc
+    src: []u8
+    top_file: []u8
+    path_bytes: []u8
+) -> [..]PkgSymbol {
+    mut out := list()
+    outline_idx := doc.obj_get(src, 0, "outline") or {
+        return out
+    }
+    if doc.nodes[outline_idx].kind != .Array {
+        return out
+    }
+    mut cur := doc.nodes[outline_idx].first_child
+    for cur >= 0 && cur < doc.nodes.len {
+        next := doc.nodes[cur].next_sibling
+        if doc.nodes[cur].kind == .Object {
+            name := switch doc.obj_get(src, cur, "name") {
+                case Some(n_idx): doc.node_string_bytes(src, n_idx) or list()
+                case None: list()
+            }
+            if name.len > 0 {
+                sym_file_raw := switch doc.obj_get(src, cur, "file") {
+                    case Some(f_idx): doc.node_string_bytes(src, f_idx) or list()
+                    case None: list()
+                }
+                file := resolve_pkg_file_path(sym_file_raw, top_file, path_bytes)
+                detail := switch doc.obj_get(src, cur, "signature") {
+                    case Some(s_idx): doc.node_string_bytes(src, s_idx) or list()
+                    case None: list()
+                }
+                kind := switch doc.obj_get(src, cur, "kind") {
+                    case Some(k_idx): map_symbol_kind(doc, src, k_idx)
+                    case None: 13
+                }
+                line_1 := switch doc.obj_get(src, cur, "line") {
+                    case Some(l_idx): doc.node_int(src, l_idx) or 1
+                    case None: 1
+                }
+                col_1 := switch doc.obj_get(src, cur, "col") {
+                    case Some(c_idx): doc.node_int(src, c_idx) or 1
+                    case None: 1
+                }
+                end_line_1 := switch doc.obj_get(src, cur, "end_line") {
+                    case Some(el_idx): doc.node_int(src, el_idx) or line_1
+                    case None: line_1
+                }
+                sl := if line_1 > 0 then line_1 - 1 else 0
+                sc := if col_1 > 0 then col_1 - 1 else 0
+                el := if end_line_1 > 0 then end_line_1 - 1 else sl
+                ps := PkgSymbol{
+                    name: own name,
+                    detail: own detail,
+                    kind: kind,
+                    file: own file,
+                    start_line: sl,
+                    start_char: sc,
+                    end_line: if el < sl then sl else el,
+                }
+                out.push(own ps)
+            }
+        }
+        cur = next
+    }
+    return out
+}
+
 fn collect_outline_symbols(
     doc: JsonDoc
     src: []u8
@@ -551,8 +649,13 @@ fn collect_outline_symbols(
                         sel_ec = sc
                     }
 
+                    detail := switch doc.obj_get(src, cur, "signature") {
+                        case Some(s_idx): doc.node_string_bytes(src, s_idx) or list()
+                        case None: list()
+                    }
                     sym := LspSymbol{
                         name: own name,
+                        detail: own detail,
                         kind: kind,
                         start_line: sl,
                         start_char: sc,
@@ -836,11 +939,13 @@ fn check_document(
     }
 
     symbols := collect_outline_symbols(doc, out.stdout, top_file, path_bytes, text_bytes)
+    pkg_symbols := collect_pkg_symbols(doc, out.stdout, top_file, path_bytes)
     checks := collect_checks(doc, out.stdout, top_file, path_bytes, text_bytes)
     return CheckResult{
         diags: own out_diags,
         fixes: own out_fixes,
         symbols: own symbols,
+        pkg_symbols: own pkg_symbols,
         checks: own checks,
     }
 }

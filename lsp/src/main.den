@@ -15,6 +15,8 @@ struct OpenDoc {
     uri: [..]u8
     path: [..]u8
     text: [..]u8
+    version: int
+    has_version: bool
     needs_check: bool
     fixes: [..]LspFix
     symbols: [..]LspSymbol
@@ -32,6 +34,16 @@ struct Server {
     denim_bin: [..]u8
     out: io.Stream
     docs: [..]OpenDoc
+    workspace_roots: [..][..]u8
+    pkg_symbols: [..]PkgSymbol
+}
+
+struct RefLoc {
+    uri: [..]u8
+    start_line: int
+    start_char: int
+    end_line: int
+    end_char: int
 }
 
 fn pos_le(l1: int, c1: int, l2: int, c2: int) -> bool {
@@ -237,6 +249,8 @@ impl Server {
             denim_bin: bytes_clone("denim"),
             out: own out,
             docs: list(),
+            workspace_roots: list(),
+            pkg_symbols: list(),
         }
     }
 
@@ -258,11 +272,15 @@ impl Server {
         return None
     }
 
-    fn upsert_doc(mut self, own uri: [..]u8, own path: [..]u8, own text: [..]u8) {
+    fn upsert_doc(mut self, own uri: [..]u8, own path: [..]u8, own text: [..]u8, has_version: bool, version: int) {
         switch self.find_doc(uri) {
             case Some(idx):
                 self.docs[idx].path = own path
                 self.docs[idx].text = own text
+                if has_version {
+                    self.docs[idx].version = version
+                    self.docs[idx].has_version = true
+                }
                 self.docs[idx].needs_check = true
                 self.docs[idx].fixes.clear()
                 self.docs[idx].symbols.clear()
@@ -272,6 +290,8 @@ impl Server {
                     uri: own uri,
                     path: own path,
                     text: own text,
+                    version: version,
+                    has_version: has_version,
                     needs_check: true,
                     fixes: list(),
                     symbols: list(),
@@ -313,10 +333,14 @@ impl Server {
         _ := write_message(self.out, body)
     }
 
-    fn publish_diagnostics(self, uri: []u8, diags: []LspDiag) {
+    fn publish_diagnostics(self, uri: []u8, has_version: bool, version: int, diags: []LspDiag) {
         mut body := list()
         buf_push_bytes(mut body, `{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":`)
         json_push_str(mut body, uri)
+        if has_version {
+            buf_push_bytes(mut body, `,"version":`)
+            buf_push_int(mut body, version)
+        }
         buf_push_bytes(mut body, `,"diagnostics":[`)
         for i in 0..diags.len {
             if i > 0 {
@@ -377,7 +401,7 @@ impl Server {
             related: list(),
         }
         diags.push(own d)
-        self.publish_diagnostics(self.docs[idx].uri, diags)
+        self.publish_diagnostics(self.docs[idx].uri, self.docs[idx].has_version, self.docs[idx].version, diags)
     }
 
     fn run_check_for_index(mut self, idx: int) {
@@ -390,7 +414,10 @@ impl Server {
                 self.docs[idx].fixes = own res.fixes
                 self.docs[idx].symbols = own res.symbols
                 self.docs[idx].checks = own res.checks
-                self.publish_diagnostics(self.docs[idx].uri, res.diags)
+                if res.pkg_symbols.len > 0 {
+                    self.pkg_symbols = own res.pkg_symbols
+                }
+                self.publish_diagnostics(self.docs[idx].uri, self.docs[idx].has_version, self.docs[idx].version, res.diags)
             case Err(.BytesToString):
                 eprint("denim-lsp: invalid UTF-8; skipping check")
                 self.publish_line1_error(idx, "denim-lsp: invalid UTF-8 in document or path")
@@ -504,8 +531,16 @@ impl Server {
         uri := doc.node_string_bytes(src, uri_idx) or { return }
         text := doc.node_string_bytes(src, text_idx) or { return }
         path := uri_to_path(uri) or { return }
+        mut has_ver := false
+        mut ver := 0
+        if v_idx := doc.obj_get(src, td, "version") {
+            if v := doc.node_int(src, v_idx) {
+                has_ver = true
+                ver = v
+            }
+        }
 
-        self.upsert_doc(own uri, own path, own text)
+        self.upsert_doc(own uri, own path, own text, has_ver, ver)
     }
 
     fn handle_did_change(mut self, doc: JsonDoc, src: []u8, params_idx: int) {
@@ -513,16 +548,83 @@ impl Server {
         uri_idx := doc.obj_get(src, td, "uri") or { return }
         uri := doc.node_string_bytes(src, uri_idx) or { return }
         changes_idx := doc.obj_get(src, params_idx, "contentChanges") or { return }
-        last_change := doc.arr_last(changes_idx) or { return }
-        text_idx := doc.obj_get(src, last_change, "text") or { return }
-        text := doc.node_string_bytes(src, text_idx) or { return }
-
-        path := switch self.find_doc(uri) {
-            case Some(idx): bytes_clone(self.docs[idx].path)
-            case None: uri_to_path(uri) or { return }
+        if doc.nodes[changes_idx].kind != .Array {
+            return
+        }
+        mut has_ver := false
+        mut ver := 0
+        if v_idx := doc.obj_get(src, td, "version") {
+            if v := doc.node_int(src, v_idx) {
+                has_ver = true
+                ver = v
+            }
         }
 
-        self.upsert_doc(own uri, own path, own text)
+        mut path := list()
+        mut cur_text := list()
+        switch self.find_doc(uri) {
+            case Some(idx):
+                path = bytes_clone(self.docs[idx].path)
+                cur_text = bytes_clone(self.docs[idx].text)
+            case None:
+                path = uri_to_path(uri) or { return }
+        }
+
+        mut applied := false
+        mut cur := doc.nodes[changes_idx].first_child
+        for cur >= 0 && cur < doc.nodes.len {
+            next := doc.nodes[cur].next_sibling
+            if doc.nodes[cur].kind == .Object {
+                if text_idx := doc.obj_get(src, cur, "text") {
+                    if change_text := doc.node_string_bytes(src, text_idx) {
+                        if range_idx := doc.obj_get(src, cur, "range") {
+                            if doc.nodes[range_idx].kind == .Object {
+                                s_idx := doc.obj_get(src, range_idx, "start") or {
+                                    cur = next
+                                    continue
+                                }
+                                e_idx := doc.obj_get(src, range_idx, "end") or {
+                                    cur = next
+                                    continue
+                                }
+                                sl := switch doc.obj_get(src, s_idx, "line") {
+                                    case Some(li): doc.node_int(src, li) or 0
+                                    case None: 0
+                                }
+                                sc := switch doc.obj_get(src, s_idx, "character") {
+                                    case Some(ci): doc.node_int(src, ci) or 0
+                                    case None: 0
+                                }
+                                el := switch doc.obj_get(src, e_idx, "line") {
+                                    case Some(li): doc.node_int(src, li) or sl
+                                    case None: sl
+                                }
+                                ec := switch doc.obj_get(src, e_idx, "character") {
+                                    case Some(ci): doc.node_int(src, ci) or sc
+                                    case None: sc
+                                }
+                                cur_text = apply_text_edit(cur_text, sl, sc, el, ec, change_text)
+                                applied = true
+                            }
+                        } else {
+                            cur_text = own change_text
+                            applied = true
+                        }
+                    }
+                }
+            }
+            cur = next
+        }
+
+        if applied {
+            self.upsert_doc(own uri, own path, own cur_text, has_ver, ver)
+        }
+    }
+
+    fn handle_did_save(mut self) {
+        for i in 0..self.docs.len {
+            self.docs[i].needs_check = true
+        }
     }
 
     fn handle_did_close(mut self, doc: JsonDoc, src: []u8, params_idx: int) {
@@ -531,7 +633,7 @@ impl Server {
         uri := doc.node_string_bytes(src, uri_idx) or { return }
         self.remove_doc(uri)
         empty := list()
-        self.publish_diagnostics(uri, empty)
+        self.publish_diagnostics(uri, false, 0, empty)
     }
 
     fn handle_formatting(self, doc: JsonDoc, src: []u8, id_raw: []u8, params_idx: int) {
@@ -603,6 +705,10 @@ impl Server {
             s := self.docs[idx].symbols[i]
             buf_push_bytes(mut out, `{"name":`)
             json_push_str(mut out, s.name)
+            if s.detail.len > 0 {
+                buf_push_bytes(mut out, `,"detail":`)
+                json_push_str(mut out, s.detail)
+            }
             buf_push_bytes(mut out, `,"kind":`)
             buf_push_int(mut out, s.kind)
             buf_push_bytes(mut out, `,"range":{"start":{"line":`)
@@ -621,7 +727,46 @@ impl Server {
             buf_push_int(mut out, s.start_line)
             buf_push_bytes(mut out, `,"character":`)
             buf_push_int(mut out, s.sel_end_char)
-            buf_push_bytes(mut out, `}}}`)
+            buf_push_bytes(mut out, `}}`)
+            if s.kind == 23 || s.kind == 10 {
+                children := scan_member_children(self.docs[idx].text, s.start_line, s.end_line, s.kind == 10)
+                if children.len > 0 {
+                    buf_push_bytes(mut out, `,"children":[`)
+                    for ci in 0..children.len {
+                        if ci > 0 {
+                            out.push(',')
+                        }
+                        ch := children[ci]
+                        buf_push_bytes(mut out, `{"name":`)
+                        json_push_str(mut out, ch.name)
+                        if ch.detail.len > 0 {
+                            buf_push_bytes(mut out, `,"detail":`)
+                            json_push_str(mut out, ch.detail)
+                        }
+                        buf_push_bytes(mut out, `,"kind":`)
+                        buf_push_int(mut out, ch.kind)
+                        buf_push_bytes(mut out, `,"range":{"start":{"line":`)
+                        buf_push_int(mut out, ch.start_line)
+                        buf_push_bytes(mut out, `,"character":`)
+                        buf_push_int(mut out, ch.start_char)
+                        buf_push_bytes(mut out, `},"end":{"line":`)
+                        buf_push_int(mut out, ch.end_line)
+                        buf_push_bytes(mut out, `,"character":`)
+                        buf_push_int(mut out, ch.end_char)
+                        buf_push_bytes(mut out, `}},"selectionRange":{"start":{"line":`)
+                        buf_push_int(mut out, ch.start_line)
+                        buf_push_bytes(mut out, `,"character":`)
+                        buf_push_int(mut out, ch.start_char)
+                        buf_push_bytes(mut out, `},"end":{"line":`)
+                        buf_push_int(mut out, ch.start_line)
+                        buf_push_bytes(mut out, `,"character":`)
+                        buf_push_int(mut out, ch.sel_end_char)
+                        buf_push_bytes(mut out, `}}}`)
+                    }
+                    out.push(']')
+                }
+            }
+            out.push('}')
         }
         out.push(']')
         self.send_result(id_raw, out)
@@ -957,6 +1102,1005 @@ impl Server {
         }
     }
 
+    fn collect_candidate_files(self, primary_path: []u8) -> [..][..]u8 {
+        mut files := list()
+        if primary_path.len > 0 {
+            files.push(bytes_clone(primary_path))
+        }
+        // Add all open docs.
+        for i in 0..self.docs.len {
+            p := self.docs[i].path
+            mut seen := false
+            for j in 0..files.len {
+                if bytes_eq(files[j], p) {
+                    seen = true
+                    break
+                }
+            }
+            if !seen {
+                files.push(bytes_clone(p))
+            }
+        }
+        // Add workspace `.den` files (or parent directory of primary_path if no roots).
+        mut roots := list()
+        for i in 0..self.workspace_roots.len {
+            roots.push(bytes_clone(self.workspace_roots[i]))
+        }
+        if roots.len == 0 && primary_path.len > 0 {
+            mut slash := primary_path.len - 1
+            for slash >= 0 && primary_path[slash] != '/' && primary_path[slash] != '\\' {
+                slash -= 1
+            }
+            if slash > 0 {
+                roots.push(bytes_clone(primary_path[0..slash]))
+            }
+        }
+        ws_files := collect_workspace_den_files(roots, 200)
+        for i in 0..ws_files.len {
+            p := ws_files[i]
+            mut seen := false
+            for j in 0..files.len {
+                if bytes_eq(files[j], p) {
+                    seen = true
+                    break
+                }
+            }
+            if !seen {
+                files.push(bytes_clone(p))
+            }
+        }
+        return files
+    }
+
+    fn read_doc_or_disk(self, file_path: []u8) -> Option[[..]u8] {
+        switch self.find_doc_by_path(file_path) {
+            case Some(idx):
+                return bytes_clone(self.docs[idx].text)
+            case None:
+                switch read_external_file(file_path) {
+                    case Some(s):
+                        return bytes_clone(s)
+                    case None:
+                        return None
+                }
+        }
+    }
+
+    fn path_in_workspace(self, target_path: []u8, active_path: []u8) -> bool {
+        if bytes_eq(target_path, active_path) {
+            return true
+        }
+        for i in 0..self.workspace_roots.len {
+            if bytes_starts_with(target_path, self.workspace_roots[i]) {
+                return true
+            }
+        }
+        // Fallback: same directory as active file when no workspace_roots were provided.
+        if self.workspace_roots.len == 0 && active_path.len > 0 {
+            mut slash := active_path.len - 1
+            for slash >= 0 && active_path[slash] != '/' && active_path[slash] != '\\' {
+                slash -= 1
+            }
+            if slash > 0 && bytes_starts_with(target_path, active_path[0..slash]) {
+                return true
+            }
+        }
+        return false
+    }
+
+    fn find_semantic_references(
+        self
+        doc_idx: int
+        pos_line: int
+        pos_char: int
+        include_decl: bool
+    ) -> [..]RefLoc {
+        mut out := list()
+        cursor_off := line_utf16_to_byte_offset(self.docs[doc_idx].text, pos_line, pos_char)
+        tokens := scan_tokens(self.docs[doc_idx].text)
+        tok_idx := find_ident_at_offset(self.docs[doc_idx].text, tokens, cursor_off) or {
+            return out
+        }
+        ident_name := bytes_clone(self.docs[doc_idx].text[tokens[tok_idx].start..tokens[tok_idx].end])
+
+        line_1 := pos_line + 1
+        col_1 := utf16_char_to_utf8_col(self.docs[doc_idx].text, pos_line, pos_char)
+        def_opt := definition_document(
+            self.denim_bin,
+            self.docs[doc_idx].path,
+            self.docs[doc_idx].text,
+            line_1,
+            col_1,
+        ) or _ {
+            return out
+        }
+        def_loc := def_opt or {
+            return out
+        }
+
+        // If definition is inside the active file and local (or cross-file), search candidates.
+        cand_files := self.collect_candidate_files(self.docs[doc_idx].path)
+        for fi in 0..cand_files.len {
+            fpath := cand_files[fi]
+            ftext := self.read_doc_or_disk(fpath) or {
+                continue
+            }
+            occs := find_ident_occurrences(ftext, ident_name)
+            if occs.len == 0 {
+                continue
+            }
+            furi := switch self.find_doc_by_path(fpath) {
+                case Some(oi): bytes_clone(self.docs[oi].uri)
+                case None: path_to_uri(fpath)
+            }
+            for oi in 0..occs.len {
+                occ := occs[oi]
+                lc := byte_offset_to_line_col_1based(ftext, occ.start)
+                // Check if this occurrence IS the definition site.
+                is_decl := bytes_eq(fpath, def_loc.file) && lc.line == def_loc.line_1 && lc.character == def_loc.col_1
+                mut matched := is_decl
+                if !matched {
+                    switch definition_document(self.denim_bin, fpath, ftext, lc.line, lc.character) {
+                        case Ok(Some(cand_def)):
+                            if bytes_eq(cand_def.file, def_loc.file) && cand_def.line_1 == def_loc.line_1 && cand_def.col_1 == def_loc.col_1 {
+                                matched = true
+                            }
+                        case Ok(None):
+                        case Err(_):
+                    }
+                }
+                if matched && (include_decl || !is_decl) {
+                    sp := byte_offset_to_lsp_pos(ftext, occ.start)
+                    ep := byte_offset_to_lsp_pos(ftext, occ.end)
+                    rl := RefLoc{
+                        uri: bytes_clone(furi),
+                        start_line: sp.line,
+                        start_char: sp.character,
+                        end_line: ep.line,
+                        end_char: ep.character,
+                    }
+                    out.push(own rl)
+                }
+            }
+        }
+        return out
+    }
+
+    fn handle_folding_range(self, doc: JsonDoc, src: []u8, id_raw: []u8, params_idx: int) {
+        td := doc.obj_get(src, params_idx, "textDocument") or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        uri_idx := doc.obj_get(src, td, "uri") or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        uri := doc.node_string_bytes(src, uri_idx) or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        idx := self.find_doc(uri) or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        ranges := collect_folding_ranges(self.docs[idx].text)
+        mut out := list()
+        out.push('[')
+        for i in 0..ranges.len {
+            if i > 0 {
+                out.push(',')
+            }
+            r := ranges[i]
+            buf_push_bytes(mut out, `{"startLine":`)
+            buf_push_int(mut out, r.start_line)
+            buf_push_bytes(mut out, `,"endLine":`)
+            buf_push_int(mut out, r.end_line)
+            if r.kind.len > 0 {
+                buf_push_bytes(mut out, `,"kind":`)
+                json_push_str(mut out, r.kind)
+            }
+            out.push('}')
+        }
+        out.push(']')
+        self.send_result(id_raw, out)
+    }
+
+    fn handle_document_highlight(self, doc: JsonDoc, src: []u8, id_raw: []u8, params_idx: int) {
+        td := doc.obj_get(src, params_idx, "textDocument") or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        uri_idx := doc.obj_get(src, td, "uri") or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        uri := doc.node_string_bytes(src, uri_idx) or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        pos_idx := doc.obj_get(src, params_idx, "position") or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        pos_line := switch doc.obj_get(src, pos_idx, "line") {
+            case Some(i): doc.node_int(src, i) or -1
+            case None: -1
+        }
+        pos_char := switch doc.obj_get(src, pos_idx, "character") {
+            case Some(i): doc.node_int(src, i) or -1
+            case None: -1
+        }
+        if pos_line < 0 || pos_char < 0 {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        idx := self.find_doc(uri) or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        cursor_off := line_utf16_to_byte_offset(self.docs[idx].text, pos_line, pos_char)
+        items := collect_document_highlights(self.docs[idx].text, cursor_off)
+        mut out := list()
+        out.push('[')
+        for i in 0..items.len {
+            if i > 0 {
+                out.push(',')
+            }
+            h := items[i]
+            sp := byte_offset_to_lsp_pos(self.docs[idx].text, h.start)
+            ep := byte_offset_to_lsp_pos(self.docs[idx].text, h.end)
+            buf_push_bytes(mut out, `{"range":{"start":{"line":`)
+            buf_push_int(mut out, sp.line)
+            buf_push_bytes(mut out, `,"character":`)
+            buf_push_int(mut out, sp.character)
+            buf_push_bytes(mut out, `},"end":{"line":`)
+            buf_push_int(mut out, ep.line)
+            buf_push_bytes(mut out, `,"character":`)
+            buf_push_int(mut out, ep.character)
+            buf_push_bytes(mut out, `}},"kind":`)
+            buf_push_int(mut out, h.kind)
+            out.push('}')
+        }
+        out.push(']')
+        self.send_result(id_raw, out)
+    }
+
+    fn handle_selection_range(self, doc: JsonDoc, src: []u8, id_raw: []u8, params_idx: int) {
+        td := doc.obj_get(src, params_idx, "textDocument") or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        uri_idx := doc.obj_get(src, td, "uri") or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        uri := doc.node_string_bytes(src, uri_idx) or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        positions_idx := doc.obj_get(src, params_idx, "positions") or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        if doc.nodes[positions_idx].kind != .Array {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        idx := self.find_doc(uri) or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+
+        mut out := list()
+        out.push('[')
+        mut emitted := 0
+        mut cur := doc.nodes[positions_idx].first_child
+        for cur >= 0 && cur < doc.nodes.len {
+            next := doc.nodes[cur].next_sibling
+            if doc.nodes[cur].kind == .Object {
+                pl := switch doc.obj_get(src, cur, "line") {
+                    case Some(li): doc.node_int(src, li) or 0
+                    case None: 0
+                }
+                pc := switch doc.obj_get(src, cur, "character") {
+                    case Some(ci): doc.node_int(src, ci) or 0
+                    case None: 0
+                }
+                off := line_utf16_to_byte_offset(self.docs[idx].text, pl, pc)
+                chain := collect_selection_chain(self.docs[idx].text, off)
+                if emitted > 0 {
+                    out.push(',')
+                }
+                emitted += 1
+                // Emit nested SelectionRange objects from innermost (index 0) to outermost.
+                for ci in 0..chain.len {
+                    r := chain[ci]
+                    sp := byte_offset_to_lsp_pos(self.docs[idx].text, r.start)
+                    ep := byte_offset_to_lsp_pos(self.docs[idx].text, r.end)
+                    buf_push_bytes(mut out, `{"range":{"start":{"line":`)
+                    buf_push_int(mut out, sp.line)
+                    buf_push_bytes(mut out, `,"character":`)
+                    buf_push_int(mut out, sp.character)
+                    buf_push_bytes(mut out, `},"end":{"line":`)
+                    buf_push_int(mut out, ep.line)
+                    buf_push_bytes(mut out, `,"character":`)
+                    buf_push_int(mut out, ep.character)
+                    buf_push_bytes(mut out, `}}`)
+                    if ci + 1 < chain.len {
+                        buf_push_bytes(mut out, `,"parent":`)
+                    }
+                }
+                for _ in 0..chain.len {
+                    out.push('}')
+                }
+            }
+            cur = next
+        }
+        out.push(']')
+        self.send_result(id_raw, out)
+    }
+
+    fn handle_signature_help(self, doc: JsonDoc, src: []u8, id_raw: []u8, params_idx: int) {
+        td := doc.obj_get(src, params_idx, "textDocument") or {
+            self.send_result(id_raw, "null")
+            return
+        }
+        uri_idx := doc.obj_get(src, td, "uri") or {
+            self.send_result(id_raw, "null")
+            return
+        }
+        uri := doc.node_string_bytes(src, uri_idx) or {
+            self.send_result(id_raw, "null")
+            return
+        }
+        pos_idx := doc.obj_get(src, params_idx, "position") or {
+            self.send_result(id_raw, "null")
+            return
+        }
+        pos_line := switch doc.obj_get(src, pos_idx, "line") {
+            case Some(i): doc.node_int(src, i) or -1
+            case None: -1
+        }
+        pos_char := switch doc.obj_get(src, pos_idx, "character") {
+            case Some(i): doc.node_int(src, i) or -1
+            case None: -1
+        }
+        if pos_line < 0 || pos_char < 0 {
+            self.send_result(id_raw, "null")
+            return
+        }
+        idx := self.find_doc(uri) or {
+            self.send_result(id_raw, "null")
+            return
+        }
+        cursor_off := line_utf16_to_byte_offset(self.docs[idx].text, pos_line, pos_char)
+        ctx := find_call_context(self.docs[idx].text, cursor_off) or {
+            self.send_result(id_raw, "null")
+            return
+        }
+        callee_lc := byte_offset_to_line_col_1based(self.docs[idx].text, ctx.callee_start)
+        info_opt := hover_document(
+            self.denim_bin,
+            self.docs[idx].path,
+            self.docs[idx].text,
+            callee_lc.line,
+            callee_lc.character,
+        ) or _ {
+            self.send_result(id_raw, "null")
+            return
+        }
+        info := info_opt or {
+            self.send_result(id_raw, "null")
+            return
+        }
+        if info.code.len == 0 {
+            self.send_result(id_raw, "null")
+            return
+        }
+        params_spans := parse_signature_params(info.code, ctx.is_method_call)
+        mut active_p := ctx.active_param
+        if params_spans.len > 0 && active_p >= params_spans.len {
+            active_p = params_spans.len - 1
+        }
+        if active_p < 0 {
+            active_p = 0
+        }
+
+        mut out := list()
+        buf_push_bytes(mut out, `{"signatures":[{"label":`)
+        json_push_str(mut out, info.code)
+        if info.doc.len > 0 {
+            buf_push_bytes(mut out, `,"documentation":{"kind":"markdown","value":`)
+            json_push_str(mut out, info.doc)
+            out.push('}')
+        }
+        buf_push_bytes(mut out, `,"parameters":[`)
+        for i in 0..params_spans.len {
+            if i > 0 {
+                out.push(',')
+            }
+            sp := params_spans[i]
+            buf_push_bytes(mut out, `{"label":`)
+            json_push_str(mut out, info.code[sp.start..sp.end])
+            out.push('}')
+        }
+        buf_push_bytes(mut out, `]}],"activeSignature":0,"activeParameter":`)
+        buf_push_int(mut out, active_p)
+        out.push('}')
+        self.send_result(id_raw, out)
+    }
+
+    fn handle_workspace_symbol(self, doc: JsonDoc, src: []u8, id_raw: []u8, params_idx: int) {
+        query := switch doc.obj_get(src, params_idx, "query") {
+            case Some(qi): doc.node_string_bytes(src, qi) or list()
+            case None: list()
+        }
+
+        mut out := list()
+        out.push('[')
+        mut emitted := 0
+        mut covered_files := list()
+
+        // 1. Emit cached package outline symbols (rich semantic symbols from denim check).
+        for i in 0..self.pkg_symbols.len {
+            ps := self.pkg_symbols[i]
+            mut fseen := false
+            for ci in 0..covered_files.len {
+                if bytes_eq(covered_files[ci], ps.file) {
+                    fseen = true
+                    break
+                }
+            }
+            if !fseen {
+                covered_files.push(bytes_clone(ps.file))
+            }
+            if !bytes_contains_ascii_ci(ps.name, query) {
+                continue
+            }
+            if emitted > 0 {
+                out.push(',')
+            }
+            emitted += 1
+            furi := switch self.find_doc_by_path(ps.file) {
+                case Some(oi): bytes_clone(self.docs[oi].uri)
+                case None: path_to_uri(ps.file)
+            }
+            buf_push_bytes(mut out, `{"name":`)
+            json_push_str(mut out, ps.name)
+            buf_push_bytes(mut out, `,"kind":`)
+            buf_push_int(mut out, ps.kind)
+            buf_push_bytes(mut out, `,"location":{"uri":`)
+            json_push_str(mut out, furi)
+            buf_push_bytes(mut out, `,"range":{"start":{"line":`)
+            buf_push_int(mut out, ps.start_line)
+            buf_push_bytes(mut out, `,"character":`)
+            buf_push_int(mut out, ps.start_char)
+            buf_push_bytes(mut out, `},"end":{"line":`)
+            buf_push_int(mut out, ps.end_line)
+            buf_push_bytes(mut out, `,"character":`)
+            buf_push_int(mut out, ps.start_char)
+            buf_push_bytes(mut out, `}}}}`)
+        }
+
+        // 2. Scan remaining workspace `.den` files not covered by pkg_symbols.
+        ws_files := collect_workspace_den_files(self.workspace_roots, 200)
+        for fi in 0..ws_files.len {
+            fpath := ws_files[fi]
+            mut skip := false
+            for ci in 0..covered_files.len {
+                if bytes_eq(covered_files[ci], fpath) {
+                    skip = true
+                    break
+                }
+            }
+            if skip {
+                continue
+            }
+            ftext := self.read_doc_or_disk(fpath) or {
+                continue
+            }
+            syms := scan_file_top_symbols(fpath, ftext)
+            furi := switch self.find_doc_by_path(fpath) {
+                case Some(oi): bytes_clone(self.docs[oi].uri)
+                case None: path_to_uri(fpath)
+            }
+            for si in 0..syms.len {
+                s := syms[si]
+                if !bytes_contains_ascii_ci(s.name, query) {
+                    continue
+                }
+                if emitted > 0 {
+                    out.push(',')
+                }
+                emitted += 1
+                buf_push_bytes(mut out, `{"name":`)
+                json_push_str(mut out, s.name)
+                buf_push_bytes(mut out, `,"kind":`)
+                buf_push_int(mut out, s.kind)
+                if s.container.len > 0 {
+                    buf_push_bytes(mut out, `,"containerName":`)
+                    json_push_str(mut out, s.container)
+                }
+                buf_push_bytes(mut out, `,"location":{"uri":`)
+                json_push_str(mut out, furi)
+                buf_push_bytes(mut out, `,"range":{"start":{"line":`)
+                buf_push_int(mut out, s.start_line)
+                buf_push_bytes(mut out, `,"character":`)
+                buf_push_int(mut out, s.start_char)
+                buf_push_bytes(mut out, `},"end":{"line":`)
+                buf_push_int(mut out, s.end_line)
+                buf_push_bytes(mut out, `,"character":`)
+                buf_push_int(mut out, s.end_char)
+                buf_push_bytes(mut out, `}}}}`)
+            }
+        }
+
+        out.push(']')
+        self.send_result(id_raw, out)
+    }
+
+    fn handle_type_definition(mut self, doc: JsonDoc, src: []u8, id_raw: []u8, params_idx: int) {
+        td := doc.obj_get(src, params_idx, "textDocument") or {
+            self.send_result(id_raw, "null")
+            return
+        }
+        uri_idx := doc.obj_get(src, td, "uri") or {
+            self.send_result(id_raw, "null")
+            return
+        }
+        uri := doc.node_string_bytes(src, uri_idx) or {
+            self.send_result(id_raw, "null")
+            return
+        }
+        pos_idx := doc.obj_get(src, params_idx, "position") or {
+            self.send_result(id_raw, "null")
+            return
+        }
+        pos_line := switch doc.obj_get(src, pos_idx, "line") {
+            case Some(i): doc.node_int(src, i) or -1
+            case None: -1
+        }
+        pos_char := switch doc.obj_get(src, pos_idx, "character") {
+            case Some(i): doc.node_int(src, i) or -1
+            case None: -1
+        }
+        if pos_line < 0 || pos_char < 0 {
+            self.send_result(id_raw, "null")
+            return
+        }
+        idx := self.ensure_doc_checked(uri) or {
+            self.send_result(id_raw, "null")
+            return
+        }
+        line_1 := pos_line + 1
+        col_1 := utf16_char_to_utf8_col(self.docs[idx].text, pos_line, pos_char)
+        info_opt := hover_document(
+            self.denim_bin,
+            self.docs[idx].path,
+            self.docs[idx].text,
+            line_1,
+            col_1,
+        ) or _ {
+            self.send_result(id_raw, "null")
+            return
+        }
+        info := info_opt or {
+            self.send_result(id_raw, "null")
+            return
+        }
+        type_name := extract_type_name_from_hover(info.code) or {
+            self.send_result(id_raw, "null")
+            return
+        }
+
+        // Search package outline symbols first for struct/enum/concept/type.
+        for i in 0..self.pkg_symbols.len {
+            ps := self.pkg_symbols[i]
+            if (ps.kind == 23 || ps.kind == 10 || ps.kind == 11 || ps.kind == 26) && bytes_eq(ps.name, type_name) {
+                furi := switch self.find_doc_by_path(ps.file) {
+                    case Some(oi): bytes_clone(self.docs[oi].uri)
+                    case None: path_to_uri(ps.file)
+                }
+                mut out := list()
+                buf_push_bytes(mut out, `{"uri":`)
+                json_push_str(mut out, furi)
+                buf_push_bytes(mut out, `,"range":{"start":{"line":`)
+                buf_push_int(mut out, ps.start_line)
+                buf_push_bytes(mut out, `,"character":`)
+                buf_push_int(mut out, ps.start_char)
+                buf_push_bytes(mut out, `},"end":{"line":`)
+                buf_push_int(mut out, ps.start_line)
+                buf_push_bytes(mut out, `,"character":`)
+                buf_push_int(mut out, ps.start_char + ps.name.len)
+                buf_push_bytes(mut out, `}}}`)
+                self.send_result(id_raw, out)
+                return
+            }
+        }
+
+        // Fallback: scan candidate workspace files.
+        cand_files := self.collect_candidate_files(self.docs[idx].path)
+        for fi in 0..cand_files.len {
+            fpath := cand_files[fi]
+            ftext := self.read_doc_or_disk(fpath) or {
+                continue
+            }
+            syms := scan_file_top_symbols(fpath, ftext)
+            for si in 0..syms.len {
+                s := syms[si]
+                if (s.kind == 23 || s.kind == 10 || s.kind == 11 || s.kind == 26) && bytes_eq(s.name, type_name) {
+                    furi := switch self.find_doc_by_path(fpath) {
+                        case Some(oi): bytes_clone(self.docs[oi].uri)
+                        case None: path_to_uri(fpath)
+                    }
+                    mut out := list()
+                    buf_push_bytes(mut out, `{"uri":`)
+                    json_push_str(mut out, furi)
+                    buf_push_bytes(mut out, `,"range":{"start":{"line":`)
+                    buf_push_int(mut out, s.start_line)
+                    buf_push_bytes(mut out, `,"character":`)
+                    buf_push_int(mut out, s.start_char)
+                    buf_push_bytes(mut out, `},"end":{"line":`)
+                    buf_push_int(mut out, s.end_line)
+                    buf_push_bytes(mut out, `,"character":`)
+                    buf_push_int(mut out, s.end_char)
+                    buf_push_bytes(mut out, `}}}`)
+                    self.send_result(id_raw, out)
+                    return
+                }
+            }
+        }
+
+        self.send_result(id_raw, "null")
+    }
+
+    fn handle_implementation(self, doc: JsonDoc, src: []u8, id_raw: []u8, params_idx: int) {
+        td := doc.obj_get(src, params_idx, "textDocument") or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        uri_idx := doc.obj_get(src, td, "uri") or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        uri := doc.node_string_bytes(src, uri_idx) or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        pos_idx := doc.obj_get(src, params_idx, "position") or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        pos_line := switch doc.obj_get(src, pos_idx, "line") {
+            case Some(i): doc.node_int(src, i) or -1
+            case None: -1
+        }
+        pos_char := switch doc.obj_get(src, pos_idx, "character") {
+            case Some(i): doc.node_int(src, i) or -1
+            case None: -1
+        }
+        if pos_line < 0 || pos_char < 0 {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        idx := self.find_doc(uri) or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        cursor_off := line_utf16_to_byte_offset(self.docs[idx].text, pos_line, pos_char)
+        tokens := scan_tokens(self.docs[idx].text)
+        tok_idx := find_ident_at_offset(self.docs[idx].text, tokens, cursor_off) or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        target_name := bytes_clone(self.docs[idx].text[tokens[tok_idx].start..tokens[tok_idx].end])
+
+        cand_files := self.collect_candidate_files(self.docs[idx].path)
+        mut out := list()
+        out.push('[')
+        mut emitted := 0
+        for fi in 0..cand_files.len {
+            fpath := cand_files[fi]
+            ftext := self.read_doc_or_disk(fpath) or {
+                continue
+            }
+            matches := scan_impl_locations(ftext, target_name)
+            if matches.len == 0 {
+                continue
+            }
+            furi := switch self.find_doc_by_path(fpath) {
+                case Some(oi): bytes_clone(self.docs[oi].uri)
+                case None: path_to_uri(fpath)
+            }
+            for mi in 0..matches.len {
+                m := matches[mi]
+                if emitted > 0 {
+                    out.push(',')
+                }
+                emitted += 1
+                buf_push_bytes(mut out, `{"uri":`)
+                json_push_str(mut out, furi)
+                buf_push_bytes(mut out, `,"range":{"start":{"line":`)
+                buf_push_int(mut out, m.start_line)
+                buf_push_bytes(mut out, `,"character":`)
+                buf_push_int(mut out, m.start_char)
+                buf_push_bytes(mut out, `},"end":{"line":`)
+                buf_push_int(mut out, m.end_line)
+                buf_push_bytes(mut out, `,"character":`)
+                buf_push_int(mut out, m.end_char)
+                buf_push_bytes(mut out, `}}}`)
+            }
+        }
+        out.push(']')
+        self.send_result(id_raw, out)
+    }
+
+    fn handle_references(self, doc: JsonDoc, src: []u8, id_raw: []u8, params_idx: int) {
+        td := doc.obj_get(src, params_idx, "textDocument") or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        uri_idx := doc.obj_get(src, td, "uri") or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        uri := doc.node_string_bytes(src, uri_idx) or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        pos_idx := doc.obj_get(src, params_idx, "position") or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        pos_line := switch doc.obj_get(src, pos_idx, "line") {
+            case Some(i): doc.node_int(src, i) or -1
+            case None: -1
+        }
+        pos_char := switch doc.obj_get(src, pos_idx, "character") {
+            case Some(i): doc.node_int(src, i) or -1
+            case None: -1
+        }
+        if pos_line < 0 || pos_char < 0 {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        mut include_decl := true
+        if ctx_idx := doc.obj_get(src, params_idx, "context") {
+            if inc_idx := doc.obj_get(src, ctx_idx, "includeDeclaration") {
+                include_decl = doc.node_bool(src, inc_idx) or true
+            }
+        }
+        idx := self.find_doc(uri) or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+
+        refs := self.find_semantic_references(idx, pos_line, pos_char, include_decl)
+        mut out := list()
+        out.push('[')
+        for i in 0..refs.len {
+            if i > 0 {
+                out.push(',')
+            }
+            r := refs[i]
+            buf_push_bytes(mut out, `{"uri":`)
+            json_push_str(mut out, r.uri)
+            buf_push_bytes(mut out, `,"range":{"start":{"line":`)
+            buf_push_int(mut out, r.start_line)
+            buf_push_bytes(mut out, `,"character":`)
+            buf_push_int(mut out, r.start_char)
+            buf_push_bytes(mut out, `},"end":{"line":`)
+            buf_push_int(mut out, r.end_line)
+            buf_push_bytes(mut out, `,"character":`)
+            buf_push_int(mut out, r.end_char)
+            buf_push_bytes(mut out, `}}}`)
+        }
+        out.push(']')
+        self.send_result(id_raw, out)
+    }
+
+    fn handle_prepare_rename(self, doc: JsonDoc, src: []u8, id_raw: []u8, params_idx: int) {
+        td := doc.obj_get(src, params_idx, "textDocument") or {
+            self.send_result(id_raw, "null")
+            return
+        }
+        uri_idx := doc.obj_get(src, td, "uri") or {
+            self.send_result(id_raw, "null")
+            return
+        }
+        uri := doc.node_string_bytes(src, uri_idx) or {
+            self.send_result(id_raw, "null")
+            return
+        }
+        pos_idx := doc.obj_get(src, params_idx, "position") or {
+            self.send_result(id_raw, "null")
+            return
+        }
+        pos_line := switch doc.obj_get(src, pos_idx, "line") {
+            case Some(i): doc.node_int(src, i) or -1
+            case None: -1
+        }
+        pos_char := switch doc.obj_get(src, pos_idx, "character") {
+            case Some(i): doc.node_int(src, i) or -1
+            case None: -1
+        }
+        if pos_line < 0 || pos_char < 0 {
+            self.send_result(id_raw, "null")
+            return
+        }
+        idx := self.find_doc(uri) or {
+            self.send_result(id_raw, "null")
+            return
+        }
+        cursor_off := line_utf16_to_byte_offset(self.docs[idx].text, pos_line, pos_char)
+        tokens := scan_tokens(self.docs[idx].text)
+        tok_idx := find_ident_at_offset(self.docs[idx].text, tokens, cursor_off) or {
+            self.send_result(id_raw, "null")
+            return
+        }
+        t := tokens[tok_idx]
+        line_1 := pos_line + 1
+        col_1 := utf16_char_to_utf8_col(self.docs[idx].text, pos_line, pos_char)
+        def_opt := definition_document(
+            self.denim_bin,
+            self.docs[idx].path,
+            self.docs[idx].text,
+            line_1,
+            col_1,
+        ) or _ {
+            self.send_result(id_raw, "null")
+            return
+        }
+        def_loc := def_opt or {
+            self.send_result(id_raw, "null")
+            return
+        }
+        if !self.path_in_workspace(def_loc.file, self.docs[idx].path) {
+            self.send_result(id_raw, "null")
+            return
+        }
+
+        sp := byte_offset_to_lsp_pos(self.docs[idx].text, t.start)
+        ep := byte_offset_to_lsp_pos(self.docs[idx].text, t.end)
+        mut out := list()
+        buf_push_bytes(mut out, `{"range":{"start":{"line":`)
+        buf_push_int(mut out, sp.line)
+        buf_push_bytes(mut out, `,"character":`)
+        buf_push_int(mut out, sp.character)
+        buf_push_bytes(mut out, `},"end":{"line":`)
+        buf_push_int(mut out, ep.line)
+        buf_push_bytes(mut out, `,"character":`)
+        buf_push_int(mut out, ep.character)
+        buf_push_bytes(mut out, `}},"placeholder":`)
+        json_push_str(mut out, self.docs[idx].text[t.start..t.end])
+        out.push('}')
+        self.send_result(id_raw, out)
+    }
+
+    fn handle_rename(self, doc: JsonDoc, src: []u8, id_raw: []u8, params_idx: int) {
+        td := doc.obj_get(src, params_idx, "textDocument") or {
+            self.send_result(id_raw, "null")
+            return
+        }
+        uri_idx := doc.obj_get(src, td, "uri") or {
+            self.send_result(id_raw, "null")
+            return
+        }
+        uri := doc.node_string_bytes(src, uri_idx) or {
+            self.send_result(id_raw, "null")
+            return
+        }
+        pos_idx := doc.obj_get(src, params_idx, "position") or {
+            self.send_result(id_raw, "null")
+            return
+        }
+        pos_line := switch doc.obj_get(src, pos_idx, "line") {
+            case Some(i): doc.node_int(src, i) or -1
+            case None: -1
+        }
+        pos_char := switch doc.obj_get(src, pos_idx, "character") {
+            case Some(i): doc.node_int(src, i) or -1
+            case None: -1
+        }
+        new_name_idx := doc.obj_get(src, params_idx, "newName") or {
+            self.send_error(id_raw, -32602, "missing newName")
+            return
+        }
+        new_name := doc.node_string_bytes(src, new_name_idx) or {
+            self.send_error(id_raw, -32602, "invalid newName")
+            return
+        }
+        if !is_valid_denim_ident(new_name) {
+            self.send_error(id_raw, -32602, "newName is not a valid Denim identifier")
+            return
+        }
+        if pos_line < 0 || pos_char < 0 {
+            self.send_result(id_raw, "null")
+            return
+        }
+        idx := self.find_doc(uri) or {
+            self.send_result(id_raw, "null")
+            return
+        }
+
+        // Refuse renaming symbols defined outside the workspace (e.g. stdlib).
+        line_1 := pos_line + 1
+        col_1 := utf16_char_to_utf8_col(self.docs[idx].text, pos_line, pos_char)
+        def_opt := definition_document(
+            self.denim_bin,
+            self.docs[idx].path,
+            self.docs[idx].text,
+            line_1,
+            col_1,
+        ) or _ {
+            self.send_result(id_raw, "null")
+            return
+        }
+        def_loc := def_opt or {
+            self.send_result(id_raw, "null")
+            return
+        }
+        if !self.path_in_workspace(def_loc.file, self.docs[idx].path) {
+            self.send_error(id_raw, -32602, "cannot rename external/stdlib symbol")
+            return
+        }
+
+        refs := self.find_semantic_references(idx, pos_line, pos_char, true)
+        if refs.len == 0 {
+            self.send_result(id_raw, "null")
+            return
+        }
+
+        // Group edits by unique URI.
+        mut uris := list()
+        for i in 0..refs.len {
+            mut seen := false
+            for u in 0..uris.len {
+                if bytes_eq(uris[u], refs[i].uri) {
+                    seen = true
+                    break
+                }
+            }
+            if !seen {
+                uris.push(bytes_clone(refs[i].uri))
+            }
+        }
+
+        mut out := list()
+        buf_push_bytes(mut out, `{"changes":{`)
+        for u in 0..uris.len {
+            if u > 0 {
+                out.push(',')
+            }
+            json_push_str(mut out, uris[u])
+            buf_push_bytes(mut out, `:[`)
+            mut emitted := 0
+            for i in 0..refs.len {
+                if bytes_eq(refs[i].uri, uris[u]) {
+                    if emitted > 0 {
+                        out.push(',')
+                    }
+                    emitted += 1
+                    r := refs[i]
+                    buf_push_bytes(mut out, `{"range":{"start":{"line":`)
+                    buf_push_int(mut out, r.start_line)
+                    buf_push_bytes(mut out, `,"character":`)
+                    buf_push_int(mut out, r.start_char)
+                    buf_push_bytes(mut out, `},"end":{"line":`)
+                    buf_push_int(mut out, r.end_line)
+                    buf_push_bytes(mut out, `,"character":`)
+                    buf_push_int(mut out, r.end_char)
+                    buf_push_bytes(mut out, `}},"newText":`)
+                    json_push_str(mut out, new_name)
+                    out.push('}')
+                }
+            }
+            out.push(']')
+        }
+        buf_push_bytes(mut out, `}}`)
+        self.send_result(id_raw, out)
+    }
+
     fn dispatch(mut self, src: []u8) -> DispatchAction {
         doc := json_parse(src) or _ {
             self.send_error("null", -32700, "parse error")
@@ -997,12 +2141,39 @@ impl Server {
                             }
                         }
                     }
+                    if wf_idx := doc.obj_get(src, p_idx, "workspaceFolders") {
+                        if doc.nodes[wf_idx].kind == .Array {
+                            mut cur := doc.nodes[wf_idx].first_child
+                            for cur >= 0 && cur < doc.nodes.len {
+                                next := doc.nodes[cur].next_sibling
+                                if doc.nodes[cur].kind == .Object {
+                                    if u_idx := doc.obj_get(src, cur, "uri") {
+                                        if u := doc.node_string_bytes(src, u_idx) {
+                                            if rp := uri_to_path(u) {
+                                                self.workspace_roots.push(own rp)
+                                            }
+                                        }
+                                    }
+                                }
+                                cur = next
+                            }
+                        }
+                    }
+                    if self.workspace_roots.len == 0 {
+                        if ru_idx := doc.obj_get(src, p_idx, "rootUri") {
+                            if ru := doc.node_string_bytes(src, ru_idx) {
+                                if rp := uri_to_path(ru) {
+                                    self.workspace_roots.push(own rp)
+                                }
+                            }
+                        }
+                    }
                 }
                 self.initialized = true
                 if id_i := id_opt {
                     self.send_result(
                         doc.node_json_token(src, id_i),
-                        `{"capabilities":{"textDocumentSync":{"openClose":true,"change":1},"documentFormattingProvider":true,"documentSymbolProvider":true,"codeActionProvider":{"codeActionKinds":["quickfix"]},"hoverProvider":true,"definitionProvider":true,"completionProvider":{"triggerCharacters":["."]}},"serverInfo":{"name":"denim-lsp","version":"0.2.0"}}`,
+                        `{"capabilities":{"textDocumentSync":{"openClose":true,"change":2,"save":{"includeText":false}},"documentFormattingProvider":true,"documentSymbolProvider":true,"codeActionProvider":{"codeActionKinds":["quickfix"]},"hoverProvider":true,"definitionProvider":true,"typeDefinitionProvider":true,"implementationProvider":true,"referencesProvider":true,"renameProvider":{"prepareProvider":true},"documentHighlightProvider":true,"foldingRangeProvider":true,"selectionRangeProvider":true,"signatureHelpProvider":{"triggerCharacters":["(",","]},"workspaceSymbolProvider":true,"completionProvider":{"triggerCharacters":["."]}},"serverInfo":{"name":"denim-lsp","version":"0.3.0"}}`,
                     )
                 }
                 return .Continue
@@ -1050,6 +2221,15 @@ impl Server {
             if p_idx := doc.obj_get(src, 0, "params") {
                 self.handle_did_close(doc, src, p_idx)
             }
+            return .Continue
+        }
+
+        if doc.node_string_eq(src, method_idx, "textDocument/didSave") || doc.node_string_eq(src, method_idx, "workspace/didChangeWatchedFiles") {
+            self.handle_did_save()
+            return .Continue
+        }
+
+        if doc.node_string_eq(src, method_idx, "$/cancelRequest") {
             return .Continue
         }
 
@@ -1114,6 +2294,116 @@ impl Server {
                 switch doc.obj_get(src, 0, "params") {
                     case Some(p_idx): self.handle_definition(doc, src, id_raw, p_idx)
                     case None: self.send_result(id_raw, "null")
+                }
+            }
+            return .Continue
+        }
+
+        if doc.node_string_eq(src, method_idx, "textDocument/typeDefinition") {
+            if id_i := id_opt {
+                id_raw := doc.node_json_token(src, id_i)
+                switch doc.obj_get(src, 0, "params") {
+                    case Some(p_idx): self.handle_type_definition(doc, src, id_raw, p_idx)
+                    case None: self.send_result(id_raw, "null")
+                }
+            }
+            return .Continue
+        }
+
+        if doc.node_string_eq(src, method_idx, "textDocument/implementation") {
+            if id_i := id_opt {
+                id_raw := doc.node_json_token(src, id_i)
+                switch doc.obj_get(src, 0, "params") {
+                    case Some(p_idx): self.handle_implementation(doc, src, id_raw, p_idx)
+                    case None: self.send_result(id_raw, "[]")
+                }
+            }
+            return .Continue
+        }
+
+        if doc.node_string_eq(src, method_idx, "textDocument/references") {
+            if id_i := id_opt {
+                id_raw := doc.node_json_token(src, id_i)
+                switch doc.obj_get(src, 0, "params") {
+                    case Some(p_idx): self.handle_references(doc, src, id_raw, p_idx)
+                    case None: self.send_result(id_raw, "[]")
+                }
+            }
+            return .Continue
+        }
+
+        if doc.node_string_eq(src, method_idx, "textDocument/prepareRename") {
+            if id_i := id_opt {
+                id_raw := doc.node_json_token(src, id_i)
+                switch doc.obj_get(src, 0, "params") {
+                    case Some(p_idx): self.handle_prepare_rename(doc, src, id_raw, p_idx)
+                    case None: self.send_result(id_raw, "null")
+                }
+            }
+            return .Continue
+        }
+
+        if doc.node_string_eq(src, method_idx, "textDocument/rename") {
+            if id_i := id_opt {
+                id_raw := doc.node_json_token(src, id_i)
+                switch doc.obj_get(src, 0, "params") {
+                    case Some(p_idx): self.handle_rename(doc, src, id_raw, p_idx)
+                    case None: self.send_result(id_raw, "null")
+                }
+            }
+            return .Continue
+        }
+
+        if doc.node_string_eq(src, method_idx, "textDocument/documentHighlight") {
+            if id_i := id_opt {
+                id_raw := doc.node_json_token(src, id_i)
+                switch doc.obj_get(src, 0, "params") {
+                    case Some(p_idx): self.handle_document_highlight(doc, src, id_raw, p_idx)
+                    case None: self.send_result(id_raw, "[]")
+                }
+            }
+            return .Continue
+        }
+
+        if doc.node_string_eq(src, method_idx, "textDocument/foldingRange") {
+            if id_i := id_opt {
+                id_raw := doc.node_json_token(src, id_i)
+                switch doc.obj_get(src, 0, "params") {
+                    case Some(p_idx): self.handle_folding_range(doc, src, id_raw, p_idx)
+                    case None: self.send_result(id_raw, "[]")
+                }
+            }
+            return .Continue
+        }
+
+        if doc.node_string_eq(src, method_idx, "textDocument/selectionRange") {
+            if id_i := id_opt {
+                id_raw := doc.node_json_token(src, id_i)
+                switch doc.obj_get(src, 0, "params") {
+                    case Some(p_idx): self.handle_selection_range(doc, src, id_raw, p_idx)
+                    case None: self.send_result(id_raw, "[]")
+                }
+            }
+            return .Continue
+        }
+
+        if doc.node_string_eq(src, method_idx, "textDocument/signatureHelp") {
+            if id_i := id_opt {
+                id_raw := doc.node_json_token(src, id_i)
+                switch doc.obj_get(src, 0, "params") {
+                    case Some(p_idx): self.handle_signature_help(doc, src, id_raw, p_idx)
+                    case None: self.send_result(id_raw, "null")
+                }
+            }
+            return .Continue
+        }
+
+        if doc.node_string_eq(src, method_idx, "workspace/symbol") {
+            if id_i := id_opt {
+                id_raw := doc.node_json_token(src, id_i)
+                switch doc.obj_get(src, 0, "params") {
+                    case Some(p_idx): self.handle_workspace_symbol(doc, src, id_raw, p_idx)
+                    case None: self.send_result(id_raw, "[]")
                 }
             }
             return .Continue

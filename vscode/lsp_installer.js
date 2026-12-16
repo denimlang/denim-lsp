@@ -68,6 +68,17 @@ function findLocalLspBin(
   }
 
   const exeSuffix = platform === "win32" ? ".exe" : "";
+  const releaseSibling = path.resolve(
+    realExtDir,
+    "..",
+    "lsp",
+    "out",
+    "release",
+    `denim_lsp${exeSuffix}`
+  );
+  if (isExecutable(releaseSibling, platform)) {
+    return { path: releaseSibling, source: "sibling" };
+  }
   const sibling = path.resolve(realExtDir, "..", "lsp", "out", `denim_lsp${exeSuffix}`);
   if (isExecutable(sibling, platform)) {
     return { path: sibling, source: "sibling" };

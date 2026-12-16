@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.2
+
+- **Inlay Hints (`textDocument/inlayHint`):** Subtle inferred `: Type` hints on non-obvious `:=` bindings (cached per edit) and unobtrusive `runtime: <kind>` hints with full solver fact tooltips on unproved checks (`denim.inlayHints.types` and `denim.inlayHints.runtimeChecks`).
+- **Inline `▶ Run` & `▶ Test` CodeLenses (`textDocument/codeLens`):** Clickable Run/Test buttons above `fn main` and `test "..."` blocks launching directly in the integrated Denim terminal (`denim.codeLens.enabled`).
+- **Dark 2026 & bracket colorization polish:** Fixed `const` / `ALL_CAPS` constants clashing with pale-blue strings in Dark 2026 and added `unbalancedBracketScopes` so brackets inside raw backtick strings and comments no longer get yellow bracket highlights.
+- **Typing ergonomics:** Added `onEnterRules` in `language-configuration.json` for automatic `/// ` doc-comment and `/* ... */` continuation plus improved `case`/`default` indentation.
+
 ## 0.3.1
 
 - Overhauled TextMate syntax highlighting ([`denim.tmLanguage.json`](syntaxes/denim.tmLanguage.json)) for vivid, theme-native coloring of function/method calls, parameter lists, properties, enum variants, `use` namespaces, `ALL_CAPS` constants, `///` doc comments, and `{...}` string interpolations.

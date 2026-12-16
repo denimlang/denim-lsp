@@ -11,6 +11,12 @@
 
 use std.io
 
+struct CachedTypeHint {
+    line: int
+    col_utf16: int
+    label: [..]u8
+}
+
 struct OpenDoc {
     uri: [..]u8
     path: [..]u8
@@ -21,6 +27,7 @@ struct OpenDoc {
     fixes: [..]LspFix
     symbols: [..]LspSymbol
     checks: [..]LspCheck
+    type_hints: [..]CachedTypeHint
 }
 
 enum DispatchAction {
@@ -285,6 +292,7 @@ impl Server {
                 self.docs[idx].fixes.clear()
                 self.docs[idx].symbols.clear()
                 self.docs[idx].checks.clear()
+                self.docs[idx].type_hints.clear()
             case None:
                 doc := OpenDoc{
                     uri: own uri,
@@ -296,6 +304,7 @@ impl Server {
                     fixes: list(),
                     symbols: list(),
                     checks: list(),
+                    type_hints: list(),
                 }
                 self.docs.push(own doc)
         }
@@ -2131,6 +2140,193 @@ impl Server {
         self.send_result(id_raw, out)
     }
 
+    fn lookup_cached_type_hint(self, doc_idx: int, line: int, col_utf16: int) -> Option[int] {
+        for i in 0..self.docs[doc_idx].type_hints.len {
+            h := self.docs[doc_idx].type_hints[i]
+            if h.line == line && h.col_utf16 == col_utf16 {
+                return i
+            }
+        }
+        return None
+    }
+
+    fn handle_inlay_hint(mut self, doc: JsonDoc, src: []u8, id_raw: []u8, params_idx: int) {
+        td := doc.obj_get(src, params_idx, "textDocument") or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        uri_idx := doc.obj_get(src, td, "uri") or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        uri := doc.node_string_bytes(src, uri_idx) or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        idx := self.ensure_doc_checked(uri) or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+
+        mut start_line := 0
+        mut end_line := 1000000
+        if r_idx := doc.obj_get(src, params_idx, "range") {
+            if s_idx := doc.obj_get(src, r_idx, "start") {
+                if sl_i := doc.obj_get(src, s_idx, "line") {
+                    start_line = doc.node_int(src, sl_i) or 0
+                }
+            }
+            if e_idx := doc.obj_get(src, r_idx, "end") {
+                if el_i := doc.obj_get(src, e_idx, "line") {
+                    end_line = doc.node_int(src, el_i) or 1000000
+                }
+            }
+        }
+
+        mut out := list()
+        out.push('[')
+        mut emitted := 0
+
+        // 1. Inferred type hints on non-obvious `:=` bindings (cached per doc edit).
+        sites := scan_binding_sites(self.docs[idx].text, start_line, end_line, 12)
+        for i in 0..sites.len {
+            s := sites[i]
+            mut label := list()
+            switch self.lookup_cached_type_hint(idx, s.line, s.col_utf16) {
+                case Some(ci):
+                    label = bytes_clone(self.docs[idx].type_hints[ci].label)
+                case None:
+                    switch hover_document(self.denim_bin, self.docs[idx].path, self.docs[idx].text, s.line_1, s.col_1) {
+                        case Ok(Some(info)):
+                            if ty := extract_inlay_type_from_hover(info.code) {
+                                label = bytes_clone(ty)
+                                cached := CachedTypeHint{
+                                    line: s.line,
+                                    col_utf16: s.col_utf16,
+                                    label: own ty,
+                                }
+                                self.docs[idx].type_hints.push(own cached)
+                            } else {
+                                cached := CachedTypeHint{
+                                    line: s.line,
+                                    col_utf16: s.col_utf16,
+                                    label: list(),
+                                }
+                                self.docs[idx].type_hints.push(own cached)
+                            }
+                        case Ok(None):
+                            cached := CachedTypeHint{
+                                line: s.line,
+                                col_utf16: s.col_utf16,
+                                label: list(),
+                            }
+                            self.docs[idx].type_hints.push(own cached)
+                        case Err(_):
+                    }
+            }
+            if label.len > 0 {
+                if emitted > 0 {
+                    out.push(',')
+                }
+                emitted += 1
+                buf_push_bytes(mut out, `{"position":{"line":`)
+                buf_push_int(mut out, s.line)
+                buf_push_bytes(mut out, `,"character":`)
+                buf_push_int(mut out, s.col_utf16)
+                buf_push_bytes(mut out, `},"label":`)
+                json_push_str(mut out, label)
+                buf_push_bytes(mut out, `,"kind":1,"paddingLeft":false,"paddingRight":false,"data":"type"}`)
+            }
+        }
+
+        // 2. Subtle inline hints for unproved runtime checks (from already-cached checks).
+        mut last_chk_line := -1
+        for i in 0..self.docs[idx].checks.len {
+            chk := self.docs[idx].checks[i]
+            if chk.proved || chk.line < start_line || chk.line > end_line {
+                continue
+            }
+            if chk.line == last_chk_line {
+                continue
+            }
+            last_chk_line = chk.line
+            line_end_char := line_utf16_len(self.docs[idx].text, chk.line + 1)
+            mut lbl := list()
+            buf_push_bytes(mut lbl, "runtime")
+            if chk.kind.len > 0 {
+                buf_push_bytes(mut lbl, ": ")
+                buf_push_bytes(mut lbl, chk.kind)
+            }
+            mut tip := list()
+            append_check_hover(mut tip, chk)
+            if emitted > 0 {
+                out.push(',')
+            }
+            emitted += 1
+            buf_push_bytes(mut out, `{"position":{"line":`)
+            buf_push_int(mut out, chk.line)
+            buf_push_bytes(mut out, `,"character":`)
+            buf_push_int(mut out, line_end_char)
+            buf_push_bytes(mut out, `},"label":`)
+            json_push_str(mut out, lbl)
+            buf_push_bytes(mut out, `,"kind":2,"paddingLeft":true,"tooltip":{"kind":"markdown","value":`)
+            json_push_str(mut out, tip)
+            buf_push_bytes(mut out, `},"data":"check"}`)
+        }
+
+        out.push(']')
+        self.send_result(id_raw, out)
+    }
+
+    fn handle_code_lens(self, doc: JsonDoc, src: []u8, id_raw: []u8, params_idx: int) {
+        td := doc.obj_get(src, params_idx, "textDocument") or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        uri_idx := doc.obj_get(src, td, "uri") or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        uri := doc.node_string_bytes(src, uri_idx) or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        idx := self.find_doc(uri) or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        lenses := scan_code_lenses(self.docs[idx].text)
+        mut out := list()
+        out.push('[')
+        for i in 0..lenses.len {
+            if i > 0 {
+                out.push(',')
+            }
+            l := lenses[i]
+            buf_push_bytes(mut out, `{"range":{"start":{"line":`)
+            buf_push_int(mut out, l.line)
+            buf_push_bytes(mut out, `,"character":`)
+            buf_push_int(mut out, l.start_char)
+            buf_push_bytes(mut out, `},"end":{"line":`)
+            buf_push_int(mut out, l.line)
+            buf_push_bytes(mut out, `,"character":`)
+            buf_push_int(mut out, l.end_char)
+            if l.is_test {
+                buf_push_bytes(mut out, `}},"command":{"title":"▶ Test","command":"denim.runTest","arguments":[`)
+                json_push_str(mut out, self.docs[idx].path)
+                out.push(',')
+                json_push_str(mut out, l.name)
+                buf_push_bytes(mut out, `]}}`)
+            } else {
+                buf_push_bytes(mut out, `}},"command":{"title":"▶ Run","command":"denim.runFile","arguments":[`)
+                json_push_str(mut out, self.docs[idx].path)
+                buf_push_bytes(mut out, `]}}`)
+            }
+        }
+        out.push(']')
+        self.send_result(id_raw, out)
+    }
+
     fn dispatch(mut self, src: []u8) -> DispatchAction {
         doc := json_parse(src) or _ {
             self.send_error("null", -32700, "parse error")
@@ -2203,7 +2399,7 @@ impl Server {
                 if id_i := id_opt {
                     self.send_result(
                         doc.node_json_token(src, id_i),
-                        `{"capabilities":{"textDocumentSync":{"openClose":true,"change":2,"save":{"includeText":false}},"documentFormattingProvider":true,"documentSymbolProvider":true,"codeActionProvider":{"codeActionKinds":["quickfix"]},"hoverProvider":true,"definitionProvider":true,"typeDefinitionProvider":true,"implementationProvider":true,"referencesProvider":true,"renameProvider":{"prepareProvider":true},"documentHighlightProvider":true,"foldingRangeProvider":true,"selectionRangeProvider":true,"signatureHelpProvider":{"triggerCharacters":["(",","]},"workspaceSymbolProvider":true,"semanticTokensProvider":{"legend":{"tokenTypes":["namespace","type","struct","enum","interface","enumMember","function","method","property","parameter","variable"],"tokenModifiers":["declaration","readonly","modification","defaultLibrary","static"]},"full":true},"completionProvider":{"triggerCharacters":["."]}},"serverInfo":{"name":"denim-lsp","version":"0.3.1"}}`,
+                        `{"capabilities":{"textDocumentSync":{"openClose":true,"change":2,"save":{"includeText":false}},"documentFormattingProvider":true,"documentSymbolProvider":true,"codeActionProvider":{"codeActionKinds":["quickfix"]},"hoverProvider":true,"definitionProvider":true,"typeDefinitionProvider":true,"implementationProvider":true,"referencesProvider":true,"renameProvider":{"prepareProvider":true},"documentHighlightProvider":true,"foldingRangeProvider":true,"selectionRangeProvider":true,"signatureHelpProvider":{"triggerCharacters":["(",","]},"workspaceSymbolProvider":true,"inlayHintProvider":true,"codeLensProvider":{"resolveProvider":false},"semanticTokensProvider":{"legend":{"tokenTypes":["namespace","type","struct","enum","interface","enumMember","function","method","property","parameter","variable"],"tokenModifiers":["declaration","readonly","modification","defaultLibrary","static"]},"full":true},"completionProvider":{"triggerCharacters":["."]}},"serverInfo":{"name":"denim-lsp","version":"0.3.2"}}`,
                     )
                 }
                 return .Continue
@@ -2445,6 +2641,28 @@ impl Server {
                 switch doc.obj_get(src, 0, "params") {
                     case Some(p_idx): self.handle_semantic_tokens_full(doc, src, id_raw, p_idx)
                     case None: self.send_result(id_raw, `{"data":[]}`)
+                }
+            }
+            return .Continue
+        }
+
+        if doc.node_string_eq(src, method_idx, "textDocument/inlayHint") {
+            if id_i := id_opt {
+                id_raw := doc.node_json_token(src, id_i)
+                switch doc.obj_get(src, 0, "params") {
+                    case Some(p_idx): self.handle_inlay_hint(doc, src, id_raw, p_idx)
+                    case None: self.send_result(id_raw, "[]")
+                }
+            }
+            return .Continue
+        }
+
+        if doc.node_string_eq(src, method_idx, "textDocument/codeLens") {
+            if id_i := id_opt {
+                id_raw := doc.node_json_token(src, id_i)
+                switch doc.obj_get(src, 0, "params") {
+                    case Some(p_idx): self.handle_code_lens(doc, src, id_raw, p_idx)
+                    case None: self.send_result(id_raw, "[]")
                 }
             }
             return .Continue

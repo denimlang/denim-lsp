@@ -936,6 +936,139 @@ const workspaceSymbolProvider = vscode.languages.registerWorkspaceSymbolProvider
     SEMANTIC_TOKEN_LEGEND
   );
 
+  const inlayHintEmitter = new vscode.EventEmitter();
+  const inlayHintsProvider = vscode.languages.registerInlayHintsProvider(LANG_ID, {
+    onDidChangeInlayHints: inlayHintEmitter.event,
+    async provideInlayHints(doc, range, token) {
+      if (!activeClient || !activeClient.ready || !isDenimFile(doc)) return [];
+      const cfg = vscode.workspace.getConfiguration(SETTING_SECTION);
+      const showTypes = cfg.get("inlayHints.types", true);
+      const showChecks = cfg.get("inlayHints.runtimeChecks", true);
+      if (!showTypes && !showChecks) return [];
+      try {
+        const res = await activeClient.request(
+          "textDocument/inlayHint",
+          {
+            textDocument: { uri: doc.uri.toString() },
+            range: {
+              start: { line: range.start.line, character: range.start.character },
+              end: { line: range.end.line, character: range.end.character },
+            },
+          },
+          20000,
+          token
+        );
+        if (!Array.isArray(res)) return [];
+        return res
+          .filter((h) => {
+            if (!h || !h.position || !h.label) return false;
+            if (h.data === "type" && !showTypes) return false;
+            if (h.data === "check" && !showChecks) return false;
+            return true;
+          })
+          .map((h) => {
+            const pos = new vscode.Position(h.position.line, h.position.character);
+            const kind =
+              h.kind === 1
+                ? vscode.InlayHintKind.Type
+                : h.kind === 2
+                ? vscode.InlayHintKind.Parameter
+                : undefined;
+            const hint = new vscode.InlayHint(pos, h.label, kind);
+            hint.paddingLeft = Boolean(h.paddingLeft);
+            hint.paddingRight = Boolean(h.paddingRight);
+            if (h.tooltip) {
+              const tipVal =
+                typeof h.tooltip === "string" ? h.tooltip : h.tooltip.value || "";
+              if (tipVal) {
+                hint.tooltip = new vscode.MarkdownString(tipVal);
+              }
+            }
+            return hint;
+          });
+      } catch (err) {
+        if (activeClient && activeClient.ready) {
+          output.appendLine(`[denim-lsp] inlayHint failed: ${err.message}`);
+        }
+        return [];
+      }
+    },
+  });
+
+  const codeLensEmitter = new vscode.EventEmitter();
+  const codeLensProvider = vscode.languages.registerCodeLensProvider(LANG_ID, {
+    onDidChangeCodeLenses: codeLensEmitter.event,
+    async provideCodeLenses(doc, token) {
+      if (!activeClient || !activeClient.ready || !isDenimFile(doc)) return [];
+      const cfg = vscode.workspace.getConfiguration(SETTING_SECTION);
+      if (!cfg.get("codeLens.enabled", true)) return [];
+      try {
+        const res = await activeClient.request(
+          "textDocument/codeLens",
+          {
+            textDocument: { uri: doc.uri.toString() },
+          },
+          10000,
+          token
+        );
+        if (!Array.isArray(res)) return [];
+        return res
+          .filter((l) => l && l.range && l.command)
+          .map(
+            (l) =>
+              new vscode.CodeLens(toRange(l.range), {
+                title: l.command.title || "Run",
+                command: l.command.command,
+                arguments: l.command.arguments || [],
+              })
+          );
+      } catch (err) {
+        if (activeClient && activeClient.ready) {
+          output.appendLine(`[denim-lsp] codeLens failed: ${err.message}`);
+        }
+        return [];
+      }
+    },
+  });
+
+  function runInDenimTerminal(args) {
+    const { denimBin } = getSettings();
+    const quoteArg = (a) => `'${String(a).replace(/'/g, "'\\''")}'`;
+    const cmdLine = [quoteArg(denimBin), ...args.map(quoteArg)].join(" ");
+    let term = vscode.window.terminals.find((t) => t.name === "Denim");
+    if (!term) {
+      term = vscode.window.createTerminal("Denim");
+    }
+    term.show(true);
+    term.sendText(cmdLine, true);
+  }
+
+  const runFileCmd = vscode.commands.registerCommand(
+    `${SETTING_SECTION}.runFile`,
+    (filePath) => {
+      const target =
+        filePath ||
+        (vscode.window.activeTextEditor &&
+          vscode.window.activeTextEditor.document.uri.fsPath);
+      if (target) {
+        runInDenimTerminal(["run", target]);
+      }
+    }
+  );
+
+  const runTestCmd = vscode.commands.registerCommand(
+    `${SETTING_SECTION}.runTest`,
+    (filePath) => {
+      const target =
+        filePath ||
+        (vscode.window.activeTextEditor &&
+          vscode.window.activeTextEditor.document.uri.fsPath);
+      if (target) {
+        runInDenimTerminal(["test", target]);
+      }
+    }
+  );
+
   const watcher = vscode.workspace.createFileSystemWatcher("**/*.{den,toml}");
   const notifyWatchedChange = (uri, type) => {
     if (!activeClient || !activeClient.ready) return;
@@ -951,6 +1084,10 @@ const workspaceSymbolProvider = vscode.languages.registerWorkspaceSymbolProvider
     collection,
     output,
     downloadCmd,
+    runFileCmd,
+    runTestCmd,
+    inlayHintEmitter,
+    codeLensEmitter,
     watcher,
     formattingProvider,
     symbolProvider,
@@ -965,6 +1102,8 @@ const workspaceSymbolProvider = vscode.languages.registerWorkspaceSymbolProvider
     signatureHelpProvider,
     workspaceSymbolProvider,
     semanticTokensProvider,
+    inlayHintsProvider,
+    codeLensProvider,
     codeActionProvider,
     hoverProvider,
     completionProvider,
@@ -973,6 +1112,14 @@ const workspaceSymbolProvider = vscode.languages.registerWorkspaceSymbolProvider
     vscode.workspace.onDidSaveTextDocument(sendDidSave),
     vscode.workspace.onDidCloseTextDocument(sendDidClose),
     vscode.workspace.onDidChangeConfiguration((e) => {
+      if (
+        e.affectsConfiguration(`${SETTING_SECTION}.inlayHints`)
+      ) {
+        inlayHintEmitter.fire();
+      }
+      if (e.affectsConfiguration(`${SETTING_SECTION}.codeLens`)) {
+        codeLensEmitter.fire();
+      }
       if (
         e.affectsConfiguration(`${SETTING_SECTION}.path`) ||
         e.affectsConfiguration(`${SETTING_SECTION}.lspPath`) ||

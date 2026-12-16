@@ -2273,7 +2273,7 @@ def test_phase0_and_phase1(lsp_bin: Path, tmp_dir: Path) -> None:
         )
         init_res = read_frame(proc.stdout)
         assert init_res["id"] == 1
-        assert init_res["result"]["serverInfo"]["version"] == "0.3.1"
+        assert init_res["result"]["serverInfo"]["version"] == "0.3.2"
         send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
 
         # 1. didOpen with version -> publishDiagnostics includes version.
@@ -2601,6 +2601,37 @@ def test_phase0_and_phase1(lsp_bin: Path, tmp_dir: Path) -> None:
         # Line 29: `c` is mutable variable (10, mod & 4), `add` is method (7)
         assert any(l == 29 and tt == 10 and (tm & 4) for (l, c, ln, tt, tm) in decoded), f"missing mut var token"
         assert any(l == 29 and tt == 7 for (l, c, ln, tt, tm) in decoded), f"missing method call token"
+
+        # 15. inlayHint -> inferred `: int` on `r1 := helper(...)` & `r2 := c.add(...)` (and skips obvious `c := Counter{...}`).
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": 26,
+                "method": "textDocument/inlayHint",
+                "params": {
+                    "textDocument": {"uri": src_uri},
+                    "range": {"start": {"line": 25, "character": 0}, "end": {"line": 33, "character": 0}},
+                },
+            }
+        )
+        hints = read_frame(proc.stdout)["result"]
+        type_hints = [h for h in hints if h.get("data") == "type"]
+        assert any(h["position"]["line"] == 28 and h["label"] == ": int" for h in type_hints), f"expected `: int` hint on r1: {hints}"
+        assert any(h["position"]["line"] == 29 and h["label"] == ": int" for h in type_hints), f"expected `: int` hint on r2: {hints}"
+        assert not any(h["position"]["line"] == 26 for h in type_hints), f"should skip obvious struct constructor on c: {hints}"
+
+        # 16. codeLens -> `▶ Run` on `fn main()`.
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": 27,
+                "method": "textDocument/codeLens",
+                "params": {"textDocument": {"uri": src_uri}},
+            }
+        )
+        lenses = read_frame(proc.stdout)["result"]
+        assert len(lenses) == 1 and lenses[0]["range"]["start"]["line"] == 25, f"bad codeLens: {lenses}"
+        assert lenses[0]["command"]["command"] == "denim.runFile"
 
         # Clean shutdown
         send({"jsonrpc": "2.0", "id": 99, "method": "shutdown", "params": None})

@@ -78,17 +78,13 @@ Make Denim code self-documenting at a glance without hovering:
 - [x] **Semantic Highlighting (`textDocument/semanticTokens/full`):**
   - Implemented in `denim-lsp` + `vscode/extension.js` for namespaces, types, structs, enums, concepts (`interface`), enum members, functions, methods, properties, parameters, and variables with `declaration`, `readonly`, `modification` (`mut`), `defaultLibrary`, and `static` modifiers.
   - [ ] Add `textDocument/semanticTokens/full/delta` and `textDocument/semanticTokens/range` once backed by the incremental CST engine.
-- [ ] **Inlay Hints (`textDocument/inlayHint`):**
-  - Inferred types on `:=` bindings (e.g., `x: [..]u8 := list()`).
-  - Parameter name hints at call sites (skipping obvious matches).
-  - Chained method-call intermediate return types.
-  - Implicit borrow / `own` move hints where helpful.
-  - **Denim-exclusive Prover Inlay Hints (toggleable):** Subtle inline badges on checked expressions (`✓ proved` vs `⚠ runtime`) so developers see proof coverage while coding.
-  - Interactive inlay hints with `location` so Cmd-clicking an inferred type jumps straight to its definition.
-- [ ] **Code Lenses (`textDocument/codeLens`):**
-  - `▶ Run` / `Debug` above `fn main()`.
-  - `▶ Run Test` above unit tests (`denim test`).
-  - `N references` / `N implementations` above types and concepts (opt-in setting).
+- [x] **Inlay Hints (`textDocument/inlayHint`):**
+  - Inferred `: Type` hints on non-obvious `:=` bindings (cached per document edit, skipping obvious literals/constructors to stay calm and uncluttered).
+  - **Denim-exclusive Prover Inlay Hints:** Subtle `runtime: <kind>` hints on unproved checks with full Markdown solver tooltips (`known` + `missing` facts), independently toggleable via `denim.inlayHints.types` / `denim.inlayHints.runtimeChecks`.
+  - [ ] Parameter name hints at call sites, chained method return types, and clickable `location` links on type hints.
+- [x] **Code Lenses (`textDocument/codeLens`):**
+  - `▶ Run` above `fn main()` and `▶ Test` above `test "..."` blocks (`denim.runFile` / `denim.runTest` in integrated terminal, toggleable via `denim.codeLens.enabled`).
+  - [ ] `N references` / `N implementations` lenses (opt-in once backed by incremental engine).
 - [ ] **Rich Diagnostics:**
   - Stable diagnostic `code` (e.g., `E0104`) + `codeDescription.href` linking to Denim error index docs.
   - Diagnostic `tags`: `Unnecessary` (fade out unused imports, dead code, unreachable arms) and `Deprecated` (strikethrough).

@@ -89,6 +89,21 @@ struct WorkspaceSym {
     end_char: int
 }
 
+struct BindingSite {
+    line: int
+    col_utf16: int
+    line_1: int
+    col_1: int
+}
+
+struct CodeLensItem {
+    line: int
+    start_char: int
+    end_char: int
+    is_test: bool
+    name: [..]u8
+}
+
 fn is_ident_start_byte(b: u8) -> bool {
     return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
 }
@@ -1268,8 +1283,9 @@ fn collect_semantic_tokens(
             tok_type = 1 // type
             tok_mod = 1
         } else if bytes_eq(prev_kw, "const") {
-            tok_type = 10 // variable
-            tok_mod = 1 + 2 + 16 // declaration | readonly | static
+            // Leave `const` names to TextMate `constant.other.caps.denim` so themes
+            // like Dark 2026 preserve distinct contrast against pale-blue strings.
+            tok_type = -1
         } else if in_fn_params && fn_param_paren_depth == 1 && (next_is_colon || bytes_eq(name, "self")) {
             tok_type = 9 // parameter
             tok_mod = 1 + (if prev_is_mut then 4 else 2)
@@ -1308,8 +1324,8 @@ fn collect_semantic_tokens(
         } else if name_in_list(namespaces, name) {
             tok_type = 0 // namespace
         } else if name_in_list(local_consts, name) || is_all_caps_ident(name) {
-            tok_type = 10 // variable
-            tok_mod = 2 + 16 // readonly | static
+            // Leave ALL_CAPS constants to TextMate `constant.other.caps.denim`.
+            tok_type = -1
         } else if name.len > 0 && name[0] >= 'A' && name[0] <= 'Z' {
             if name_in_list(local_structs, name) {
                 tok_type = 2
@@ -1361,6 +1377,179 @@ fn collect_semantic_tokens(
     }
 
     return data
+}
+
+// ---------------------------------------------------------------------------
+// Inlay Hints (`:=` non-obvious bindings) & CodeLens (`fn main`, `test "..."`)
+// ---------------------------------------------------------------------------
+
+fn is_obvious_rhs(text: []u8, tokens: []Token, rhs_idx: int) -> bool {
+    if rhs_idx < 0 || rhs_idx >= tokens.len {
+        return true
+    }
+    rt := tokens[rhs_idx]
+    if rt.kind == .Str {
+        return true
+    }
+    if rt.kind == .Other {
+        // Numeric literal starting with digit (e.g. `0`, `42`, `3.14`).
+        if rt.start < text.len && text[rt.start] >= '0' && text[rt.start] <= '9' {
+            return true
+        }
+        return false
+    }
+    if rt.kind == .Ident {
+        nm := text[rt.start..rt.end]
+        if bytes_eq(nm, "true") || bytes_eq(nm, "false") {
+            return true
+        }
+        // Direct struct literal `Counter{...}` is already self-describing.
+        if nm.len > 0 && nm[0] >= 'A' && nm[0] <= 'Z' {
+            nxt := next_code_token_idx(tokens, rhs_idx)
+            if nxt >= 0 && tokens[nxt].kind == .LBrace {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+fn scan_binding_sites(text: []u8, start_line: int, end_line: int, max_sites: int) -> [..]BindingSite {
+    mut out := list()
+    tokens := scan_tokens(text)
+    for i in 0..tokens.len {
+        if out.len >= max_sites {
+            break
+        }
+        t := tokens[i]
+        if t.line < start_line {
+            continue
+        }
+        if t.line > end_line {
+            break
+        }
+        if t.kind != .ColonEq {
+            continue
+        }
+        lhs := prev_code_token_idx(tokens, i)
+        if lhs < 0 || tokens[lhs].kind != .Ident {
+            continue
+        }
+        lt := tokens[lhs]
+        lname := text[lt.start..lt.end]
+        if bytes_eq(lname, "_") || is_denim_keyword(lname) {
+            continue
+        }
+        rhs := next_code_token_idx(tokens, i)
+        if is_obvious_rhs(text, tokens, rhs) {
+            continue
+        }
+        ep := byte_offset_to_lsp_pos(text, lt.end)
+        lc := byte_offset_to_line_col_1based(text, lt.start)
+        site := BindingSite{
+            line: ep.line,
+            col_utf16: ep.character,
+            line_1: lc.line,
+            col_1: lc.character,
+        }
+        out.push(site)
+    }
+    return out
+}
+
+fn extract_inlay_type_from_hover(code: []u8) -> Option[[..]u8] {
+    // Expect e.g. `mut entries: [..]DirEntry` or `vers: [..]string`.
+    // Reject function/struct/enum definitions.
+    if bytes_starts_with(code, "fn ") || bytes_starts_with(code, "struct ") || bytes_starts_with(code, "enum ") || bytes_starts_with(code, "concept ") {
+        return None
+    }
+    mut colon := -1
+    for i in 0..code.len {
+        if code[i] == ':' {
+            colon = i
+            break
+        }
+        if code[i] == '\n' {
+            return None
+        }
+    }
+    if colon < 0 || colon + 1 >= code.len {
+        return None
+    }
+    mut end := code.len
+    for i in (colon + 1)..code.len {
+        if code[i] == '\n' {
+            end = i
+            break
+        }
+    }
+    ty := trim_trailing_ascii_ws(trim_leading_ascii_ws(code[(colon + 1)..end]))
+    if ty.len == 0 || ty.len > 48 {
+        return None
+    }
+    mut label := list()
+    label.reserve(2 + ty.len)
+    buf_push_bytes(mut label, ": ")
+    buf_push_bytes(mut label, ty)
+    return label
+}
+
+fn scan_code_lenses(text: []u8) -> [..]CodeLensItem {
+    mut out := list()
+    tokens := scan_tokens(text)
+    mut brace_depth := 0
+    for i in 0..tokens.len {
+        t := tokens[i]
+        if t.kind == .LBrace {
+            brace_depth += 1
+            continue
+        }
+        if t.kind == .RBrace {
+            if brace_depth > 0 {
+                brace_depth -= 1
+            }
+            continue
+        }
+        if brace_depth != 0 || t.kind != .Ident {
+            continue
+        }
+        kw := text[t.start..t.end]
+        if bytes_eq(kw, "fn") {
+            nxt := next_code_token_idx(tokens, i)
+            if nxt >= 0 && tokens[nxt].kind == .Ident && bytes_eq(text[tokens[nxt].start..tokens[nxt].end], "main") {
+                sp := byte_offset_to_lsp_pos(text, t.start)
+                ep := byte_offset_to_lsp_pos(text, tokens[nxt].end)
+                item := CodeLensItem{
+                    line: sp.line,
+                    start_char: sp.character,
+                    end_char: ep.character,
+                    is_test: false,
+                    name: bytes_clone("main"),
+                }
+                out.push(own item)
+            }
+        } else if bytes_eq(kw, "test") {
+            nxt := next_code_token_idx(tokens, i)
+            if nxt >= 0 && tokens[nxt].kind == .Str {
+                nt := tokens[nxt]
+                sp := byte_offset_to_lsp_pos(text, t.start)
+                ep := byte_offset_to_lsp_pos(text, nt.end)
+                mut tname := list()
+                if nt.end - nt.start >= 2 {
+                    tname = bytes_clone(text[(nt.start + 1)..(nt.end - 1)])
+                }
+                item := CodeLensItem{
+                    line: sp.line,
+                    start_char: sp.character,
+                    end_char: ep.character,
+                    is_test: true,
+                    name: own tname,
+                }
+                out.push(own item)
+            }
+        }
+    }
+    return out
 }
 
 // ---------------------------------------------------------------------------

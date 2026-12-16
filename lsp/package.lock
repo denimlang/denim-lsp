@@ -3,6 +3,6 @@ toolchain = "denim 0.2.4"
 
 [[package]]
 name = "denim_lsp"
-version = "0.3.1"
-hash = "fnv1a:8a9fb9d9d2d08a55e943621809a432c4"
+version = "0.3.2"
+hash = "fnv1a:d07472e4afb00217ac84f4275575f873"
 caps = ["fs:read", "proc"]

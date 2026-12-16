@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.4
+
+- **Butter-smooth inlay hint scrolling:** Switched to a synchronous 150-line chunk cache with in-flight deduplication in `vscode/extension.js` so scrolling across cached chunks returns synchronously on the same render frame with zero IPC and zero flicker.
+- **Calmer, less verbose hints by default:** Added `denim.inlayHints.types` (`"minimal"` | `"all"` | `"off"`, default `"minimal"`) and `denim.inlayHints.maxLength` (`24`), skipping noisy/obvious bindings (comparisons, simple arithmetic, `if ... then "..."`, `list()`/`map()`/`set()`, overly long types) and toning runtime check hints down to a quiet `· <kind>` with full solver details on hover.
+
 ## 0.3.3
 
 - Fixed inlay hints disappearing when scrolling up and down: removed the 12-binding viewport truncation cap in `denim-lsp`, added client-side per-version range caching, and return `undefined` on cancellation/error so VS Code preserves rendered hints during fast scrolls.

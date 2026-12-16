@@ -2,7 +2,7 @@
   "name": "denim",
   "displayName": "Denim",
   "description": "Syntax highlighting, snippets, file icons, and full Denim language server support (diagnostics, formatting, hover, completion, go-to-definition, type definition, implementations, references, rename, signature help, workspace symbols, folding, highlights) for Denim (.den).",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "publisher": "denimlang",
   "author": "Siddharth Upadhyay",
   "license": "MIT",
@@ -118,14 +118,25 @@
           "description": "Automatically download a matching denim-lsp binary from GitHub Releases when none is found locally."
         },
         "denim.inlayHints.types": {
-          "type": "boolean",
-          "default": true,
-          "description": "Show inferred type inlay hints on `:=` variable bindings."
+          "type": "string",
+          "enum": [
+            "minimal",
+            "all",
+            "off"
+          ],
+          "default": "minimal",
+          "description": "Inferred type inlay hints on `:=` bindings: `minimal` (concise, hides verbose/obvious types), `all`, or `off`."
+        },
+        "denim.inlayHints.maxLength": {
+          "type": "integer",
+          "default": 24,
+          "minimum": 8,
+          "description": "Maximum character length of inferred type inlay hints in `minimal` mode (longer types stay available on hover)."
         },
         "denim.inlayHints.runtimeChecks": {
           "type": "boolean",
           "default": true,
-          "description": "Show subtle inline hints on lines with unproved runtime checks."
+          "description": "Show quiet inline `· <kind>` hints on lines with unproved runtime checks (hover for solver details)."
         },
         "denim.codeLens.enabled": {
           "type": "boolean",

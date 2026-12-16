@@ -937,79 +937,168 @@ const workspaceSymbolProvider = vscode.languages.registerWorkspaceSymbolProvider
     SEMANTIC_TOKEN_LEGEND
   );
 
+  const CHUNK_LINES = 150;
   const inlayHintEmitter = new vscode.EventEmitter();
-  const inlayHintCache = new Map(); // uri -> { version, ranges: Map<string, vscode.InlayHint[]> }
+  // uri -> { version, chunks: Map<number, Array<object>>, inFlight: Map<number, Promise<void>> }
+  const inlayHintCache = new Map();
+
+  function getDocHintState(doc) {
+    const uriStr = doc.uri.toString();
+    let state = inlayHintCache.get(uriStr);
+    if (!state || state.version !== doc.version) {
+      state = { version: doc.version, chunks: new Map(), inFlight: new Map() };
+      inlayHintCache.set(uriStr, state);
+    }
+    return state;
+  }
+
+  function isCalmSkippableBinding(doc, line, label) {
+    if (line < 0 || line >= doc.lineCount) return false;
+    const text = doc.lineAt(line).text;
+    const eqIdx = text.indexOf(":=");
+    if (eqIdx < 0) return false;
+    const rhs = text.slice(eqIdx + 2).trim();
+    // Skip obvious comparisons / boolean expressions (`: bool`) and simple arithmetic.
+    if (label === ": bool" && /(?:==|!=|<=|>=|&&|\|\||^!)/.test(rhs)) {
+      return true;
+    }
+    // Skip obvious `if ... then "..."` string ternaries and `list()`/`map()`/`set()`.
+    if (/^(?:list|try_list|map|set)\s*\(/.test(rhs)) {
+      return true;
+    }
+    if (/^if\b.*\bthen\s*["'`]/.test(rhs)) {
+      return true;
+    }
+    // Skip simple `a + b` / `a - 1` numeric expressions when type is `: int`.
+    if (label === ": int" && /^[A-Za-z0-9_.\s+\-*/%()]+$/.test(rhs) && !/\w\s*\(/.test(rhs)) {
+      return true;
+    }
+    return false;
+  }
+
+  function buildInlayHintsForRange(doc, state, range, mode, showChecks, maxLen) {
+    const startChunk = Math.floor(range.start.line / CHUNK_LINES);
+    const endChunk = Math.floor(range.end.line / CHUNK_LINES);
+    const out = [];
+    for (let c = startChunk; c <= endChunk; c++) {
+      const rawList = state.chunks.get(c);
+      if (!rawList) continue;
+      for (const h of rawList) {
+        if (!h || !h.position || !h.label) continue;
+        const line = h.position.line;
+        if (line < range.start.line || line > range.end.line) continue;
+
+        if (h.data === "type") {
+          if (mode === "off") continue;
+          const rawLabel = String(h.label);
+          if (mode === "minimal") {
+            if (rawLabel.length > maxLen + 2) continue;
+            if (isCalmSkippableBinding(doc, line, rawLabel)) continue;
+          }
+          const pos = new vscode.Position(line, h.position.character);
+          const hint = new vscode.InlayHint(pos, rawLabel, vscode.InlayHintKind.Type);
+          hint.paddingLeft = false;
+          hint.paddingRight = false;
+          out.push(hint);
+        } else if (h.data === "check") {
+          if (!showChecks) continue;
+          const rawLabel = String(h.label);
+          const quietLabel = rawLabel.startsWith("runtime: ")
+            ? `· ${rawLabel.slice("runtime: ".length)}`
+            : rawLabel === "runtime"
+            ? "· runtime"
+            : rawLabel;
+          const pos = new vscode.Position(line, h.position.character);
+          const hint = new vscode.InlayHint(pos, quietLabel, vscode.InlayHintKind.Parameter);
+          hint.paddingLeft = true;
+          hint.paddingRight = false;
+          if (h.tooltip) {
+            const tipVal =
+              typeof h.tooltip === "string" ? h.tooltip : h.tooltip.value || "";
+            if (tipVal) {
+              hint.tooltip = new vscode.MarkdownString(tipVal);
+            }
+          }
+          out.push(hint);
+        }
+      }
+    }
+    return out;
+  }
+
+  function fetchChunk(doc, state, chunkIdx) {
+    if (state.chunks.has(chunkIdx)) return Promise.resolve();
+    const existing = state.inFlight.get(chunkIdx);
+    if (existing) return existing;
+
+    const uriStr = doc.uri.toString();
+    const cStart = chunkIdx * CHUNK_LINES;
+    const cEnd = Math.min(doc.lineCount - 1, cStart + CHUNK_LINES - 1);
+    const p = activeClient
+      .request(
+        "textDocument/inlayHint",
+        {
+          textDocument: { uri: uriStr },
+          range: {
+            start: { line: cStart, character: 0 },
+            end: { line: Math.max(cStart, cEnd), character: 10000 },
+          },
+        },
+        20000
+      )
+      .then((res) => {
+        if (Array.isArray(res)) {
+          state.chunks.set(chunkIdx, res);
+        }
+      })
+      .catch((err) => {
+        if (activeClient && activeClient.ready) {
+          output.appendLine(`[denim-lsp] inlayHint chunk ${chunkIdx} failed: ${err.message}`);
+        }
+      })
+      .finally(() => {
+        state.inFlight.delete(chunkIdx);
+      });
+    state.inFlight.set(chunkIdx, p);
+    return p;
+  }
+
   const inlayHintsProvider = vscode.languages.registerInlayHintsProvider(LANG_ID, {
     onDidChangeInlayHints: inlayHintEmitter.event,
-    async provideInlayHints(doc, range, token) {
+    provideInlayHints(doc, range, token) {
       if (!activeClient || !activeClient.ready || !isDenimFile(doc)) return undefined;
       const cfg = vscode.workspace.getConfiguration(SETTING_SECTION);
-      const showTypes = cfg.get("inlayHints.types", true);
+      const rawTypes = cfg.get("inlayHints.types", "minimal");
+      const mode =
+        rawTypes === false || rawTypes === "off"
+          ? "off"
+          : rawTypes === "all"
+          ? "all"
+          : "minimal";
       const showChecks = cfg.get("inlayHints.runtimeChecks", true);
-      if (!showTypes && !showChecks) return [];
+      const maxLen = cfg.get("inlayHints.maxLength", 24);
+      if (mode === "off" && !showChecks) return [];
 
-      const uriStr = doc.uri.toString();
-      const rangeKey = `${range.start.line}:${range.end.line}:${showTypes}:${showChecks}`;
-      const docCache = inlayHintCache.get(uriStr);
-      if (docCache && docCache.version === doc.version && docCache.ranges.has(rangeKey)) {
-        return docCache.ranges.get(rangeKey);
+      const state = getDocHintState(doc);
+      const startChunk = Math.floor(range.start.line / CHUNK_LINES);
+      const endChunk = Math.floor(range.end.line / CHUNK_LINES);
+
+      const missing = [];
+      for (let c = startChunk; c <= endChunk; c++) {
+        if (!state.chunks.has(c)) {
+          missing.push(c);
+        }
       }
 
-      try {
-        const res = await activeClient.request(
-          "textDocument/inlayHint",
-          {
-            textDocument: { uri: uriStr },
-            range: {
-              start: { line: range.start.line, character: range.start.character },
-              end: { line: range.end.line, character: range.end.character },
-            },
-          },
-          20000,
-          token
-        );
+      // Fast synchronous path: zero Promise overhead, zero scroll flicker.
+      if (missing.length === 0) {
+        return buildInlayHintsForRange(doc, state, range, mode, showChecks, maxLen);
+      }
+
+      return Promise.all(missing.map((c) => fetchChunk(doc, state, c))).then(() => {
         if (token && token.isCancellationRequested) return undefined;
-        if (!Array.isArray(res)) return undefined;
-        const hints = res
-          .filter((h) => {
-            if (!h || !h.position || !h.label) return false;
-            if (h.data === "type" && !showTypes) return false;
-            if (h.data === "check" && !showChecks) return false;
-            return true;
-          })
-          .map((h) => {
-            const pos = new vscode.Position(h.position.line, h.position.character);
-            const kind =
-              h.kind === 1
-                ? vscode.InlayHintKind.Type
-                : h.kind === 2
-                ? vscode.InlayHintKind.Parameter
-                : undefined;
-            const hint = new vscode.InlayHint(pos, h.label, kind);
-            hint.paddingLeft = Boolean(h.paddingLeft);
-            hint.paddingRight = Boolean(h.paddingRight);
-            if (h.tooltip) {
-              const tipVal =
-                typeof h.tooltip === "string" ? h.tooltip : h.tooltip.value || "";
-              if (tipVal) {
-                hint.tooltip = new vscode.MarkdownString(tipVal);
-              }
-            }
-            return hint;
-          });
-        let entry = inlayHintCache.get(uriStr);
-        if (!entry || entry.version !== doc.version) {
-          entry = { version: doc.version, ranges: new Map() };
-          inlayHintCache.set(uriStr, entry);
-        }
-        entry.ranges.set(rangeKey, hints);
-        return hints;
-      } catch (err) {
-        if (activeClient && activeClient.ready) {
-          output.appendLine(`[denim-lsp] inlayHint failed: ${err.message}`);
-        }
-        return undefined;
-      }
+        return buildInlayHintsForRange(doc, state, range, mode, showChecks, maxLen);
+      });
     },
   });
 

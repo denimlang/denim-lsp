@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.10
+
+- **Latest `std.core` & builtin awareness:** Updated `denim-lsp` fallback tables and TextMate grammar with `Pool`, `Handle`, `AddPool`, `Id`, `Ptr`, `MutPtr`, `Map`, `Set`, `MapEntry`, `MapIter`, `SetIter`, `SplitOnce`, `Split`, `Lines`, `Chars`, `AllocError`, `w8`–`w64`, `never`, and `std.core` prelude functions (`hash_int`, `hash_string`, `binary_search`, `lower_bound`, `sort*`).
+
 ## 0.3.9
 
 - **Cleaner `▶ Run` & `▶ Test` terminal commands:** Only shell-quote arguments when needed, invoke `denim` directly when using the default `denim.path`, and shorten file paths to workspace-relative or `~/...` paths (e.g. `denim run src/main.den` instead of `'/Users/.../denim' 'run' '/Users/.../main.den'`).

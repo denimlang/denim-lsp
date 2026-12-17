@@ -2008,6 +2008,209 @@ def test_definition(lsp_bin: Path, tmp_dir: Path) -> None:
             proc.wait()
 
 
+def test_use_import_definition(lsp_bin: Path, tmp_dir: Path) -> None:
+    root = tmp_dir / "usedef"
+
+    # 1. dep_lib: has src/lib.den + src/extra.den -> jumps to src/lib.den.
+    dep_lib = root / "dep_lib"
+    (dep_lib / "src").mkdir(parents=True, exist_ok=True)
+    (dep_lib / "package.toml").write_text('[package]\nname = "dep_lib"\nversion = "0.1.0"\n', encoding="utf-8")
+    (dep_lib / "src" / "lib.den").write_text("pub const A: int = 1\n", encoding="utf-8")
+    (dep_lib / "src" / "extra.den").write_text("pub const B: int = 2\n", encoding="utf-8")
+
+    # 2. dep_named: has src/dep_named.den + src/other.den -> jumps to src/dep_named.den.
+    dep_named = root / "dep_named"
+    (dep_named / "src").mkdir(parents=True, exist_ok=True)
+    (dep_named / "package.toml").write_text('[package]\nname = "dep_named"\nversion = "0.1.0"\n', encoding="utf-8")
+    (dep_named / "src" / "dep_named.den").write_text("pub const N: int = 3\n", encoding="utf-8")
+    (dep_named / "src" / "other.den").write_text("pub const O: int = 4\n", encoding="utf-8")
+
+    # 3. dep_single: has a single src/only.den -> jumps to src/only.den.
+    dep_single = root / "dep_single"
+    (dep_single / "src").mkdir(parents=True, exist_ok=True)
+    (dep_single / "package.toml").write_text('[package]\nname = "dep_single"\nversion = "0.1.0"\n', encoding="utf-8")
+    (dep_single / "src" / "only.den").write_text("pub const S: int = 5\n", encoding="utf-8")
+
+    # 4. elog: multi-file package with no lib.den or elog.den -> jumps to elog/package.toml.
+    dep_elog = root / "app" / "elog"
+    (dep_elog / "src").mkdir(parents=True, exist_ok=True)
+    (dep_elog / "package.toml").write_text('[package]\nname = "elog"\nversion = "0.1.0"\n', encoding="utf-8")
+    (dep_elog / "src" / "codec.den").write_text("pub const VALUE: int = 6\n", encoding="utf-8")
+    (dep_elog / "src" / "format.den").write_text("pub const FMT: int = 7\n", encoding="utf-8")
+    (dep_elog / "src" / "journal.den").write_text("pub const JRN: int = 8\n", encoding="utf-8")
+
+    app_dir = root / "app"
+    (app_dir / "src").mkdir(parents=True, exist_ok=True)
+    (app_dir / "package.toml").write_text(
+        '[package]\nname = "app"\nversion = "0.1.0"\n\n'
+        '[deps]\n'
+        'dep_lib = { path = "../dep_lib" }\n'
+        'dep_named = { path = "../dep_named" }\n'
+        'dep_single = { path = "../dep_single" }\n'
+        'elog = { path = "elog", allow = ["fs"] }\n',
+        encoding="utf-8",
+    )
+    main_path = app_dir / "src" / "main.den"
+    main_src = (
+        "use dep_lib\n"       # line 0
+        "use dep_named\n"     # line 1
+        "use dep_single\n"    # line 2
+        "use elog\n"          # line 3
+        "use std.os\n"        # line 4
+        "\n"                  # line 5
+        "fn main() {\n"       # line 6
+        "    _ := dep_lib.A + dep_named.N + dep_single.S + elog.VALUE\n"  # line 7
+        "    _ := os.args()\n"                                             # line 8
+        "}\n"                 # line 9
+    )
+    main_path.write_text(main_src, encoding="utf-8")
+    main_uri = path_to_uri(main_path)
+
+    proc = subprocess.Popen(
+        [str(lsp_bin)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        bufsize=0,
+    )
+    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+    try:
+        proc.stdin.write(
+            encode_frame(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "rootUri": path_to_uri(app_dir),
+                        "capabilities": {},
+                    },
+                }
+            )
+            + encode_frame({"jsonrpc": "2.0", "method": "initialized", "params": {}})
+        )
+        proc.stdin.flush()
+        init_reply = read_frame(proc.stdout)
+        assert init_reply["id"] == 1
+
+        proc.stdin.write(
+            encode_frame(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/didOpen",
+                    "params": {
+                        "textDocument": {
+                            "uri": main_uri,
+                            "languageId": "denim",
+                            "version": 1,
+                            "text": main_src,
+                        }
+                    },
+                }
+            )
+        )
+        proc.stdin.flush()
+        diag = read_frame(proc.stdout)
+        assert diag["params"]["diagnostics"] == [], f"unexpected diagnostics: {diag}"
+
+        def request_def(req_id: int, line: int, ch: int):
+            proc.stdin.write(
+                encode_frame(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "method": "textDocument/definition",
+                        "params": {
+                            "textDocument": {"uri": main_uri},
+                            "position": {"line": line, "character": ch},
+                        },
+                    }
+                )
+            )
+            proc.stdin.flush()
+            reply = read_frame(proc.stdout)
+            assert reply["id"] == req_id
+            return reply["result"]
+
+        zero_range = {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}}
+
+        # 1-4: Local path deps follow lib.den -> <name>.den -> sole .den -> package.toml.
+        assert request_def(10, 0, 5) == {"uri": path_to_uri(dep_lib / "src" / "lib.den"), "range": zero_range}
+        assert request_def(11, 1, 5) == {"uri": path_to_uri(dep_named / "src" / "dep_named.den"), "range": zero_range}
+        assert request_def(12, 2, 5) == {"uri": path_to_uri(dep_single / "src" / "only.den"), "range": zero_range}
+        assert request_def(13, 3, 5) == {"uri": path_to_uri(dep_elog / "package.toml"), "range": zero_range}
+
+        # 5: `use std.os` jumps to std/os/os.den whether cursor is on `os` or `std`.
+        for req_id, ch in ((14, 9), (15, 5)):
+            std_loc = request_def(req_id, 4, ch)
+            assert std_loc is not None, f"expected std use definition at col {ch}"
+            assert std_loc["range"] == zero_range, f"expected line 0 range: {std_loc}"
+            std_file = Path(urllib.parse.unquote(std_loc["uri"].removeprefix("file://")))
+            assert std_file.is_file(), f"std file missing: {std_loc}"
+            assert std_file.as_posix().endswith("std/os/os.den"), f"unexpected std file: {std_loc}"
+
+        # 6: `elog` at call site still jumps to `use elog` (line 3), so a second jump enters the library.
+        elog_use_col, _ = utf16_col_of(main_src, 7, "elog")
+        call_loc = request_def(16, 7, elog_use_col + 1)
+        assert call_loc == {
+            "uri": main_uri,
+            "range": {"start": {"line": 3, "character": 4}, "end": {"line": 3, "character": 8}},
+        }, f"expected qualifier definition to jump to `use elog`: {call_loc}"
+
+        # 7: Go to References on `use elog` still finds both `use elog` and `elog.VALUE`.
+        proc.stdin.write(
+            encode_frame(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 17,
+                    "method": "textDocument/references",
+                    "params": {
+                        "textDocument": {"uri": main_uri},
+                        "position": {"line": 3, "character": 5},
+                        "context": {"includeDeclaration": True},
+                    },
+                }
+            )
+        )
+        proc.stdin.flush()
+        refs_reply = read_frame(proc.stdout)
+        assert refs_reply["id"] == 17
+        ref_lines = sorted(r["range"]["start"]["line"] for r in refs_reply["result"])
+        assert ref_lines == [3, 7], f"expected references on lines [3, 7], got {refs_reply['result']}"
+
+        # 8: Unresolved `use missing_dep` returns null (never self-location).
+        broken_src = "use missing_dep\n" + main_src
+        proc.stdin.write(
+            encode_frame(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/didChange",
+                    "params": {
+                        "textDocument": {"uri": main_uri, "version": 2},
+                        "contentChanges": [{"text": broken_src}],
+                    },
+                }
+            )
+        )
+        proc.stdin.flush()
+        _ = read_frame(proc.stdout)  # diagnostics for broken_src
+        assert request_def(18, 0, 6) is None, "unresolved `use` must return null, not self-location"
+
+        proc.stdin.write(
+            encode_frame({"jsonrpc": "2.0", "id": 99, "method": "shutdown"})
+            + encode_frame({"jsonrpc": "2.0", "method": "exit"})
+        )
+        proc.stdin.flush()
+        shut = read_frame(proc.stdout)
+        assert shut["id"] == 99 and shut["result"] is None
+        rc = proc.wait(timeout=5)
+        assert rc == 0, f"expected clean exit 0, got {rc}"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+
 def test_hover_sema(lsp_bin: Path, tmp_dir: Path) -> None:
     pkg_dir = tmp_dir / "hoverpkg"
     (pkg_dir / "src").mkdir(parents=True, exist_ok=True)
@@ -2883,6 +3086,9 @@ def main() -> int:
 
         print("Running definition tests (local, cross-file, std, null, UTF-16) ...")
         test_definition(lsp_bin, tmp_dir)
+
+        print("Running use-import definition tests (lib.den, <name>.den, sole .den, package.toml, std, refs) ...")
+        test_use_import_definition(lsp_bin, tmp_dir)
 
         print("Running hover tests (fn+doc, std package, prover facts, keyword null, UTF-16) ...")
         test_hover_sema(lsp_bin, tmp_dir)

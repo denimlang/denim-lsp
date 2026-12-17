@@ -1024,6 +1024,47 @@ impl Server {
         }
     }
 
+    fn resolve_std_use_file(self, doc_path: []u8, pkg_name: []u8) -> Option[[..]u8] {
+        if fast := resolve_std_use_file_fast(self.denim_bin, pkg_name) {
+            return fast
+        }
+        // Fallback for standalone binaries whose std sources live in DENIM_CACHE_DIR:
+        // ask the compiler for any member in `std.<pkg>` and resolve its file.
+        mut comp_src := list()
+        buf_push_bytes(mut comp_src, "use std.")
+        buf_push_bytes(mut comp_src, pkg_name)
+        buf_push_bytes(mut comp_src, "\nfn __denim_lsp_probe() \{\n    _ := ")
+        buf_push_bytes(mut comp_src, pkg_name)
+        buf_push_bytes(mut comp_src, ".\n\}\n")
+        col_1 := 11 + pkg_name.len
+        items := complete_document(self.denim_bin, doc_path, comp_src, 3, col_1) or _ {
+            return None
+        }
+        for i in 0..items.len {
+            item := items[i]
+            if item.label.len == 0 || item.kind == 14 || item.kind == 15 {
+                continue
+            }
+            mut def_src := list()
+            buf_push_bytes(mut def_src, "use std.")
+            buf_push_bytes(mut def_src, pkg_name)
+            buf_push_bytes(mut def_src, "\nfn __denim_lsp_probe() \{\n    _ := ")
+            buf_push_bytes(mut def_src, pkg_name)
+            def_src.push('.')
+            buf_push_bytes(mut def_src, item.label)
+            buf_push_bytes(mut def_src, "\n\}\n")
+            switch definition_document(self.denim_bin, doc_path, def_src, 3, col_1) {
+                case Ok(Some(loc)):
+                    if loc.file.len > 0 && !bytes_eq(loc.file, doc_path) {
+                        return loc.file
+                    }
+                case Ok(None):
+                case Err(_):
+            }
+        }
+        return None
+    }
+
     fn handle_definition(self, doc: JsonDoc, src: []u8, id_raw: []u8, params_idx: int) {
         td := doc.obj_get(src, params_idx, "textDocument") or {
             self.send_result(id_raw, "null")
@@ -1055,6 +1096,25 @@ impl Server {
         }
         idx := self.find_doc(uri) or {
             self.send_result(id_raw, "null")
+            return
+        }
+        cursor_off := line_utf16_to_byte_offset(self.docs[idx].text, pos_line, pos_char)
+        if use_target := find_use_import_at_offset(self.docs[idx].text, cursor_off) {
+            target_opt := if use_target.is_std then self.resolve_std_use_file(self.docs[idx].path, use_target.name) else resolve_local_dep_use_target(self.docs[idx].path, use_target.name)
+            switch target_opt {
+                case Some(target_file):
+                    target_uri := switch self.find_doc_by_path(target_file) {
+                        case Some(target_idx): bytes_clone(self.docs[target_idx].uri)
+                        case None: path_to_uri(target_file)
+                    }
+                    mut out := list()
+                    buf_push_bytes(mut out, `{"uri":`)
+                    json_push_str(mut out, target_uri)
+                    buf_push_bytes(mut out, `,"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}}}`)
+                    self.send_result(id_raw, out)
+                case None:
+                    self.send_result(id_raw, "null")
+            }
             return
         }
         line_1 := pos_line + 1

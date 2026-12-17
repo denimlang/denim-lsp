@@ -92,7 +92,7 @@ fn is_ascii_alpha(b: u8) -> bool {
 }
 
 fn bytes_clone(src: []u8) -> [..]u8 {
-    mut out := list()
+    mut out := [..]u8{}
     out.reserve(src.len)
     for b in src {
         out.push(b)
@@ -199,7 +199,7 @@ fn uri_to_path(uri: []u8) -> Option[[..]u8] {
     if uri.len >= start + 10 && bytes_starts_with(uri[start..uri.len], localhost) {
         start += 9
     }
-    mut out := list()
+    mut out := [..]u8{}
     out.reserve(uri.len - start)
     mut i := start
     for i < uri.len {
@@ -248,7 +248,7 @@ fn upper_hex_u8(v: int) -> u8 {
 
 // Encode a local filesystem path into a `file://` URI.
 fn path_to_uri(path: []u8) -> [..]u8 {
-    mut out := list()
+    mut out := [..]u8{}
     out.reserve(8 + path.len)
     buf_push_bytes(mut out, "file://")
     // Windows drive path `C:\...` or `C:/...` needs a leading `/` -> `file:///C:/...`.
@@ -503,7 +503,7 @@ fn first_nonempty_line(text: []u8) -> []u8 {
 
 // Up to `max_lines` non-empty lines from `text` joined with '\n', for stderr logging.
 fn first_nonempty_lines(text: []u8, max_lines: int) -> [..]u8 {
-    mut out := list()
+    mut out := [..]u8{}
     mut count := 0
     mut i := 0
     for i < text.len && count < max_lines {
@@ -600,7 +600,7 @@ fn apply_text_edit(
     if e_off > text.len {
         e_off = text.len
     }
-    mut out := list()
+    mut out := [..]u8{}
     out.reserve(s_off + new_text.len + (text.len - e_off))
     buf_push_bytes(mut out, text[0..s_off])
     buf_push_bytes(mut out, new_text)

@@ -114,9 +114,9 @@ struct CompilerMeta {
 
 fn empty_compiler_meta() -> CompilerMeta {
     return CompilerMeta{
-        keywords: list(),
-        builtin_types: list(),
-        builtin_fns: list(),
+        keywords: [..][..]u8{},
+        builtin_types: [..][..]u8{},
+        builtin_fns: [..][..]u8{},
     }
 }
 
@@ -199,7 +199,7 @@ fn is_comment_tok(k: TokKind) -> bool {
 }
 
 fn scan_tokens(text: []u8) -> [..]Token {
-    mut out := list()
+    mut out := [..]Token{}
     mut i := 0
     mut line := 0
     for i < text.len {
@@ -362,10 +362,10 @@ fn scan_tokens(text: []u8) -> [..]Token {
 
 fn collect_folding_ranges(text: []u8) -> [..]FoldingRangeItem {
     tokens := scan_tokens(text)
-    mut out := list()
+    mut out := [..]FoldingRangeItem{}
 
     // 1. Brace blocks `{ ... }` and multi-line block comments.
-    mut brace_lines := list()
+    mut brace_lines := [..]int{}
     for i in 0..tokens.len {
         t := tokens[i]
         switch t.kind {
@@ -376,7 +376,7 @@ fn collect_folding_ranges(text: []u8) -> [..]FoldingRangeItem {
                     if t.line > start_l {
                         end_l := if t.line - 1 > start_l then t.line - 1 else t.line
                         if end_l > start_l {
-                            fr := FoldingRangeItem{start_line: start_l, end_line: end_l, kind: list()}
+                            fr := FoldingRangeItem{start_line: start_l, end_line: end_l, kind: [..]u8{}}
                             out.push(own fr)
                         }
                     }
@@ -493,7 +493,7 @@ fn next_code_token_idx(tokens: []Token, idx: int) -> int {
 }
 
 fn collect_document_highlights(text: []u8, cursor_off: int) -> [..]DocHighlightItem {
-    mut out := list()
+    mut out := [..]DocHighlightItem{}
     tokens := scan_tokens(text)
     target_idx := find_ident_at_offset(text, tokens, cursor_off) or {
         return out
@@ -525,7 +525,7 @@ fn collect_document_highlights(text: []u8, cursor_off: int) -> [..]DocHighlightI
 }
 
 fn find_ident_occurrences(text: []u8, target_name: []u8) -> [..]ByteRange {
-    mut out := list()
+    mut out := [..]ByteRange{}
     if target_name.len == 0 {
         return out
     }
@@ -559,7 +559,7 @@ fn push_range_if_strictly_larger(mut ranges: [..]ByteRange, s: int, e: int) {
 }
 
 fn collect_selection_chain(text: []u8, cursor_off: int) -> [..]ByteRange {
-    mut out := list()
+    mut out := [..]ByteRange{}
     tokens := scan_tokens(text)
 
     // 1. Token under cursor.
@@ -595,9 +595,9 @@ fn collect_selection_chain(text: []u8, cursor_off: int) -> [..]ByteRange {
     }
 
     // 3. Collect all enclosing balanced delimiter pairs `()`, `[]`, `{}`.
-    mut open_idx := list()
+    mut open_idx := [..]int{}
     mut open_kind := [..]int{}
-    mut pairs := list()
+    mut pairs := [..]ByteRange{}
     for i in 0..tokens.len {
         t := tokens[i]
         switch t.kind {
@@ -791,7 +791,7 @@ fn is_self_param(param: []u8) -> bool {
 }
 
 fn parse_signature_params(sig: []u8, strip_self: bool) -> [..]SigParamSpan {
-    mut out := list()
+    mut out := [..]SigParamSpan{}
     // Find first `(` at depth 0 outside `[...]`.
     mut i := 0
     mut bracket_d := 0
@@ -882,7 +882,7 @@ fn parse_signature_params(sig: []u8, strip_self: bool) -> [..]SigParamSpan {
 // ---------------------------------------------------------------------------
 
 fn scan_member_children(text: []u8, start_line: int, end_line: int, is_enum: bool) -> [..]ChildSym {
-    mut out := list()
+    mut out := [..]ChildSym{}
     if end_line <= start_line {
         return out
     }
@@ -919,7 +919,7 @@ fn scan_member_children(text: []u8, start_line: int, end_line: int, is_enum: boo
                 if !is_denim_keyword(name) {
                     // For structs require `:`; for enums accept bare variant or `Variant(...)`.
                     mut accept := is_enum
-                    mut detail := list()
+                    mut detail := [..]u8{}
                     if !is_enum {
                         mut k := n_end
                         for k < trimmed.len && (trimmed[k] == ' ' || trimmed[k] == '\t') {
@@ -1043,7 +1043,7 @@ fn extract_type_name_from_hover(code: []u8) -> Option[[..]u8] {
 // ---------------------------------------------------------------------------
 
 fn scan_impl_locations(text: []u8, target_name: []u8) -> [..]ImplMatch {
-    mut out := list()
+    mut out := [..]ImplMatch{}
     if target_name.len == 0 {
         return out
     }
@@ -1097,7 +1097,7 @@ fn is_builtin_fn_name(bs: []u8) -> bool {
     if bytes_eq(bs, "print") || bytes_eq(bs, "eprint") || bytes_eq(bs, "panic") || bytes_eq(bs, "assert") {
         return true
     }
-    if bytes_eq(bs, "list") || bytes_eq(bs, "try_list") || bytes_eq(bs, "map") || bytes_eq(bs, "set") {
+    if bytes_eq(bs, "map") || bytes_eq(bs, "set") {
         return true
     }
     if bytes_eq(bs, "hash_int") || bytes_eq(bs, "hash_string") || bytes_eq(bs, "binary_search") || bytes_eq(bs, "lower_bound") {
@@ -1171,11 +1171,11 @@ fn collect_semantic_tokens(
 
     // Pass 1: collect imported module namespaces (`use std.fs` -> `fs`, `use a.b as c` -> `c`),
     // plus local struct/enum/concept names declared in this file.
-    mut namespaces := list()
-    mut local_structs := list()
-    mut local_enums := list()
-    mut local_concepts := list()
-    mut local_consts := list()
+    mut namespaces := [..][..]u8{}
+    mut local_structs := [..][..]u8{}
+    mut local_enums := [..][..]u8{}
+    mut local_concepts := [..][..]u8{}
+    mut local_consts := [..][..]u8{}
 
     mut p1 := 0
     for p1 < tokens.len {
@@ -1185,7 +1185,7 @@ fn collect_semantic_tokens(
             if bytes_eq(kw, "use") {
                 // Capture last identifier on the same line (handles `use std.fs` and `use std.fs as myfs`).
                 use_line := t.line
-                mut last_ns := list()
+                mut last_ns := [..]u8{}
                 mut j := p1 + 1
                 for j < tokens.len && tokens[j].line == use_line {
                     if tokens[j].kind == .Ident {
@@ -1222,7 +1222,7 @@ fn collect_semantic_tokens(
     }
 
     // Pass 2: emit semantic tokens in strictly ascending document order.
-    mut data := list()
+    mut data := [..]int{}
     mut prev_line := 0
     mut prev_col := 0
 
@@ -1236,8 +1236,8 @@ fn collect_semantic_tokens(
     mut in_fn_params := false
     mut fn_param_paren_depth := 0
     mut fn_body_depth := -1
-    mut fn_params := list()
-    mut fn_mut_vars := list()
+    mut fn_params := [..][..]u8{}
+    mut fn_mut_vars := [..][..]u8{}
     mut use_stmt_line := -1
 
     for i in 0..tokens.len {
@@ -1484,7 +1484,7 @@ fn is_obvious_rhs(text: []u8, tokens: []Token, rhs_idx: int) -> bool {
 }
 
 fn scan_binding_sites(text: []u8, start_line: int, end_line: int, max_sites: int) -> [..]BindingSite {
-    mut out := list()
+    mut out := [..]BindingSite{}
     tokens := scan_tokens(text)
     for i in 0..tokens.len {
         if out.len >= max_sites {
@@ -1556,7 +1556,7 @@ fn extract_inlay_type_from_hover(code: []u8) -> Option[[..]u8] {
     if ty.len == 0 || ty.len > 48 {
         return None
     }
-    mut label := list()
+    mut label := [..]u8{}
     label.reserve(2 + ty.len)
     buf_push_bytes(mut label, ": ")
     buf_push_bytes(mut label, ty)
@@ -1564,7 +1564,7 @@ fn extract_inlay_type_from_hover(code: []u8) -> Option[[..]u8] {
 }
 
 fn scan_code_lenses(text: []u8) -> [..]CodeLensItem {
-    mut out := list()
+    mut out := [..]CodeLensItem{}
     tokens := scan_tokens(text)
     mut brace_depth := 0
     for i in 0..tokens.len {
@@ -1603,7 +1603,7 @@ fn scan_code_lenses(text: []u8) -> [..]CodeLensItem {
                 nt := tokens[nxt]
                 sp := byte_offset_to_lsp_pos(text, t.start)
                 ep := byte_offset_to_lsp_pos(text, nt.end)
-                mut tname := list()
+                mut tname := [..]u8{}
                 if nt.end - nt.start >= 2 {
                     tname = bytes_clone(text[(nt.start + 1)..(nt.end - 1)])
                 }
@@ -1636,7 +1636,7 @@ fn should_skip_dir_name(name: []u8) -> bool {
 }
 
 fn join_path_bytes(dir: []u8, name: []u8) -> [..]u8 {
-    mut out := list()
+    mut out := [..]u8{}
     out.reserve(dir.len + 1 + name.len)
     buf_push_bytes(mut out, dir)
     if dir.len > 0 && dir[dir.len - 1] != '/' && dir[dir.len - 1] != '\\' {
@@ -1674,7 +1674,7 @@ fn walk_den_files_in_dir(dir_bytes: []u8, mut out: [..][..]u8, max_files: int, d
 }
 
 fn collect_workspace_den_files(roots: [..][..]u8, max_files: int) -> [..][..]u8 {
-    mut out := list()
+    mut out := [..][..]u8{}
     for i in 0..roots.len {
         walk_den_files_in_dir(roots[i], mut out, max_files, 0)
     }
@@ -1682,10 +1682,10 @@ fn collect_workspace_den_files(roots: [..][..]u8, max_files: int) -> [..][..]u8 
 }
 
 fn scan_file_top_symbols(file_path: []u8, text: []u8) -> [..]WorkspaceSym {
-    mut out := list()
+    mut out := [..]WorkspaceSym{}
     tokens := scan_tokens(text)
     mut brace_depth := 0
-    mut current_impl := list()
+    mut current_impl := [..]u8{}
     mut i := 0
     for i < tokens.len {
         t := tokens[i]
@@ -1709,7 +1709,7 @@ fn scan_file_top_symbols(file_path: []u8, text: []u8) -> [..]WorkspaceSym {
             if brace_depth == 0 && bytes_eq(kw, "impl") {
                 // Capture target type name before `{`.
                 mut j := i + 1
-                mut last_type := list()
+                mut last_type := [..]u8{}
                 for j < tokens.len && tokens[j].kind != .LBrace {
                     if tokens[j].kind == .Ident {
                         id := text[tokens[j].start..tokens[j].end]
@@ -1729,7 +1729,7 @@ fn scan_file_top_symbols(file_path: []u8, text: []u8) -> [..]WorkspaceSym {
                     ep := byte_offset_to_lsp_pos(text, nt.end)
                     ws := WorkspaceSym{
                         name: bytes_clone(text[nt.start..nt.end]),
-                        container: list(),
+                        container: [..]u8{},
                         kind: kind,
                         file: bytes_clone(file_path),
                         start_line: sp.line,
@@ -1784,8 +1784,8 @@ fn compact_hover_code(code: []u8) -> [..]u8 {
         return bytes_clone(code)
     }
 
-    mut starts := list()
-    mut ends := list()
+    mut starts := [..]int{}
+    mut ends := [..]int{}
     mut pos := 0
     for pos <= code.len {
         ls := pos
@@ -1809,7 +1809,7 @@ fn compact_hover_code(code: []u8) -> [..]u8 {
     last_line := trim_trailing_ascii_ws(trim_leading_ascii_ws(code[starts[starts.len - 1]..ends[starts.len - 1]]))
     if bytes_starts_with(first_line, "enum ") && bytes_eq(last_line, `}`) {
         mut all_short_variants := true
-        mut variants := list()
+        mut variants := [..][..]u8{}
         for li in 1..(starts.len - 1) {
             body := trim_trailing_ascii_ws(trim_leading_ascii_ws(code[starts[li]..ends[li]]))
             if body.len == 0 {
@@ -1822,7 +1822,7 @@ fn compact_hover_code(code: []u8) -> [..]u8 {
             variants.push(bytes_clone(body))
         }
         if all_short_variants && variants.len > 0 {
-            mut out := list()
+            mut out := [..]u8{}
             buf_push_bytes(mut out, first_line)
             out.push('\n')
             mut cur_line_len := 0
@@ -1868,7 +1868,7 @@ fn compact_hover_code(code: []u8) -> [..]u8 {
         max_body := 4
         body_count := starts.len - 2
         if body_count > max_body {
-            mut out := list()
+            mut out := [..]u8{}
             buf_push_bytes(mut out, code[starts[0]..ends[0]])
             for li in 1..(1 + max_body) {
                 out.push('\n')
@@ -1931,11 +1931,11 @@ fn find_use_import_at_offset(text: []u8, cursor_off: int) -> Option[UseImportTar
                 next2 := next_code_token_idx(tokens, next1)
                 if next2 >= 0 && tokens[next2].kind == .Ident {
                     pkg := text[tokens[next2].start..tokens[next2].end]
-                    return UseImportTarget{ is_std: true, name: bytes_clone(pkg) }
+                    return UseImportTarget{is_std: true, name: bytes_clone(pkg)}
                 }
                 return None
             }
-            return UseImportTarget{ is_std: false, name: bytes_clone(name) }
+            return UseImportTarget{is_std: false, name: bytes_clone(name)}
         }
     }
     if prev1 >= 0 && tokens[prev1].kind == .Dot {
@@ -1943,7 +1943,7 @@ fn find_use_import_at_offset(text: []u8, cursor_off: int) -> Option[UseImportTar
         if prev2 >= 0 && tokens[prev2].kind == .Ident && bytes_eq(text[tokens[prev2].start..tokens[prev2].end], "std") {
             prev3 := prev_code_token_idx(tokens, prev2)
             if prev3 >= 0 && tokens[prev3].kind == .Ident && bytes_eq(text[tokens[prev3].start..tokens[prev3].end], "use") {
-                return UseImportTarget{ is_std: true, name: bytes_clone(name) }
+                return UseImportTarget{is_std: true, name: bytes_clone(name)}
             }
         }
     }
@@ -1998,7 +1998,7 @@ fn parse_toml_string_at(s: []u8, start_pos: int) -> Option[[..]u8] {
         return None
     }
     i += 1
-    mut out := list()
+    mut out := [..]u8{}
     for i < s.len {
         b := s[i]
         if quote == '"' && b == '\\' && i + 1 < s.len {
@@ -2151,7 +2151,7 @@ fn find_manifest_dep_path(manifest_text: []u8, dep_name: []u8) -> Option[[..]u8]
                     return p
                 }
             }
-            mut dotted := list()
+            mut dotted := [..]u8{}
             buf_push_bytes(mut dotted, dep_name)
             buf_push_bytes(mut dotted, ".path")
             if rhs := match_toml_assign_rhs(line, dotted) {
@@ -2351,7 +2351,7 @@ fn resolve_std_use_file_fast(denim_bin: []u8, pkg_name: []u8) -> Option[[..]u8] 
     p2 := if p1.len > 0 then path.of(p1).parent().str() else ""
     p3 := if p2.len > 0 then path.of(p2).parent().str() else ""
 
-    mut bases := list()
+    mut bases := [..]string{}
     bases.push(path.join(exe_dir, "std"))
     if p1.len > 0 {
         bases.push(path.join(p1, "std"))

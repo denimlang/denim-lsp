@@ -295,7 +295,7 @@
         },
         {
           "name": "support.function.builtin.denim",
-          "match": "\\b(?:print|eprint|panic|assert|list|try_list|map|set|hash_int|hash_string|binary_search|lower_bound|sort|try_sort|sort_by|try_sort_by|sort_unstable|sort_unstable_by)\\b(?=\\s*(?:\\[|\\())"
+          "match": "\\b(?:print|eprint|panic|assert|map|set|hash_int|hash_string|binary_search|lower_bound|sort|try_sort|sort_by|try_sort_by|sort_unstable|sort_unstable_by)\\b(?=\\s*(?:\\[|\\())"
         },
         {
           "name": "variable.language.self.denim",

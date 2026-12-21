@@ -74,8 +74,7 @@ async function main() {
     const srcWithErr = [
       "struct Counter {",
       "    val: int",
-      "}",
-      "impl Counter {",
+      "",
       "    fn bump(mut self) {",
       "        self.val += 1",
       "    }",
@@ -100,10 +99,10 @@ async function main() {
     assert.strictEqual(d1.uri, uri);
     assert.strictEqual(d1.diagnostics.length, 1);
 
-    // Quick fix on line 14 (`x = 2`).
+    // Quick fix on line 13 (`x = 2`).
     const actions = await client.request("textDocument/codeAction", {
       textDocument: { uri },
-      range: { start: { line: 14, character: 4 }, end: { line: 14, character: 5 } },
+      range: { start: { line: 13, character: 4 }, end: { line: 13, character: 5 } },
       context: { diagnostics: [], only: ["quickfix"] },
     });
     assert.strictEqual(actions.length, 1);
@@ -134,19 +133,19 @@ async function main() {
 
     const checkHover = await client.request("textDocument/hover", {
       textDocument: { uri },
-      position: { line: 9, character: 23 },
+      position: { line: 8, character: 23 },
     });
     assert(checkHover && checkHover.contents.value.includes("bounds check: runtime"));
 
     const fnHover = await client.request("textDocument/hover", {
       textDocument: { uri },
-      position: { line: 18, character: 11 },
+      position: { line: 17, character: 11 },
     });
     assert(fnHover && fnHover.contents.value.includes("fn get_at(a: []int, i: int, take: bool) -> int"));
 
     const comp = await client.request("textDocument/completion", {
       textDocument: { uri },
-      position: { line: 18, character: 12 },
+      position: { line: 17, character: 12 },
     });
     assert.deepStrictEqual(
       comp.map((c) => c.label),
@@ -155,7 +154,7 @@ async function main() {
 
     const dotComp = await client.request("textDocument/completion", {
       textDocument: { uri },
-      position: { line: 16, character: 6 },
+      position: { line: 15, character: 6 },
     });
     const dotLabels = dotComp.map((c) => c.label);
     assert(dotLabels.includes("val") && dotLabels.includes("bump"), `expected val and bump: ${dotLabels}`);
@@ -208,8 +207,7 @@ async function main() {
     // 5. Concept outline symbol kind + distinct + doc comment completion documentation.
     const conceptSrc = [
       "use std.fmt",
-      "type Secret = distinct string",
-      "impl Secret {",
+      "type Secret = distinct string {",
       "    fn format(self, mut w: fmt.Writer) {",
       "        w.write_bytes(self)",
       "    }",
@@ -246,7 +244,7 @@ async function main() {
     await diagP6;
     const greetComp = await client.request("textDocument/completion", {
       textDocument: { uri },
-      position: { line: 15, character: 7 },
+      position: { line: 14, character: 7 },
     });
     const greetItem = greetComp.find((c) => c.label === "greet");
     assert(

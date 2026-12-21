@@ -849,8 +849,7 @@ def test_step2_features_and_stale_skip(lsp_bin: Path, tmp_dir: Path) -> None:
             "}\n"
             "struct Counter {\n"
             "    val: int\n"
-            "}\n"
-            "impl Counter {\n"
+            "\n"
             "    fn bump(mut self) {\n"
             "        self.val += 1\n"
             "    }\n"
@@ -1066,32 +1065,31 @@ def test_step3_hover_and_completion(lsp_bin: Path, tmp_dir: Path) -> None:
             "const LIMIT: int = 10\n"                        # line 0
             "struct Counter {\n"                             # line 1
             "    val: int\n"                                 # line 2
-            "}\n"                                            # line 3
-            "impl Counter {\n"                               # line 4
-            "    fn bump(mut self) {\n"                      # line 5
-            "        self.val += 1\n"                        # line 6
-            "    }\n"                                        # line 7
-            "}\n"                                            # line 8
-            "fn get_unchecked(a: []int, idx: int, take: bool) -> int {\n"  # line 9
-            "    if take { return a[idx] }\n"                # line 10 (bounds: runtime, known + missing)
-            "    return 0\n"                                 # line 11
-            "}\n"                                            # line 12
-            "fn proved_add() -> int {\n"                     # line 13
-            "    mut s := 0\n"                               # line 14
-            "    for i in 0..5 {\n"                          # line 15
-            "        s += i\n"                               # line 16 (overflow: proved)
-            "    }\n"                                        # line 17
-            "    return s\n"                                 # line 18
-            "}\n"                                            # line 19
-            "fn main() {\n"                                  # line 20
-            "    mut c := Counter{ val: LIMIT }\n"           # line 21
-            "    c.bump()\n"                                 # line 22
-            "    xs := [1, 2, 3]\n"                           # line 23
-            "    _ := get_unchecked(xs, proved_add(), false)\n"  # line 24
-            "}\n"                                            # line 25
-            'test "smoke" {\n'                               # line 26
-            "    assert(1 == 1)\n"                           # line 27
-            "}\n"                                            # line 28
+            "\n"                                             # line 3
+            "    fn bump(mut self) {\n"                      # line 4
+            "        self.val += 1\n"                        # line 5
+            "    }\n"                                        # line 6
+            "}\n"                                            # line 7
+            "fn get_unchecked(a: []int, idx: int, take: bool) -> int {\n"  # line 8
+            "    if take { return a[idx] }\n"                # line 9 (bounds: runtime, known + missing)
+            "    return 0\n"                                 # line 10
+            "}\n"                                            # line 11
+            "fn proved_add() -> int {\n"                     # line 12
+            "    mut s := 0\n"                               # line 13
+            "    for i in 0..5 {\n"                          # line 14
+            "        s += i\n"                               # line 15 (overflow: proved)
+            "    }\n"                                        # line 16
+            "    return s\n"                                 # line 17
+            "}\n"                                            # line 18
+            "fn main() {\n"                                  # line 19
+            "    mut c := Counter{ val: LIMIT }\n"           # line 20
+            "    c.bump()\n"                                 # line 21
+            "    xs := [1, 2, 3]\n"                           # line 22
+            "    _ := get_unchecked(xs, proved_add(), false)\n"  # line 23
+            "}\n"                                            # line 24
+            'test "smoke" {\n'                               # line 25
+            "    assert(1 == 1)\n"                           # line 26
+            "}\n"                                            # line 27
         )
         proc.stdin.write(
             encode_frame(
@@ -1132,43 +1130,43 @@ def test_step3_hover_and_completion(lsp_bin: Path, tmp_dir: Path) -> None:
             assert reply["id"] == req_id
             return reply["result"]
 
-        # 1a. Hover on unproved bounds check `a[idx]` (line 10, on `idx` at char 21).
-        h_bounds = request_hover(10, src_uri, 10, 21)
+        # 1a. Hover on unproved bounds check `a[idx]` (line 9, on `idx` at char 21).
+        h_bounds = request_hover(10, src_uri, 9, 21)
         assert h_bounds is not None, "expected hover on bounds check"
         val_bounds = h_bounds["contents"]["value"]
         assert "bounds check: runtime" in val_bounds, f"bad bounds hover: {val_bounds!r}"
         assert "- known: a.len >= 0" in val_bounds, f"missing known fact: {val_bounds!r}"
         assert "- missing: idx >= 0, and idx < a.len" in val_bounds, f"missing fact absent: {val_bounds!r}"
 
-        # 1b. Hover on proved overflow check `s += i` (line 16, char 10).
-        h_proved = request_hover(11, src_uri, 16, 10)
+        # 1b. Hover on proved overflow check `s += i` (line 15, char 10).
+        h_proved = request_hover(11, src_uri, 15, 10)
         assert h_proved is not None, "expected hover on proved overflow check"
         val_proved = h_proved["contents"]["value"]
         assert "overflow check: proved" in val_proved, f"bad proved hover: {val_proved!r}"
         assert "missing:" not in val_proved, f"proved check should not show missing: {val_proved!r}"
 
-        # 1c. Hover on struct `Counter` (line 21, char 15): signature in denim block, no file path.
-        h_struct = request_hover(12, src_uri, 21, 15)
+        # 1c. Hover on struct `Counter` (line 20, char 15): signature in denim block, no file path.
+        h_struct = request_hover(12, src_uri, 20, 15)
         assert h_struct is not None, "expected hover on Counter"
         val_struct = h_struct["contents"]["value"]
         assert "```denim\nstruct Counter" in val_struct, f"bad struct hover: {val_struct!r}"
         assert "step3_hover.den" not in val_struct, f"file path leaked into hover: {val_struct!r}"
 
-        # 1d. Hover on method `c.bump()` (line 22, on `bump` at char 7): signature in denim block, no file path.
-        h_method = request_hover(13, src_uri, 22, 7)
+        # 1d. Hover on method `c.bump()` (line 21, on `bump` at char 7): signature in denim block, no file path.
+        h_method = request_hover(13, src_uri, 21, 7)
         assert h_method is not None, "expected hover on c.bump()"
         val_method = h_method["contents"]["value"]
         assert "fn Counter.bump(mut self)" in val_method, f"bad method hover: {val_method!r}"
         assert "step3_hover.den" not in val_method, f"file path leaked into hover: {val_method!r}"
 
-        # 1e. Hover on outline function `get_unchecked` (line 24, char 12).
-        h_fn = request_hover(14, src_uri, 24, 12)
+        # 1e. Hover on outline function `get_unchecked` (line 23, char 12).
+        h_fn = request_hover(14, src_uri, 23, 12)
         assert h_fn is not None, "expected hover on get_unchecked"
         val_fn = h_fn["contents"]["value"]
         assert "fn get_unchecked(a: []int, idx: int, take: bool) -> int" in val_fn, f"bad fn hover: {val_fn!r}"
 
-        # 1f. Hover on leading whitespace of line 10 (`if` before check) -> null.
-        h_none = request_hover(15, src_uri, 10, 1)
+        # 1f. Hover on leading whitespace of line 9 (`if` before check) -> null.
+        h_none = request_hover(15, src_uri, 9, 1)
         assert h_none is None, f"expected null hover on whitespace, got: {h_none}"
 
         # 2. Completion from `outline` (general, prefix-filtered, dot on type, dot on var,
@@ -1193,7 +1191,7 @@ def test_step3_hover_and_completion(lsp_bin: Path, tmp_dir: Path) -> None:
             return reply["result"]
 
         # 2a. General completion at start of line 21 (empty prefix): includes top-level items, builtins, keywords; excludes tests & methods.
-        comp_all = request_comp(20, src_uri, 21, 0)
+        comp_all = request_comp(20, src_uri, 20, 0)
         labels_all = [item["label"] for item in comp_all]
         for expected in ("LIMIT", "Counter", "get_unchecked", "proved_add", "main", "print", "assert", "int", "return"):
             assert expected in labels_all, f"missing {expected} in completions: {labels_all}"
@@ -1202,13 +1200,13 @@ def test_step3_hover_and_completion(lsp_bin: Path, tmp_dir: Path) -> None:
             f"methods should not appear in non-dot completions: {labels_all}"
         )
 
-        # 2b. Prefix completion after `get` on line 24 (`    _ := get_unchecked...`, char 13 = after `get`).
-        comp_pref = request_comp(21, src_uri, 24, 13)
+        # 2b. Prefix completion after `get` on line 23 (`    _ := get_unchecked...`, char 13 = after `get`).
+        comp_pref = request_comp(21, src_uri, 23, 13)
         assert [item["label"] for item in comp_pref] == ["get_unchecked"], f"bad prefix completion: {comp_pref}"
         assert comp_pref[0]["kind"] == 3  # Function
 
-        # 2c. Dot completion after `c.` on line 22 (`    c.bump()`, char 6 = right after `.`): field `val` + method `bump`.
-        comp_dot = request_comp(22, src_uri, 22, 6)
+        # 2c. Dot completion after `c.` on line 21 (`    c.bump()`, char 6 = right after `.`): field `val` + method `bump`.
+        comp_dot = request_comp(22, src_uri, 21, 6)
         dot_labels = [item["label"] for item in comp_dot]
         assert "val" in dot_labels and "bump" in dot_labels, f"expected field val and method bump: {comp_dot}"
         bump_item = next(item for item in comp_dot if item["label"] == "bump")
@@ -1233,7 +1231,7 @@ def test_step3_hover_and_completion(lsp_bin: Path, tmp_dir: Path) -> None:
         proc.stdin.flush()
         _ = read_frame(proc.stdout)  # syntax error diagnostics
 
-        comp_typing = request_comp(23, src_uri, 22, 6)
+        comp_typing = request_comp(23, src_uri, 21, 6)
         typing_labels = [item["label"] for item in comp_typing]
         assert "val" in typing_labels and "bump" in typing_labels, (
             f"completion failed during transient syntax error: {comp_typing}"
@@ -2219,9 +2217,7 @@ def test_phase0_and_phase1(lsp_bin: Path, tmp_dir: Path) -> None:
         "\n"
         "struct Counter {\n"
         "    val: int\n"
-        "}\n"
         "\n"
-        "impl Counter {\n"
         "    /// Add delta to counter.\n"
         "    fn add(mut self, delta: int, scale: int) -> int {\n"
         "        self.val += delta * scale\n"
@@ -2302,7 +2298,7 @@ def test_phase0_and_phase1(lsp_bin: Path, tmp_dir: Path) -> None:
         assert diag1["params"]["version"] == 1
         assert diag1["params"]["diagnostics"] == [], f"unexpected diags: {diag1}"
 
-        # 2. Incremental didChange: edit `10` -> `15` on line 28 (`    r1 := helper(10, 20)`).
+        # 2. Incremental didChange: edit `10` -> `15` on line 26 (`    r1 := helper(10, 20)`).
         send(
             {
                 "jsonrpc": "2.0",
@@ -2312,8 +2308,8 @@ def test_phase0_and_phase1(lsp_bin: Path, tmp_dir: Path) -> None:
                     "contentChanges": [
                         {
                             "range": {
-                                "start": {"line": 28, "character": 17},
-                                "end": {"line": 28, "character": 19},
+                                "start": {"line": 26, "character": 17},
+                                "end": {"line": 26, "character": 19},
                             },
                             "text": "15",
                         }
@@ -2363,10 +2359,10 @@ def test_phase0_and_phase1(lsp_bin: Path, tmp_dir: Path) -> None:
         )
         folds = read_frame(proc.stdout)["result"]
         assert any(f["startLine"] == 0 and f["endLine"] == 1 and f.get("kind") == "comment" for f in folds), f"missing comment fold: {folds}"
-        assert any(f["startLine"] == 9 and f["endLine"] == 10 for f in folds), f"missing struct Counter fold: {folds}"
-        assert any(f["startLine"] == 25 and f["endLine"] == 32 for f in folds), f"missing main fold: {folds}"
+        assert any(f["startLine"] == 9 and f["endLine"] == 16 for f in folds), f"missing struct Counter fold: {folds}"
+        assert any(f["startLine"] == 23 and f["endLine"] == 30 for f in folds), f"missing main fold: {folds}"
 
-        # 6. documentHighlight (c on line 26 is Write kind 3; c on line 29 is Read kind 2).
+        # 6. documentHighlight (c on line 24 is Write kind 3; c on line 27 is Read kind 2).
         send(
             {
                 "jsonrpc": "2.0",
@@ -2374,16 +2370,16 @@ def test_phase0_and_phase1(lsp_bin: Path, tmp_dir: Path) -> None:
                 "method": "textDocument/documentHighlight",
                 "params": {
                     "textDocument": {"uri": src_uri},
-                    "position": {"line": 26, "character": 8},
+                    "position": {"line": 24, "character": 8},
                 },
             }
         )
         hls = read_frame(proc.stdout)["result"]
         assert len(hls) == 2, f"expected 2 highlights for `c`: {hls}"
-        assert hls[0]["kind"] == 3 and hls[0]["range"]["start"]["line"] == 26
-        assert hls[1]["kind"] == 2 and hls[1]["range"]["start"]["line"] == 29
+        assert hls[0]["kind"] == 3 and hls[0]["range"]["start"]["line"] == 24
+        assert hls[1]["kind"] == 2 and hls[1]["range"]["start"]["line"] == 27
 
-        # 7. selectionRange on `c.add` (line 29, char 12 inside `add`).
+        # 7. selectionRange on `c.add` (line 27, char 12 inside `add`).
         send(
             {
                 "jsonrpc": "2.0",
@@ -2391,7 +2387,7 @@ def test_phase0_and_phase1(lsp_bin: Path, tmp_dir: Path) -> None:
                 "method": "textDocument/selectionRange",
                 "params": {
                     "textDocument": {"uri": src_uri},
-                    "positions": [{"line": 29, "character": 13}],
+                    "positions": [{"line": 27, "character": 13}],
                 },
             }
         )
@@ -2403,10 +2399,10 @@ def test_phase0_and_phase1(lsp_bin: Path, tmp_dir: Path) -> None:
             chain.append(cur["range"])
             cur = cur.get("parent")
         assert len(chain) >= 4, f"expected nested selection chain: {chain}"
-        assert chain[0] == {"start": {"line": 29, "character": 12}, "end": {"line": 29, "character": 15}}
-        assert chain[1] == {"start": {"line": 29, "character": 10}, "end": {"line": 29, "character": 15}}
+        assert chain[0] == {"start": {"line": 27, "character": 12}, "end": {"line": 27, "character": 15}}
+        assert chain[1] == {"start": {"line": 27, "character": 10}, "end": {"line": 27, "character": 15}}
 
-        # 8. signatureHelp on `helper(15, 20)` at arg 1 (line 28, char 21) and `c.add(r1, 2)` at arg 1 (line 29, char 20).
+        # 8. signatureHelp on `helper(15, 20)` at arg 1 (line 26, char 21) and `c.add(r1, 2)` at arg 1 (line 27, char 20).
         send(
             {
                 "jsonrpc": "2.0",
@@ -2414,7 +2410,7 @@ def test_phase0_and_phase1(lsp_bin: Path, tmp_dir: Path) -> None:
                 "method": "textDocument/signatureHelp",
                 "params": {
                     "textDocument": {"uri": src_uri},
-                    "position": {"line": 28, "character": 21},
+                    "position": {"line": 26, "character": 21},
                 },
             }
         )
@@ -2430,7 +2426,7 @@ def test_phase0_and_phase1(lsp_bin: Path, tmp_dir: Path) -> None:
                 "method": "textDocument/signatureHelp",
                 "params": {
                     "textDocument": {"uri": src_uri},
-                    "position": {"line": 29, "character": 20},
+                    "position": {"line": 27, "character": 20},
                 },
             }
         )
@@ -2452,7 +2448,7 @@ def test_phase0_and_phase1(lsp_bin: Path, tmp_dir: Path) -> None:
         ws_names = [s["name"] for s in ws_syms]
         assert "Counter" in ws_names, f"expected Counter in workspace symbols: {ws_syms}"
 
-        # 10. typeDefinition on `c` (line 29, char 10) -> struct Counter (line 9).
+        # 10. typeDefinition on `c` (line 27, char 10) -> struct Counter (line 9).
         send(
             {
                 "jsonrpc": "2.0",
@@ -2460,14 +2456,14 @@ def test_phase0_and_phase1(lsp_bin: Path, tmp_dir: Path) -> None:
                 "method": "textDocument/typeDefinition",
                 "params": {
                     "textDocument": {"uri": src_uri},
-                    "position": {"line": 29, "character": 10},
+                    "position": {"line": 27, "character": 10},
                 },
             }
         )
         tdef = read_frame(proc.stdout)["result"]
         assert tdef is not None and tdef["uri"] == src_uri and tdef["range"]["start"]["line"] == 9, f"bad typeDef: {tdef}"
 
-        # 11. implementation on `Counter` (line 9, char 8) -> `impl Counter` (line 13).
+        # 11. implementation on `Counter` (line 9, char 8) -> its declaration, where its methods are.
         send(
             {
                 "jsonrpc": "2.0",
@@ -2480,9 +2476,9 @@ def test_phase0_and_phase1(lsp_bin: Path, tmp_dir: Path) -> None:
             }
         )
         impls = read_frame(proc.stdout)["result"]
-        assert len(impls) == 1 and impls[0]["range"]["start"]["line"] == 13, f"bad impls: {impls}"
+        assert len(impls) == 1 and impls[0]["range"]["start"]["line"] == 9, f"bad impls: {impls}"
 
-        # 12. references on `helper` (line 28, char 12) -> def (line 21) + call (line 28); skips comment on line 27!
+        # 12. references on `helper` (line 26, char 12) -> def (line 19) + call (line 26); skips comment on line 25!
         send(
             {
                 "jsonrpc": "2.0",
@@ -2490,13 +2486,13 @@ def test_phase0_and_phase1(lsp_bin: Path, tmp_dir: Path) -> None:
                 "method": "textDocument/references",
                 "params": {
                     "textDocument": {"uri": src_uri},
-                    "position": {"line": 28, "character": 12},
+                    "position": {"line": 26, "character": 12},
                     "context": {"includeDeclaration": True},
                 },
             }
         )
         refs_all = read_frame(proc.stdout)["result"]
-        assert [r["range"]["start"]["line"] for r in refs_all] == [21, 28], f"bad refs(all): {refs_all}"
+        assert [r["range"]["start"]["line"] for r in refs_all] == [19, 26], f"bad refs(all): {refs_all}"
 
         send(
             {
@@ -2505,13 +2501,13 @@ def test_phase0_and_phase1(lsp_bin: Path, tmp_dir: Path) -> None:
                 "method": "textDocument/references",
                 "params": {
                     "textDocument": {"uri": src_uri},
-                    "position": {"line": 28, "character": 12},
+                    "position": {"line": 26, "character": 12},
                     "context": {"includeDeclaration": False},
                 },
             }
         )
         refs_no_decl = read_frame(proc.stdout)["result"]
-        assert [r["range"]["start"]["line"] for r in refs_no_decl] == [28], f"bad refs(no decl): {refs_no_decl}"
+        assert [r["range"]["start"]["line"] for r in refs_no_decl] == [26], f"bad refs(no decl): {refs_no_decl}"
 
         # 13. prepareRename + rename on `helper` -> renames lines 21 & 28; rejects stdlib `stdout` and keyword `fn`.
         send(
@@ -2521,7 +2517,7 @@ def test_phase0_and_phase1(lsp_bin: Path, tmp_dir: Path) -> None:
                 "method": "textDocument/prepareRename",
                 "params": {
                     "textDocument": {"uri": src_uri},
-                    "position": {"line": 28, "character": 12},
+                    "position": {"line": 26, "character": 12},
                 },
             }
         )
@@ -2535,7 +2531,7 @@ def test_phase0_and_phase1(lsp_bin: Path, tmp_dir: Path) -> None:
                 "method": "textDocument/prepareRename",
                 "params": {
                     "textDocument": {"uri": src_uri},
-                    "position": {"line": 32, "character": 13},
+                    "position": {"line": 30, "character": 13},
                 },
             }
         )
@@ -2549,7 +2545,7 @@ def test_phase0_and_phase1(lsp_bin: Path, tmp_dir: Path) -> None:
                 "method": "textDocument/rename",
                 "params": {
                     "textDocument": {"uri": src_uri},
-                    "position": {"line": 28, "character": 12},
+                    "position": {"line": 26, "character": 12},
                     "newName": "compute_sum",
                 },
             }
@@ -2557,7 +2553,7 @@ def test_phase0_and_phase1(lsp_bin: Path, tmp_dir: Path) -> None:
         ren = read_frame(proc.stdout)["result"]
         assert ren is not None and src_uri in ren["changes"], f"bad rename: {ren}"
         edits = ren["changes"][src_uri]
-        assert [e["range"]["start"]["line"] for e in edits] == [21, 28]
+        assert [e["range"]["start"]["line"] for e in edits] == [19, 26]
         assert all(e["newText"] == "compute_sum" for e in edits)
 
         send(
@@ -2567,7 +2563,7 @@ def test_phase0_and_phase1(lsp_bin: Path, tmp_dir: Path) -> None:
                 "method": "textDocument/rename",
                 "params": {
                     "textDocument": {"uri": src_uri},
-                    "position": {"line": 28, "character": 12},
+                    "position": {"line": 26, "character": 12},
                     "newName": "fn",
                 },
             }
@@ -2600,13 +2596,13 @@ def test_phase0_and_phase1(lsp_bin: Path, tmp_dir: Path) -> None:
         # Line 9: `struct Counter` -> Counter is struct (2) with declaration (1)
         assert any(l == 9 and tt == 2 and (tm & 1) for (l, c, ln, tt, tm) in decoded), f"missing struct decl token"
         # Line 15: `fn add(mut self, delta: int, scale: int)` -> add is method (7), delta is parameter (9)
-        assert any(l == 15 and tt == 7 and (tm & 1) for (l, c, ln, tt, tm) in decoded), f"missing method decl token"
-        assert any(l == 15 and tt == 9 and (tm & 1) for (l, c, ln, tt, tm) in decoded), f"missing param decl token"
+        assert any(l == 13 and tt == 7 and (tm & 1) for (l, c, ln, tt, tm) in decoded), f"missing method decl token"
+        assert any(l == 13 and tt == 9 and (tm & 1) for (l, c, ln, tt, tm) in decoded), f"missing param decl token"
         # Line 28: `helper` call is function (6)
-        assert any(l == 28 and tt == 6 for (l, c, ln, tt, tm) in decoded), f"missing fn call token"
+        assert any(l == 26 and tt == 6 for (l, c, ln, tt, tm) in decoded), f"missing fn call token"
         # Line 29: `c` is mutable variable (10, mod & 4), `add` is method (7)
-        assert any(l == 29 and tt == 10 and (tm & 4) for (l, c, ln, tt, tm) in decoded), f"missing mut var token"
-        assert any(l == 29 and tt == 7 for (l, c, ln, tt, tm) in decoded), f"missing method call token"
+        assert any(l == 27 and tt == 10 and (tm & 4) for (l, c, ln, tt, tm) in decoded), f"missing mut var token"
+        assert any(l == 27 and tt == 7 for (l, c, ln, tt, tm) in decoded), f"missing method call token"
 
         # 15. inlayHint -> inferred `: int` on `r1 := helper(...)` & `r2 := c.add(...)` (and skips obvious `c := Counter{...}`).
         send(
@@ -2616,15 +2612,15 @@ def test_phase0_and_phase1(lsp_bin: Path, tmp_dir: Path) -> None:
                 "method": "textDocument/inlayHint",
                 "params": {
                     "textDocument": {"uri": src_uri},
-                    "range": {"start": {"line": 25, "character": 0}, "end": {"line": 33, "character": 0}},
+                    "range": {"start": {"line": 23, "character": 0}, "end": {"line": 31, "character": 0}},
                 },
             }
         )
         hints = read_frame(proc.stdout)["result"]
         type_hints = [h for h in hints if isinstance(h.get("data"), dict) and h["data"].get("kind") == "type"]
-        assert any(h["position"]["line"] == 28 and h["label"] == ": int" for h in type_hints), f"expected `: int` hint on r1: {hints}"
-        assert any(h["position"]["line"] == 29 and h["label"] == ": int" for h in type_hints), f"expected `: int` hint on r2: {hints}"
-        assert not any(h["position"]["line"] == 26 for h in type_hints), f"should skip obvious struct constructor on c: {hints}"
+        assert any(h["position"]["line"] == 26 and h["label"] == ": int" for h in type_hints), f"expected `: int` hint on r1: {hints}"
+        assert any(h["position"]["line"] == 27 and h["label"] == ": int" for h in type_hints), f"expected `: int` hint on r2: {hints}"
+        assert not any(h["position"]["line"] == 24 for h in type_hints), f"should skip obvious struct constructor on c: {hints}"
 
         # 15b. inlayHint/resolve on a local type (`Counter`) -> returns full struct hover tooltip + definition location.
         send(
@@ -2663,7 +2659,7 @@ def test_phase0_and_phase1(lsp_bin: Path, tmp_dir: Path) -> None:
             }
         )
         lenses = read_frame(proc.stdout)["result"]
-        assert len(lenses) == 1 and lenses[0]["range"]["start"]["line"] == 25, f"bad codeLens: {lenses}"
+        assert len(lenses) == 1 and lenses[0]["range"]["start"]["line"] == 23, f"bad codeLens: {lenses}"
         assert lenses[0]["command"]["command"] == "denim.runFile"
 
         # 17. Inlay hints stability across >15 bindings when scrolling overlapping ranges.

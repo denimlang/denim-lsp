@@ -19,6 +19,117 @@ struct JsonNode {
 
 struct JsonDoc {
     nodes: [..]JsonNode
+
+    fn node_raw_slice(self, src: []u8, idx: int) -> []u8 {
+        if idx < 0 || idx >= self.nodes.len {
+            return src[0..0]
+        }
+        n := self.nodes[idx]
+        if n.start < 0 || n.end < n.start || n.end > src.len {
+            return src[0..0]
+        }
+        return src[n.start..n.end]
+    }
+
+    // Returns exact JSON token bytes for `id` (including quotes for string ids).
+    fn node_json_token(self, src: []u8, idx: int) -> []u8 {
+        if idx < 0 || idx >= self.nodes.len {
+            return src[0..0]
+        }
+        n := self.nodes[idx]
+        switch n.kind {
+            case .String:
+                lo := n.start - 1
+                hi := n.end + 1
+                if lo >= 0 && hi >= lo && hi <= src.len {
+                    return src[lo..hi]
+                }
+                return src[0..0]
+            default:
+                return self.node_raw_slice(src, idx)
+        }
+    }
+
+    fn node_string_bytes(self, src: []u8, idx: int) -> Option[[..]u8] {
+        if idx < 0 || idx >= self.nodes.len {
+            return None
+        }
+        if self.nodes[idx].kind != .String {
+            return None
+        }
+        raw := self.node_raw_slice(src, idx)
+        return json_unescape_slice(raw)
+    }
+
+    fn node_string_eq(self, src: []u8, idx: int, want: []u8) -> bool {
+        if idx < 0 || idx >= self.nodes.len {
+            return false
+        }
+        if self.nodes[idx].kind != .String {
+            return false
+        }
+        raw := self.node_raw_slice(src, idx)
+        mut has_bs := false
+        for b in raw {
+            if b == '\\' {
+                has_bs = true
+                break
+            }
+        }
+        if !has_bs {
+            return bytes_eq(raw, want)
+        }
+        decoded := json_unescape_slice(raw) or { return false }
+        return bytes_eq(decoded, want)
+    }
+
+    fn node_int(self, src: []u8, idx: int) -> Option[int] {
+        if idx < 0 || idx >= self.nodes.len {
+            return None
+        }
+        if self.nodes[idx].kind != .Number {
+            return None
+        }
+        return parse_signed_int(self.node_raw_slice(src, idx))
+    }
+
+    fn node_bool(self, src: []u8, idx: int) -> Option[bool] {
+        if idx < 0 || idx >= self.nodes.len {
+            return None
+        }
+        if self.nodes[idx].kind != .Bool {
+            return None
+        }
+        raw := self.node_raw_slice(src, idx)
+        if bytes_eq(raw, "true") {
+            return true
+        }
+        if bytes_eq(raw, "false") {
+            return false
+        }
+        return None
+    }
+
+    fn obj_get(self, src: []u8, obj_idx: int, key: []u8) -> Option[int] {
+        if obj_idx < 0 || obj_idx >= self.nodes.len {
+            return None
+        }
+        if self.nodes[obj_idx].kind != .Object {
+            return None
+        }
+        mut k := self.nodes[obj_idx].first_child
+        for k >= 0 && k < self.nodes.len {
+            val := self.nodes[k].next_sibling
+            if val < 0 || val >= self.nodes.len {
+                break
+            }
+            if self.node_string_eq(src, k, key) {
+                return val
+            }
+            k = self.nodes[val].next_sibling
+        }
+        return None
+    }
 }
 
 enum JsonError {
@@ -47,11 +158,7 @@ struct JsonParser {
     pos: int
     depth: int
     nodes: [..]JsonNode
-}
 
-const JSON_MAX_DEPTH: int = 128
-
-impl JsonParser {
     fn new() -> JsonParser {
         return JsonParser{
             pos: 0,
@@ -291,6 +398,8 @@ impl JsonParser {
     }
 }
 
+const JSON_MAX_DEPTH: int = 128
+
 fn json_parse(src: []u8) -> Result[JsonDoc, JsonError] {
     mut p := JsonParser.new()
     _ := p.parse_value(src)?
@@ -362,119 +471,6 @@ fn json_unescape_slice(raw: []u8) -> Option[[..]u8] {
         }
     }
     return out
-}
-
-impl JsonDoc {
-    fn node_raw_slice(self, src: []u8, idx: int) -> []u8 {
-        if idx < 0 || idx >= self.nodes.len {
-            return src[0..0]
-        }
-        n := self.nodes[idx]
-        if n.start < 0 || n.end < n.start || n.end > src.len {
-            return src[0..0]
-        }
-        return src[n.start..n.end]
-    }
-
-    // Returns exact JSON token bytes for `id` (including quotes for string ids).
-    fn node_json_token(self, src: []u8, idx: int) -> []u8 {
-        if idx < 0 || idx >= self.nodes.len {
-            return src[0..0]
-        }
-        n := self.nodes[idx]
-        switch n.kind {
-            case .String:
-                lo := n.start - 1
-                hi := n.end + 1
-                if lo >= 0 && hi >= lo && hi <= src.len {
-                    return src[lo..hi]
-                }
-                return src[0..0]
-            default:
-                return self.node_raw_slice(src, idx)
-        }
-    }
-
-    fn node_string_bytes(self, src: []u8, idx: int) -> Option[[..]u8] {
-        if idx < 0 || idx >= self.nodes.len {
-            return None
-        }
-        if self.nodes[idx].kind != .String {
-            return None
-        }
-        raw := self.node_raw_slice(src, idx)
-        return json_unescape_slice(raw)
-    }
-
-    fn node_string_eq(self, src: []u8, idx: int, target: []u8) -> bool {
-        if idx < 0 || idx >= self.nodes.len {
-            return false
-        }
-        if self.nodes[idx].kind != .String {
-            return false
-        }
-        raw := self.node_raw_slice(src, idx)
-        mut has_bs := false
-        for b in raw {
-            if b == '\\' {
-                has_bs = true
-                break
-            }
-        }
-        if !has_bs {
-            return bytes_eq(raw, target)
-        }
-        decoded := json_unescape_slice(raw) or { return false }
-        return bytes_eq(decoded, target)
-    }
-
-    fn node_int(self, src: []u8, idx: int) -> Option[int] {
-        if idx < 0 || idx >= self.nodes.len {
-            return None
-        }
-        if self.nodes[idx].kind != .Number {
-            return None
-        }
-        return parse_signed_int(self.node_raw_slice(src, idx))
-    }
-
-    fn node_bool(self, src: []u8, idx: int) -> Option[bool] {
-        if idx < 0 || idx >= self.nodes.len {
-            return None
-        }
-        if self.nodes[idx].kind != .Bool {
-            return None
-        }
-        raw := self.node_raw_slice(src, idx)
-        if bytes_eq(raw, "true") {
-            return true
-        }
-        if bytes_eq(raw, "false") {
-            return false
-        }
-        return None
-    }
-
-    fn obj_get(self, src: []u8, obj_idx: int, key: []u8) -> Option[int] {
-        if obj_idx < 0 || obj_idx >= self.nodes.len {
-            return None
-        }
-        if self.nodes[obj_idx].kind != .Object {
-            return None
-        }
-        mut k := self.nodes[obj_idx].first_child
-        for k >= 0 && k < self.nodes.len {
-            val := self.nodes[k].next_sibling
-            if val < 0 || val >= self.nodes.len {
-                break
-            }
-            if self.node_string_eq(src, k, key) {
-                return val
-            }
-            k = self.nodes[val].next_sibling
-        }
-        return None
-    }
 }
 
 fn hex_digit_u8(v: int) -> u8 {

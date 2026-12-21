@@ -209,15 +209,6 @@
           }
         },
         {
-          "match": "\\b(impl)\\s+([A-Z][A-Za-z0-9_]*)(?:\\s+(for)\\s+([A-Z][A-Za-z0-9_]*))?",
-          "captures": {
-            "1": { "name": "storage.type.impl.denim" },
-            "2": { "name": "entity.name.type.denim" },
-            "3": { "name": "keyword.control.for.denim" },
-            "4": { "name": "entity.name.type.denim" }
-          }
-        },
-        {
           "match": "\\b(?:(pub)\\s+)?(type)\\s+([A-Z][A-Za-z0-9_]*)(?:\\s*(=)\\s*(distinct)\\b)?",
           "captures": {
             "1": { "name": "storage.modifier.denim" },
@@ -279,7 +270,7 @@
         },
         {
           "name": "storage.type.denim",
-          "match": "\\b(?:fn|struct|enum|impl|concept|const|type|test)\\b"
+          "match": "\\b(?:fn|struct|enum|concept|const|type|test)\\b"
         },
         {
           "name": "keyword.control.import.denim",

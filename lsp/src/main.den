@@ -44,213 +44,7 @@ struct Server {
     workspace_roots: [..][..]u8
     pkg_symbols: [..]PkgSymbol
     meta: CompilerMeta
-}
 
-struct RefLoc {
-    uri: [..]u8
-    start_line: int
-    start_char: int
-    end_line: int
-    end_char: int
-}
-
-fn pos_le(l1: int, c1: int, l2: int, c2: int) -> bool {
-    return l1 < l2 || (l1 == l2 && c1 <= c2)
-}
-
-fn ranges_overlap(
-    s1l: int, s1c: int, e1l: int, e1c: int
-    s2l: int, s2c: int, e2l: int, e2c: int
-) -> bool {
-    return pos_le(s1l, s1c, e2l, e2c) && pos_le(s2l, s2c, e1l, e1c)
-}
-
-fn append_check_hover(mut md: [..]u8, chk: LspCheck) {
-    if md.len > 0 {
-        buf_push_bytes(mut md, "\n\n")
-    }
-    if chk.kind.len > 0 {
-        buf_push_bytes(mut md, chk.kind)
-        buf_push_bytes(mut md, " check: ")
-    } else {
-        buf_push_bytes(mut md, "check: ")
-    }
-    if chk.proved {
-        buf_push_bytes(mut md, "proved")
-        return
-    }
-    buf_push_bytes(mut md, "runtime")
-    has_details := chk.known.len > 0 || chk.missing.len > 0
-    if has_details {
-        md.push('\n')
-    }
-    for i in 0..chk.known.len {
-        buf_push_bytes(mut md, "\n- known: ")
-        buf_push_bytes(mut md, chk.known[i])
-    }
-    if chk.missing.len > 0 {
-        buf_push_bytes(mut md, "\n- missing: ")
-        buf_push_bytes(mut md, chk.missing)
-    }
-}
-
-fn append_sema_hover(mut md: [..]u8, info: HoverInfo) {
-    if info.code.len > 0 {
-        compact := compact_hover_code(info.code)
-        buf_push_bytes(mut md, "```denim\n")
-        buf_push_bytes(mut md, compact)
-        buf_push_bytes(mut md, "\n```")
-    }
-    if info.doc.len > 0 {
-        if md.len > 0 {
-            buf_push_bytes(mut md, "\n\n")
-        }
-        buf_push_bytes(mut md, info.doc)
-    }
-    if info.package.len > 0 {
-        if md.len > 0 {
-            buf_push_bytes(mut md, "\n\n")
-        }
-        buf_push_bytes(mut md, "· ")
-        buf_push_bytes(mut md, info.package)
-    }
-    if info.facts.len > 0 {
-        if md.len > 0 {
-            buf_push_bytes(mut md, "\n\n")
-        }
-        buf_push_bytes(mut md, "known")
-        for i in 0..info.facts.len {
-            md.push('\n')
-            buf_push_bytes(mut md, info.facts[i])
-        }
-    }
-}
-
-fn is_ident_ascii(b: u8) -> bool {
-    return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
-}
-
-fn snippet_filter_text(
-    text: []u8
-    pos_line: int
-    replace_start_col: int
-    pos_char: int
-    label: []u8
-) -> [..]u8 {
-    mut line_start := 0
-    mut cur_line := 0
-    for line_start < text.len && cur_line < pos_line {
-        if text[line_start] == '\n' {
-            cur_line += 1
-        }
-        line_start += 1
-    }
-    mut start_off := line_start + replace_start_col - 1
-    if start_off < line_start {
-        start_off = line_start
-    }
-    if start_off > text.len {
-        start_off = text.len
-    }
-    mut cursor_off := line_utf16_to_byte_offset(text, pos_line, pos_char)
-    if cursor_off < start_off {
-        cursor_off = start_off
-    }
-    if cursor_off > text.len {
-        cursor_off = text.len
-    }
-    mut dot_end := cursor_off
-    for dot_end > start_off && is_ident_ascii(text[dot_end - 1]) {
-        dot_end -= 1
-    }
-    mut out := list()
-    buf_push_bytes(mut out, text[start_off..dot_end])
-    buf_push_bytes(mut out, label)
-    return out
-}
-
-fn push_completion_item(
-    mut out: [..]u8
-    emitted: int
-    text: []u8
-    pos_line: int
-    pos_char: int
-    item: LspCompItem
-) {
-    if emitted > 0 {
-        out.push(',')
-    }
-    buf_push_bytes(mut out, `{"label":`)
-    json_push_str(mut out, item.label)
-    buf_push_bytes(mut out, `,"kind":`)
-    buf_push_int(mut out, item.kind)
-    if item.detail.len > 0 {
-        buf_push_bytes(mut out, `,"detail":`)
-        json_push_str(mut out, item.detail)
-    }
-    if item.doc.len > 0 {
-        buf_push_bytes(mut out, `,"documentation":{"kind":"markdown","value":`)
-        json_push_str(mut out, item.doc)
-        out.push('}')
-    }
-    if item.sort_text.len > 0 {
-        buf_push_bytes(mut out, `,"sortText":`)
-        json_push_str(mut out, item.sort_text)
-    }
-    if item.snippet.len > 0 {
-        buf_push_bytes(mut out, `,"insertTextFormat":2`)
-        if item.replace_start > 0 {
-            filter := snippet_filter_text(text, pos_line, item.replace_start, pos_char, item.label)
-            if filter.len > 0 {
-                buf_push_bytes(mut out, `,"filterText":`)
-                json_push_str(mut out, filter)
-            }
-            start_char := utf8_col_to_utf16(text, pos_line + 1, item.replace_start)
-            buf_push_bytes(mut out, `,"textEdit":{"range":{"start":{"line":`)
-            buf_push_int(mut out, pos_line)
-            buf_push_bytes(mut out, `,"character":`)
-            buf_push_int(mut out, start_char)
-            buf_push_bytes(mut out, `},"end":{"line":`)
-            buf_push_int(mut out, pos_line)
-            buf_push_bytes(mut out, `,"character":`)
-            buf_push_int(mut out, pos_char)
-            buf_push_bytes(mut out, `}},"newText":`)
-            json_push_str(mut out, item.snippet)
-            out.push('}')
-        } else {
-            buf_push_bytes(mut out, `,"insertText":`)
-            json_push_str(mut out, item.snippet)
-        }
-    }
-    out.push('}')
-}
-
-fn code_action_wants_quickfix(doc: JsonDoc, src: []u8, params_idx: int) -> bool {
-    ctx_idx := doc.obj_get(src, params_idx, "context") or { return true }
-    only_idx := doc.obj_get(src, ctx_idx, "only") or { return true }
-    if doc.nodes[only_idx].kind != .Array {
-        return true
-    }
-    mut cur := doc.nodes[only_idx].first_child
-    if cur < 0 {
-        return true
-    }
-    for cur >= 0 && cur < doc.nodes.len {
-        next := doc.nodes[cur].next_sibling
-        if doc.node_string_eq(src, cur, "quickfix") || doc.node_string_eq(src, cur, "") {
-            return true
-        }
-        if kind_str := doc.node_string_bytes(src, cur) {
-            if bytes_starts_with(kind_str, "quickfix.") {
-                return true
-            }
-        }
-        cur = next
-    }
-    return false
-}
-
-impl Server {
     fn new(own out: io.Stream) -> Server {
         return Server{
             initialized: false,
@@ -1816,7 +1610,7 @@ impl Server {
             ftext := self.read_doc_or_disk(fpath) or {
                 continue
             }
-            matches := scan_impl_locations(ftext, target_name)
+            matches := scan_type_locations(ftext, target_name)
             if matches.len == 0 {
                 continue
             }
@@ -2899,6 +2693,210 @@ impl Server {
         }
         return .Continue
     }
+}
+
+struct RefLoc {
+    uri: [..]u8
+    start_line: int
+    start_char: int
+    end_line: int
+    end_char: int
+}
+
+fn pos_le(l1: int, c1: int, l2: int, c2: int) -> bool {
+    return l1 < l2 || (l1 == l2 && c1 <= c2)
+}
+
+fn ranges_overlap(
+    s1l: int, s1c: int, e1l: int, e1c: int
+    s2l: int, s2c: int, e2l: int, e2c: int
+) -> bool {
+    return pos_le(s1l, s1c, e2l, e2c) && pos_le(s2l, s2c, e1l, e1c)
+}
+
+fn append_check_hover(mut md: [..]u8, chk: LspCheck) {
+    if md.len > 0 {
+        buf_push_bytes(mut md, "\n\n")
+    }
+    if chk.kind.len > 0 {
+        buf_push_bytes(mut md, chk.kind)
+        buf_push_bytes(mut md, " check: ")
+    } else {
+        buf_push_bytes(mut md, "check: ")
+    }
+    if chk.proved {
+        buf_push_bytes(mut md, "proved")
+        return
+    }
+    buf_push_bytes(mut md, "runtime")
+    has_details := chk.known.len > 0 || chk.missing.len > 0
+    if has_details {
+        md.push('\n')
+    }
+    for i in 0..chk.known.len {
+        buf_push_bytes(mut md, "\n- known: ")
+        buf_push_bytes(mut md, chk.known[i])
+    }
+    if chk.missing.len > 0 {
+        buf_push_bytes(mut md, "\n- missing: ")
+        buf_push_bytes(mut md, chk.missing)
+    }
+}
+
+fn append_sema_hover(mut md: [..]u8, info: HoverInfo) {
+    if info.code.len > 0 {
+        compact := compact_hover_code(info.code)
+        buf_push_bytes(mut md, "```denim\n")
+        buf_push_bytes(mut md, compact)
+        buf_push_bytes(mut md, "\n```")
+    }
+    if info.doc.len > 0 {
+        if md.len > 0 {
+            buf_push_bytes(mut md, "\n\n")
+        }
+        buf_push_bytes(mut md, info.doc)
+    }
+    if info.package.len > 0 {
+        if md.len > 0 {
+            buf_push_bytes(mut md, "\n\n")
+        }
+        buf_push_bytes(mut md, "· ")
+        buf_push_bytes(mut md, info.package)
+    }
+    if info.facts.len > 0 {
+        if md.len > 0 {
+            buf_push_bytes(mut md, "\n\n")
+        }
+        buf_push_bytes(mut md, "known")
+        for i in 0..info.facts.len {
+            md.push('\n')
+            buf_push_bytes(mut md, info.facts[i])
+        }
+    }
+}
+
+fn is_ident_ascii(b: u8) -> bool {
+    return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+fn snippet_filter_text(
+    text: []u8
+    pos_line: int
+    replace_start_col: int
+    pos_char: int
+    label: []u8
+) -> [..]u8 {
+    mut line_start := 0
+    mut cur_line := 0
+    for line_start < text.len && cur_line < pos_line {
+        if text[line_start] == '\n' {
+            cur_line += 1
+        }
+        line_start += 1
+    }
+    mut start_off := line_start + replace_start_col - 1
+    if start_off < line_start {
+        start_off = line_start
+    }
+    if start_off > text.len {
+        start_off = text.len
+    }
+    mut cursor_off := line_utf16_to_byte_offset(text, pos_line, pos_char)
+    if cursor_off < start_off {
+        cursor_off = start_off
+    }
+    if cursor_off > text.len {
+        cursor_off = text.len
+    }
+    mut dot_end := cursor_off
+    for dot_end > start_off && is_ident_ascii(text[dot_end - 1]) {
+        dot_end -= 1
+    }
+    mut out := list()
+    buf_push_bytes(mut out, text[start_off..dot_end])
+    buf_push_bytes(mut out, label)
+    return out
+}
+
+fn push_completion_item(
+    mut out: [..]u8
+    emitted: int
+    text: []u8
+    pos_line: int
+    pos_char: int
+    item: LspCompItem
+) {
+    if emitted > 0 {
+        out.push(',')
+    }
+    buf_push_bytes(mut out, `{"label":`)
+    json_push_str(mut out, item.label)
+    buf_push_bytes(mut out, `,"kind":`)
+    buf_push_int(mut out, item.kind)
+    if item.detail.len > 0 {
+        buf_push_bytes(mut out, `,"detail":`)
+        json_push_str(mut out, item.detail)
+    }
+    if item.doc.len > 0 {
+        buf_push_bytes(mut out, `,"documentation":{"kind":"markdown","value":`)
+        json_push_str(mut out, item.doc)
+        out.push('}')
+    }
+    if item.sort_text.len > 0 {
+        buf_push_bytes(mut out, `,"sortText":`)
+        json_push_str(mut out, item.sort_text)
+    }
+    if item.snippet.len > 0 {
+        buf_push_bytes(mut out, `,"insertTextFormat":2`)
+        if item.replace_start > 0 {
+            filter := snippet_filter_text(text, pos_line, item.replace_start, pos_char, item.label)
+            if filter.len > 0 {
+                buf_push_bytes(mut out, `,"filterText":`)
+                json_push_str(mut out, filter)
+            }
+            start_char := utf8_col_to_utf16(text, pos_line + 1, item.replace_start)
+            buf_push_bytes(mut out, `,"textEdit":{"range":{"start":{"line":`)
+            buf_push_int(mut out, pos_line)
+            buf_push_bytes(mut out, `,"character":`)
+            buf_push_int(mut out, start_char)
+            buf_push_bytes(mut out, `},"end":{"line":`)
+            buf_push_int(mut out, pos_line)
+            buf_push_bytes(mut out, `,"character":`)
+            buf_push_int(mut out, pos_char)
+            buf_push_bytes(mut out, `}},"newText":`)
+            json_push_str(mut out, item.snippet)
+            out.push('}')
+        } else {
+            buf_push_bytes(mut out, `,"insertText":`)
+            json_push_str(mut out, item.snippet)
+        }
+    }
+    out.push('}')
+}
+
+fn code_action_wants_quickfix(doc: JsonDoc, src: []u8, params_idx: int) -> bool {
+    ctx_idx := doc.obj_get(src, params_idx, "context") or { return true }
+    only_idx := doc.obj_get(src, ctx_idx, "only") or { return true }
+    if doc.nodes[only_idx].kind != .Array {
+        return true
+    }
+    mut cur := doc.nodes[only_idx].first_child
+    if cur < 0 {
+        return true
+    }
+    for cur >= 0 && cur < doc.nodes.len {
+        next := doc.nodes[cur].next_sibling
+        if doc.node_string_eq(src, cur, "quickfix") || doc.node_string_eq(src, cur, "") {
+            return true
+        }
+        if kind_str := doc.node_string_bytes(src, cur) {
+            if bytes_starts_with(kind_str, "quickfix.") {
+                return true
+            }
+        }
+        cur = next
+    }
+    return false
 }
 
 fn main() -> int {

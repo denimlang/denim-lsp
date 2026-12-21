@@ -26,16 +26,14 @@
     ],
     "description": "Enum declaration"
   },
-  "Impl": {
-    "prefix": "impl",
+  "Method": {
+    "prefix": "method",
     "body": [
-      "impl ${1:Type} {",
-      "\tfn ${2:method}(self) -> ${3:int} {",
-      "\t\t$0",
-      "\t}",
+      "fn ${1:method}(self) -> ${2:int} {",
+      "\t$0",
       "}"
     ],
-    "description": "Method implementation block"
+    "description": "Method, written inside its type"
   },
   "Switch": {
     "prefix": "switch",

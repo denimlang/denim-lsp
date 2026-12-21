@@ -15,21 +15,7 @@ const READER_CAP: int = 65536
 
 struct FrameReader {
     reader: io.Reader
-}
 
-fn trim_ascii_ws(bs: []u8) -> []u8 {
-    mut lo := 0
-    mut hi := bs.len
-    for lo < hi && (bs[lo] == ' ' || bs[lo] == '\t' || bs[lo] == '\r') {
-        lo += 1
-    }
-    for hi > lo && (bs[hi - 1] == ' ' || bs[hi - 1] == '\t' || bs[hi - 1] == '\r') {
-        hi -= 1
-    }
-    return bs[lo..hi]
-}
-
-impl FrameReader {
     fn new(own stream: io.Stream) -> FrameReader {
         return FrameReader{
             reader: io.reader(own stream, READER_CAP),
@@ -112,6 +98,18 @@ impl FrameReader {
         }
         return self.read_message()
     }
+}
+
+fn trim_ascii_ws(bs: []u8) -> []u8 {
+    mut lo := 0
+    mut hi := bs.len
+    for lo < hi && (bs[lo] == ' ' || bs[lo] == '\t' || bs[lo] == '\r') {
+        lo += 1
+    }
+    for hi > lo && (bs[hi - 1] == ' ' || bs[hi - 1] == '\t' || bs[hi - 1] == '\r') {
+        hi -= 1
+    }
+    return bs[lo..hi]
 }
 
 fn write_message(stream: io.Stream, body: []u8) -> Result[void, io.Error] {

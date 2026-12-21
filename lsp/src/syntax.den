@@ -71,7 +71,7 @@ struct ChildSym {
     sel_end_char: int
 }
 
-struct ImplMatch {
+struct TypeMatch {
     start_line: int
     start_char: int
     end_line: int
@@ -130,7 +130,7 @@ fn is_denim_keyword(bs: []u8) -> bool {
     if bs.len == 0 {
         return false
     }
-    if bytes_eq(bs, "fn") || bytes_eq(bs, "struct") || bytes_eq(bs, "enum") || bytes_eq(bs, "impl") {
+    if bytes_eq(bs, "fn") || bytes_eq(bs, "struct") || bytes_eq(bs, "enum") {
         return true
     }
     if bytes_eq(bs, "concept") || bytes_eq(bs, "type") || bytes_eq(bs, "const") || bytes_eq(bs, "use") {
@@ -1013,49 +1013,47 @@ fn extract_type_name_from_hover(code: []u8) -> Option[[..]u8] {
 }
 
 // ---------------------------------------------------------------------------
-// Implementation Scanner (`impl Type`, `impl Concept for Type`)
+// Type Declaration Scanner (`struct X`, `enum X`, `type X`)
 // ---------------------------------------------------------------------------
 
-fn scan_impl_locations(text: []u8, target_name: []u8) -> [..]ImplMatch {
+// Finds where `target_name` is declared. Its methods are written there too, so this is also
+// the answer to "go to implementation".
+fn scan_type_locations(text: []u8, target_name: []u8) -> [..]TypeMatch {
     mut out := list()
-    if target_name.len == 0 {
-        return out
-    }
     tokens := scan_tokens(text)
-    mut i := 0
-    for i < tokens.len {
+    mut brace_depth := 0
+    for i in 0..tokens.len {
         t := tokens[i]
-        if t.kind == .Ident && bytes_eq(text[t.start..t.end], "impl") {
-            // Scan header up to `{`.
-            mut j := i + 1
-            mut matched_tok := -1
-            for j < tokens.len {
-                tj := tokens[j]
-                if tj.kind == .LBrace {
-                    break
-                }
-                if tj.kind == .Ident && bytes_eq(text[tj.start..tj.end], target_name) {
-                    matched_tok = j
-                }
-                j += 1
-            }
-            if matched_tok >= 0 {
-                mt := tokens[matched_tok]
-                sp := byte_offset_to_lsp_pos(text, mt.start)
-                ep := byte_offset_to_lsp_pos(text, mt.end)
-                m := ImplMatch{
-                    start_line: sp.line,
-                    start_char: sp.character,
-                    end_line: ep.line,
-                    end_char: ep.character,
-                }
-                out.push(m)
-            }
-            i = j
+        if t.kind == .LBrace {
+            brace_depth += 1
+        } else if t.kind == .RBrace && brace_depth > 0 {
+            brace_depth -= 1
         }
-        i += 1
+        if brace_depth != 0 || t.kind != .Ident || !is_type_decl_word(text[t.start..t.end]) {
+            continue
+        }
+        nxt := next_code_token_idx(tokens, i)
+        if nxt < 0 || tokens[nxt].kind != .Ident {
+            continue
+        }
+        nt := tokens[nxt]
+        if bytes_eq(text[nt.start..nt.end], target_name) {
+            sp := byte_offset_to_lsp_pos(text, nt.start)
+            ep := byte_offset_to_lsp_pos(text, nt.end)
+            m := TypeMatch{
+                start_line: sp.line,
+                start_char: sp.character,
+                end_line: ep.line,
+                end_char: ep.character,
+            }
+            out.push(m)
+        }
     }
     return out
+}
+
+fn is_type_decl_word(name: []u8) -> bool {
+    return bytes_eq(name, "struct") || bytes_eq(name, "enum") || bytes_eq(name, "type")
 }
 
 // ---------------------------------------------------------------------------
@@ -1192,8 +1190,6 @@ fn collect_semantic_tokens(
     mut prev_col := 0
 
     mut brace_depth := 0
-    mut in_impl := false
-    mut impl_depth := -1
     mut in_struct_body := false
     mut struct_depth := -1
     mut in_enum_body := false
@@ -1215,10 +1211,6 @@ fn collect_semantic_tokens(
             continue
         }
         if t.kind == .RBrace {
-            if in_impl && brace_depth == impl_depth {
-                in_impl = false
-                impl_depth = -1
-            }
             if in_struct_body && brace_depth == struct_depth {
                 in_struct_body = false
                 struct_depth = -1
@@ -1261,11 +1253,6 @@ fn collect_semantic_tokens(
             use_stmt_line = t.line
             continue
         }
-        if bytes_eq(name, "impl") {
-            in_impl = true
-            impl_depth = brace_depth + 1
-            continue
-        }
         if bytes_eq(name, "struct") {
             in_struct_body = true
             struct_depth = brace_depth + 1
@@ -1302,7 +1289,7 @@ fn collect_semantic_tokens(
         if t.line == use_stmt_line {
             tok_type = 0 // namespace
         } else if bytes_eq(prev_kw, "fn") {
-            tok_type = if in_impl then 7 else 6 // method or function
+            tok_type = if brace_depth > 0 then 7 else 6 // method or function
             tok_mod = 1 // declaration
         } else if bytes_eq(prev_kw, "struct") {
             tok_type = 2 // struct
@@ -1650,7 +1637,7 @@ fn scan_file_top_symbols(file_path: []u8, text: []u8) -> [..]WorkspaceSym {
     mut out := list()
     tokens := scan_tokens(text)
     mut brace_depth := 0
-    mut current_impl := list()
+    mut current_type := list()
     mut i := 0
     for i < tokens.len {
         t := tokens[i]
@@ -1664,28 +1651,14 @@ fn scan_file_top_symbols(file_path: []u8, text: []u8) -> [..]WorkspaceSym {
                 brace_depth -= 1
             }
             if brace_depth == 0 {
-                current_impl.clear()
+                current_type.clear()
             }
             i += 1
             continue
         }
         if t.kind == .Ident {
             kw := text[t.start..t.end]
-            if brace_depth == 0 && bytes_eq(kw, "impl") {
-                // Capture target type name before `{`.
-                mut j := i + 1
-                mut last_type := list()
-                for j < tokens.len && tokens[j].kind != .LBrace {
-                    if tokens[j].kind == .Ident {
-                        id := text[tokens[j].start..tokens[j].end]
-                        if !bytes_eq(id, "for") && !is_denim_keyword(id) {
-                            last_type = bytes_clone(id)
-                        }
-                    }
-                    j += 1
-                }
-                current_impl = own last_type
-            } else if brace_depth == 0 && (bytes_eq(kw, "fn") || bytes_eq(kw, "struct") || bytes_eq(kw, "enum") || bytes_eq(kw, "concept") || bytes_eq(kw, "type") || bytes_eq(kw, "const")) {
+            if brace_depth == 0 && (bytes_eq(kw, "fn") || bytes_eq(kw, "struct") || bytes_eq(kw, "enum") || bytes_eq(kw, "concept") || bytes_eq(kw, "type") || bytes_eq(kw, "const")) {
                 nxt := next_code_token_idx(tokens, i)
                 if nxt >= 0 && tokens[nxt].kind == .Ident {
                     nt := tokens[nxt]
@@ -1703,8 +1676,11 @@ fn scan_file_top_symbols(file_path: []u8, text: []u8) -> [..]WorkspaceSym {
                         end_char: ep.character,
                     }
                     out.push(own ws)
+                    if is_type_decl_word(kw) {
+                        current_type = bytes_clone(text[nt.start..nt.end])
+                    }
                 }
-            } else if brace_depth == 1 && current_impl.len > 0 && bytes_eq(kw, "fn") {
+            } else if brace_depth == 1 && current_type.len > 0 && bytes_eq(kw, "fn") {
                 nxt := next_code_token_idx(tokens, i)
                 if nxt >= 0 && tokens[nxt].kind == .Ident {
                     nt := tokens[nxt]
@@ -1712,7 +1688,7 @@ fn scan_file_top_symbols(file_path: []u8, text: []u8) -> [..]WorkspaceSym {
                     ep := byte_offset_to_lsp_pos(text, nt.end)
                     ws := WorkspaceSym{
                         name: bytes_clone(text[nt.start..nt.end]),
-                        container: bytes_clone(current_impl),
+                        container: bytes_clone(current_type),
                         kind: 6,
                         file: bytes_clone(file_path),
                         start_line: sp.line,

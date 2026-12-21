@@ -212,7 +212,7 @@ async function main() {
       "        w.write_bytes(self)",
       "    }",
       "}",
-      "concept Show {",
+      "pub concept Show {",
       "    fn format(self, mut w: fmt.Writer)",
       "}",
       "// Greets the caller.",

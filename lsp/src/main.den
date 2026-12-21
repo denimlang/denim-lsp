@@ -664,6 +664,43 @@ struct Server {
                 buf_push_bytes(mut out, `}]}}}`)
             }
         }
+
+        // "claim `Show` here" comes from `denim check --json --actions` at the start of the range.
+        // Only a line that declares a type or a method can be offered one, so the others cost no query.
+        claim_col_1 := utf16_char_to_utf8_col(self.docs[idx].text, rsl, rsc)
+        wants_claims := line_declares_type_or_fn(self.docs[idx].text, rsl)
+        if !wants_claims {
+            out.push(']')
+            self.send_result(id_raw, out)
+            return
+        }
+        switch actions_document(self.denim_bin, self.docs[idx].path, self.docs[idx].text, rsl + 1, claim_col_1) {
+            case Ok(actions):
+                for i in 0..actions.len {
+                    a := actions[i]
+                    if emitted > 0 {
+                        out.push(',')
+                    }
+                    emitted += 1
+                    edit_char := utf8_col_to_utf16(self.docs[idx].text, a.line_1, a.col_1)
+                    buf_push_bytes(mut out, `{"title":`)
+                    json_push_str(mut out, a.title)
+                    buf_push_bytes(mut out, `,"kind":"quickfix","edit":{"changes":{`)
+                    json_push_str(mut out, uri)
+                    buf_push_bytes(mut out, `:[{"range":{"start":{"line":`)
+                    buf_push_int(mut out, a.line_1 - 1)
+                    buf_push_bytes(mut out, `,"character":`)
+                    buf_push_int(mut out, edit_char)
+                    buf_push_bytes(mut out, `},"end":{"line":`)
+                    buf_push_int(mut out, a.line_1 - 1)
+                    buf_push_bytes(mut out, `,"character":`)
+                    buf_push_int(mut out, edit_char)
+                    buf_push_bytes(mut out, `}},"newText":`)
+                    json_push_str(mut out, a.new_text)
+                    buf_push_bytes(mut out, `}]}}}`)
+                }
+            case Err(_):
+        }
         out.push(']')
         self.send_result(id_raw, out)
     }
@@ -2153,6 +2190,7 @@ struct Server {
             doc: list(),
             package: list(),
             facts: list(),
+            concepts: list(),
             has_range: false,
             line_1: 1,
             col_1: 1,
@@ -2763,6 +2801,20 @@ fn append_sema_hover(mut md: [..]u8, info: HoverInfo) {
         buf_push_bytes(mut md, "· ")
         buf_push_bytes(mut md, info.package)
     }
+    if info.concepts.len > 0 {
+        if md.len > 0 {
+            buf_push_bytes(mut md, "\n\n")
+        }
+        buf_push_bytes(mut md, "concepts")
+        for i in 0..info.concepts.len {
+            buf_push_bytes(mut md, "\n- `")
+            buf_push_bytes(mut md, info.concepts[i].name)
+            md.push('`')
+            if info.concepts[i].claimed {
+                buf_push_bytes(mut md, " (claimed)")
+            }
+        }
+    }
     if info.facts.len > 0 {
         if md.len > 0 {
             buf_push_bytes(mut md, "\n\n")
@@ -2872,6 +2924,18 @@ fn push_completion_item(
         }
     }
     out.push('}')
+}
+
+fn line_declares_type_or_fn(text: []u8, line_0based: int) -> bool {
+    mut at := line_utf16_to_byte_offset(text, line_0based, 0)
+    for at < text.len && (text[at] == ' ' || text[at] == '\t') {
+        at += 1
+    }
+    rest := text[at..]
+    if bytes_starts_with(rest, "pub ") {
+        return line_declares_type_or_fn(text[at + 4..], 0)
+    }
+    return bytes_starts_with(rest, "struct ") || bytes_starts_with(rest, "enum ") || bytes_starts_with(rest, "type ") || bytes_starts_with(rest, "fn ")
 }
 
 fn code_action_wants_quickfix(doc: JsonDoc, src: []u8, params_idx: int) -> bool {

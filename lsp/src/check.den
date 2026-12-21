@@ -86,11 +86,17 @@ struct DefLocation {
     end_col_1: int
 }
 
+struct HoverConcept {
+    name: [..]u8
+    claimed: bool
+}
+
 struct HoverInfo {
     code: [..]u8
     doc: [..]u8
     package: [..]u8
     facts: [..][..]u8
+    concepts: [..]HoverConcept
     has_range: bool
     line_1: int
     col_1: int
@@ -1145,6 +1151,95 @@ fn definition_document(
     }
 }
 
+// One "claim `Show` here" edit from `denim check --json --actions`: insert
+// `new_text` at the 1-based line and UTF-8 byte column.
+struct ClaimAction {
+    title: [..]u8
+    line_1: int
+    col_1: int
+    new_text: [..]u8
+}
+
+fn actions_document(
+    denim_bin_bytes: []u8
+    path_bytes: []u8
+    text_bytes: []u8
+    line_1: int
+    col_1: int
+) -> Result[[..]ClaimAction, CheckError] {
+    denim_bin_str := denim_bin_bytes.utf8() or _ {
+        return Err(.BytesToString)
+    }
+    path_str := path_bytes.utf8() or _ {
+        return Err(.BytesToString)
+    }
+    text_str := text_bytes.utf8() or _ {
+        return Err(.BytesToString)
+    }
+    pos_arg := "{line_1}:{col_1}"
+    out := proc.run(proc.Cmd{
+        bin: denim_bin_str,
+        args: list("check", "--json", "--actions", own pos_arg, "--stdin", own path_str),
+        dir: None,
+        input: text_str,
+    }) or e {
+        return Err(.Proc(own e))
+    }
+    if out.stdout.len == 0 {
+        return Err(.EmptyStdout(out.exit, own out.stderr))
+    }
+    doc := json_parse(out.stdout) or e {
+        pos := json_error_pos(e)
+        lc := byte_offset_to_line_col_1based(out.stdout, pos)
+        return Err(.BadJson(e, lc.line, lc.character, pos, own out.stderr))
+    }
+    if doc.nodes.len == 0 || doc.nodes[0].kind != .Object {
+        return Err(.BadShape("root value is not an object", own out.stderr))
+    }
+    list_idx := doc.obj_get(out.stdout, 0, "actions") or {
+        return Err(.BadShape("missing `actions` field", own out.stderr))
+    }
+    mut actions := list()
+    if doc.nodes[list_idx].kind != .Array {
+        return Err(.BadShape("`actions` is not an array", own out.stderr))
+    }
+    mut cur := doc.nodes[list_idx].first_child
+    for cur >= 0 && cur < doc.nodes.len {
+        next := doc.nodes[cur].next_sibling
+        title_idx := doc.obj_get(out.stdout, cur, "title") or {
+            return Err(.BadShape("missing `actions.title` field", own out.stderr))
+        }
+        title := doc.node_string_bytes(out.stdout, title_idx) or {
+            return Err(.BadShape("invalid `actions.title` field", own out.stderr))
+        }
+        edit_idx := doc.obj_get(out.stdout, cur, "edit") or {
+            return Err(.BadShape("missing `actions.edit` field", own out.stderr))
+        }
+        line_idx := doc.obj_get(out.stdout, edit_idx, "line") or {
+            return Err(.BadShape("missing `edit.line` field", own out.stderr))
+        }
+        col_idx := doc.obj_get(out.stdout, edit_idx, "col") or {
+            return Err(.BadShape("missing `edit.col` field", own out.stderr))
+        }
+        text_idx := doc.obj_get(out.stdout, edit_idx, "new_text") or {
+            return Err(.BadShape("missing `edit.new_text` field", own out.stderr))
+        }
+        new_text := doc.node_string_bytes(out.stdout, text_idx) or {
+            return Err(.BadShape("invalid `edit.new_text` field", own out.stderr))
+        }
+        action_line := doc.node_int(out.stdout, line_idx) or 1
+        action_col := doc.node_int(out.stdout, col_idx) or 1
+        actions.push(ClaimAction{
+            title: own title,
+            line_1: action_line,
+            col_1: action_col,
+            new_text: own new_text,
+        })
+        cur = next
+    }
+    return actions
+}
+
 fn hover_document(
     denim_bin_bytes: []u8
     path_bytes: []u8
@@ -1219,6 +1314,25 @@ fn hover_document(
             }
         }
     }
+    mut concepts := list()
+    if co_idx := doc.obj_get(out.stdout, hover_idx, "concepts") {
+        if doc.nodes[co_idx].kind == .Array {
+            mut cur := doc.nodes[co_idx].first_child
+            for cur >= 0 && cur < doc.nodes.len {
+                next := doc.nodes[cur].next_sibling
+                if name_idx := doc.obj_get(out.stdout, cur, "name") {
+                    if name := doc.node_string_bytes(out.stdout, name_idx) {
+                        claimed := switch doc.obj_get(out.stdout, cur, "claimed") {
+                            case Some(c_idx): doc.node_bool(out.stdout, c_idx) or false
+                            case None: false
+                        }
+                        concepts.push(HoverConcept{name: own name, claimed: claimed})
+                    }
+                }
+                cur = next
+            }
+        }
+    }
     mut has_range := false
     mut r_line_1 := 1
     mut r_col_1 := 1
@@ -1248,6 +1362,7 @@ fn hover_document(
         doc: own doc_text,
         package: own pkg,
         facts: own facts,
+        concepts: own concepts,
         has_range: has_range,
         line_1: r_line_1,
         col_1: r_col_1,

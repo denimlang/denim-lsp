@@ -2178,6 +2178,167 @@ def test_hover_sema(lsp_bin: Path, tmp_dir: Path) -> None:
             proc.wait()
 
 
+def test_concepts_hover_and_claim_quickfix(lsp_bin: Path, tmp_dir: Path) -> None:
+    """Hover lists the concepts a type or method meets; codeAction offers "claim `Show` here"."""
+    pkg_dir = tmp_dir / "claimpkg"
+    (pkg_dir / "src").mkdir(parents=True, exist_ok=True)
+    (pkg_dir / "package.toml").write_text(
+        '[package]\nname = "claimpkg"\nversion = "0.1.0"\n',
+        encoding="utf-8",
+    )
+    main_path = pkg_dir / "src" / "main.den"
+    main_src = (
+        "pub concept Show {\n"                         # line 0
+        "    fn show(self) -> int\n"               # line 1
+        "}\n"                                      # line 2
+        "\n"                                       # line 3
+        "pub struct Plain {\n"                         # line 4
+        "    a: int\n"                             # line 5
+        "\n"                                       # line 6
+        "    pub fn show(self) -> int {\n"             # line 7
+        "        return self.a\n"                  # line 8
+        "    }\n"                                  # line 9
+        "}\n"                                      # line 10
+        "\n"                                       # line 11
+        "pub struct Has: Key {\n"                      # line 12
+        "    a: int\n"                             # line 13
+        "\n"                                       # line 14
+        "    pub fn show(self) -> int {\n"             # line 15
+        "        return self.a\n"                  # line 16
+        "    }\n"                                  # line 17
+        "}\n"                                      # line 18
+        "\n"                                       # line 19
+        "pub type Al = int\n"                          # line 20
+        "\n"                                       # line 21
+        "pub fn main() {}\n"                           # line 22
+    )
+    main_path.write_text(main_src, encoding="utf-8")
+    main_uri = path_to_uri(main_path)
+
+    proc = subprocess.Popen(
+        [str(lsp_bin)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        bufsize=0,
+    )
+    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+    try:
+        proc.stdin.write(
+            encode_frame(
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {}}}
+            )
+            + encode_frame({"jsonrpc": "2.0", "method": "initialized", "params": {}})
+        )
+        proc.stdin.flush()
+        assert read_frame(proc.stdout)["id"] == 1
+        proc.stdin.write(
+            encode_frame(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/didOpen",
+                    "params": {
+                        "textDocument": {
+                            "uri": main_uri,
+                            "languageId": "denim",
+                            "version": 1,
+                            "text": main_src,
+                        }
+                    },
+                }
+            )
+        )
+        proc.stdin.flush()
+        diag = read_frame(proc.stdout)
+        assert diag["params"]["diagnostics"] == [], f"unexpected claimpkg diagnostics: {diag}"
+
+        next_id = [10]
+
+        def request(method: str, params: dict):
+            next_id[0] += 1
+            proc.stdin.write(
+                encode_frame({"jsonrpc": "2.0", "id": next_id[0], "method": method, "params": params})
+            )
+            proc.stdin.flush()
+            reply = read_frame(proc.stdout)
+            assert reply["id"] == next_id[0], f"unexpected reply id: {reply}"
+            return reply["result"]
+
+        def hover(line: int, ch: int):
+            return request(
+                "textDocument/hover",
+                {"textDocument": {"uri": main_uri}, "position": {"line": line, "character": ch}},
+            )
+
+        def actions(line: int, ch: int):
+            return request(
+                "textDocument/codeAction",
+                {
+                    "textDocument": {"uri": main_uri},
+                    "range": {"start": {"line": line, "character": ch}, "end": {"line": line, "character": ch}},
+                    "context": {"diagnostics": []},
+                },
+            )
+
+        # Hover on a type lists what it meets, claimed or not; on a method only what asks for it.
+        h_type = hover(4, 12)
+        assert h_type is not None, "expected hover on Plain"
+        val_type = h_type["contents"]["value"]
+        assert "\n\nconcepts\n- `Key`\n- `Show`" in val_type, f"bad concepts on type hover: {val_type!r}"
+        assert "(claimed)" not in val_type, val_type
+        h_method = hover(7, 12)
+        assert h_method is not None, "expected hover on show"
+        val_method = h_method["contents"]["value"]
+        assert "concepts\n- `Show`" in val_method and "Key" not in val_method.split("concepts", 1)[1], (
+            f"bad concepts on method hover: {val_method!r}"
+        )
+        val_has = hover(12, 12)["contents"]["value"]
+        assert "- `Key` (claimed)" in val_has and "- `Show`" in val_has, val_has
+
+        # A type with no claims gets `: Show` after its name.
+        acts = actions(4, 12)
+        titles = [a["title"] for a in acts]
+        assert titles == ["claim `Key` here", "claim `Show` here"], f"unexpected actions: {titles}"
+        show = acts[1]
+        edits = show["edit"]["changes"][main_uri]
+        assert edits == [
+            {
+                "range": {"start": {"line": 4, "character": 16}, "end": {"line": 4, "character": 16}},
+                "newText": ": Show",
+            }
+        ], f"bad claim edit: {edits}"
+        assert apply_text_edits(main_src, edits).splitlines()[4] == "pub struct Plain: Show {"
+
+        # A type with a claim gets `, Show` after it, and never its claimed concept again.
+        acts = actions(12, 12)
+        assert [a["title"] for a in acts] == ["claim `Show` here"], f"unexpected actions: {acts}"
+        edits = acts[0]["edit"]["changes"][main_uri]
+        assert apply_text_edits(main_src, edits).splitlines()[12] == "pub struct Has: Key, Show {"
+
+        # On a method line the same edit goes to the type's first line.
+        acts = actions(7, 12)
+        assert [a["title"] for a in acts] == ["claim `Show` here"], f"unexpected actions: {acts}"
+        edits = acts[0]["edit"]["changes"][main_uri]
+        assert apply_text_edits(main_src, edits).splitlines()[4] == "pub struct Plain: Show {"
+
+        # An alias, a function and a blank line get none.
+        assert actions(20, 12) == []
+        assert actions(22, 8) == []
+        assert actions(3, 0) == []
+
+        proc.stdin.write(
+            encode_frame({"jsonrpc": "2.0", "id": 99, "method": "shutdown"})
+            + encode_frame({"jsonrpc": "2.0", "method": "exit"})
+        )
+        proc.stdin.flush()
+        assert read_frame(proc.stdout)["id"] == 99
+        assert proc.wait(timeout=5) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+
 def test_exit_without_shutdown(lsp_bin: Path) -> None:
     proc = subprocess.Popen(
         [str(lsp_bin)],
@@ -2882,6 +3043,9 @@ def main() -> int:
 
         print("Running hover tests (fn+doc, std package, prover facts, keyword null, UTF-16) ...")
         test_hover_sema(lsp_bin, tmp_dir)
+
+        print("Running concept hover and claim quick-fix tests ...")
+        test_concepts_hover_and_claim_quickfix(lsp_bin, tmp_dir)
 
         print("Running initializationOptions.denimPath test ...")
         test_custom_denim_path(lsp_bin, tmp_dir)

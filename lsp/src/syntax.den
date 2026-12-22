@@ -4,6 +4,8 @@
 // typeDefinition type extraction, implementation scanning, and references/rename pre-filtering.
 
 use std.fs
+use std.os
+use std.path
 
 enum TokKind {
     Ident
@@ -151,7 +153,7 @@ fn is_denim_keyword(bs: []u8) -> bool {
     if bytes_eq(bs, "true") || bytes_eq(bs, "false") || bytes_eq(bs, "void") || bytes_eq(bs, "as") {
         return true
     }
-    if bytes_eq(bs, "defer") || bytes_eq(bs, "extern") || bytes_eq(bs, "unsafe") || bytes_eq(bs, "test") {
+    if bytes_eq(bs, "defer") || bytes_eq(bs, "extern") || bytes_eq(bs, "unsafe") || bytes_eq(bs, "test") || bytes_eq(bs, "with") {
         return true
     }
     return false
@@ -973,7 +975,7 @@ fn scan_member_children(text: []u8, start_line: int, end_line: int, is_enum: boo
 // ---------------------------------------------------------------------------
 
 fn is_builtin_type(bs: []u8) -> bool {
-    if bytes_eq(bs, "int") || bytes_eq(bs, "bool") || bytes_eq(bs, "string") || bytes_eq(bs, "void") {
+    if bytes_eq(bs, "int") || bytes_eq(bs, "bool") || bytes_eq(bs, "string") || bytes_eq(bs, "void") || bytes_eq(bs, "never") {
         return true
     }
     if bytes_eq(bs, "u8") || bytes_eq(bs, "u16") || bytes_eq(bs, "u32") || bytes_eq(bs, "u64") {
@@ -982,7 +984,31 @@ fn is_builtin_type(bs: []u8) -> bool {
     if bytes_eq(bs, "i8") || bytes_eq(bs, "i16") || bytes_eq(bs, "i32") || bytes_eq(bs, "i64") {
         return true
     }
+    if bytes_eq(bs, "w8") || bytes_eq(bs, "w16") || bytes_eq(bs, "w32") || bytes_eq(bs, "w64") {
+        return true
+    }
     if bytes_eq(bs, "f32") || bytes_eq(bs, "f64") || bytes_eq(bs, "Option") || bytes_eq(bs, "Result") {
+        return true
+    }
+    if bytes_eq(bs, "Ptr") || bytes_eq(bs, "MutPtr") || bytes_eq(bs, "ref") || bytes_eq(bs, "weak") {
+        return true
+    }
+    if bytes_eq(bs, "Pool") || bytes_eq(bs, "Handle") || bytes_eq(bs, "AddPool") || bytes_eq(bs, "Id") {
+        return true
+    }
+    if bytes_eq(bs, "Map") || bytes_eq(bs, "Set") || bytes_eq(bs, "MapEntry") || bytes_eq(bs, "MapIter") || bytes_eq(bs, "SetIter") || bytes_eq(bs, "Hasher") {
+        return true
+    }
+    if bytes_eq(bs, "SplitOnce") || bytes_eq(bs, "Split") || bytes_eq(bs, "Lines") || bytes_eq(bs, "Chars") {
+        return true
+    }
+    if bytes_eq(bs, "Atomic") || bytes_eq(bs, "Lock") || bytes_eq(bs, "Slot") || bytes_eq(bs, "Alloc") || bytes_eq(bs, "AllocError") {
+        return true
+    }
+    if bytes_eq(bs, "Fs") || bytes_eq(bs, "Net") || bytes_eq(bs, "Proc") || bytes_eq(bs, "Vars") || bytes_eq(bs, "Clock") || bytes_eq(bs, "Random") {
+        return true
+    }
+    if bytes_eq(bs, "Key") || bytes_eq(bs, "Ordered") || bytes_eq(bs, "Int") {
         return true
     }
     return false
@@ -1069,7 +1095,16 @@ fn is_builtin_fn_name(bs: []u8) -> bool {
     if bytes_eq(bs, "print") || bytes_eq(bs, "eprint") || bytes_eq(bs, "panic") || bytes_eq(bs, "assert") {
         return true
     }
-    if bytes_eq(bs, "list") || bytes_eq(bs, "try_list") || bytes_eq(bs, "map") || bytes_eq(bs, "set") {
+    if bytes_eq(bs, "map") || bytes_eq(bs, "set") {
+        return true
+    }
+    if bytes_eq(bs, "binary_search") || bytes_eq(bs, "lower_bound") {
+        return true
+    }
+    if bytes_eq(bs, "sort") || bytes_eq(bs, "try_sort") || bytes_eq(bs, "sort_by") || bytes_eq(bs, "try_sort_by") {
+        return true
+    }
+    if bytes_eq(bs, "sort_unstable") || bytes_eq(bs, "sort_unstable_by") {
         return true
     }
     return false
@@ -1843,6 +1878,472 @@ fn extract_probe_type_expr(ty: []u8) -> Option[[..]u8] {
                 }
                 return bytes_clone(ty[start..t.end])
             }
+        }
+    }
+    return None
+}
+
+// ---------------------------------------------------------------------------
+// `use` Import Go-to-Definition Resolution (Local Path Deps & Standard Library)
+// ---------------------------------------------------------------------------
+
+struct UseImportTarget {
+    is_std: bool
+    name: [..]u8
+}
+
+// If `cursor_off` is on an imported package name in `use <dep>` or `use std.<pkg>`,
+// returns the target package name and whether it is a standard library import.
+fn find_use_import_at_offset(text: []u8, cursor_off: int) -> Option[UseImportTarget] {
+    tokens := scan_tokens(text)
+    tok_idx := find_ident_at_offset(text, tokens, cursor_off)?
+    t := tokens[tok_idx]
+    name := text[t.start..t.end]
+    prev1 := prev_code_token_idx(tokens, tok_idx)
+    if prev1 >= 0 && tokens[prev1].kind == .Ident {
+        if bytes_eq(text[tokens[prev1].start..tokens[prev1].end], "use") {
+            next1 := next_code_token_idx(tokens, tok_idx)
+            if bytes_eq(name, "std") && next1 >= 0 && tokens[next1].kind == .Dot {
+                next2 := next_code_token_idx(tokens, next1)
+                if next2 >= 0 && tokens[next2].kind == .Ident {
+                    pkg := text[tokens[next2].start..tokens[next2].end]
+                    return UseImportTarget{is_std: true, name: bytes_clone(pkg)}
+                }
+                return None
+            }
+            return UseImportTarget{is_std: false, name: bytes_clone(name)}
+        }
+    }
+    if prev1 >= 0 && tokens[prev1].kind == .Dot {
+        prev2 := prev_code_token_idx(tokens, prev1)
+        if prev2 >= 0 && tokens[prev2].kind == .Ident && bytes_eq(text[tokens[prev2].start..tokens[prev2].end], "std") {
+            prev3 := prev_code_token_idx(tokens, prev2)
+            if prev3 >= 0 && tokens[prev3].kind == .Ident && bytes_eq(text[tokens[prev3].start..tokens[prev3].end], "use") {
+                return UseImportTarget{is_std: true, name: bytes_clone(name)}
+            }
+        }
+    }
+    return None
+}
+
+fn is_existing_file(p: string) -> bool {
+    return fs.exists(p) && !fs.is_dir(p)
+}
+
+fn strip_toml_comment_and_trim(line: []u8) -> []u8 {
+    mut in_dquote := false
+    mut in_squote := false
+    mut escaped := false
+    mut end := line.len
+    for i in 0..line.len {
+        b := line[i]
+        if in_dquote {
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_dquote = false
+            }
+        } else if in_squote {
+            if b == '\'' {
+                in_squote = false
+            }
+        } else if b == '"' {
+            in_dquote = true
+        } else if b == '\'' {
+            in_squote = true
+        } else if b == '#' {
+            end = i
+            break
+        }
+    }
+    return trim_trailing_ascii_ws(trim_leading_ascii_ws(line[0..end]))
+}
+
+fn parse_toml_string_at(s: []u8, start_pos: int) -> Option[[..]u8] {
+    mut i := start_pos
+    for i < s.len && (s[i] == ' ' || s[i] == '\t') {
+        i += 1
+    }
+    if i >= s.len {
+        return None
+    }
+    quote := s[i]
+    if quote != '"' && quote != '\'' {
+        return None
+    }
+    i += 1
+    mut out := [..]u8{}
+    for i < s.len {
+        b := s[i]
+        if quote == '"' && b == '\\' && i + 1 < s.len {
+            nxt := s[i + 1]
+            if nxt == 'n' {
+                out.push('\n')
+            } else if nxt == 't' {
+                out.push('\t')
+            } else if nxt == 'r' {
+                out.push('\r')
+            } else {
+                out.push(nxt)
+            }
+            i += 2
+            continue
+        }
+        if b == quote {
+            return out
+        }
+        out.push(b)
+        i += 1
+    }
+    return None
+}
+
+fn is_toml_key_byte(b: u8) -> bool {
+    return is_ident_cont_byte(b) || b == '-'
+}
+
+fn match_toml_assign_rhs(line: []u8, key: []u8) -> Option[[]u8] {
+    if line.len <= key.len || !bytes_starts_with(line, key) {
+        return None
+    }
+    mut i := key.len
+    if i < line.len && is_toml_key_byte(line[i]) {
+        return None
+    }
+    for i < line.len && (line[i] == ' ' || line[i] == '\t') {
+        i += 1
+    }
+    if i >= line.len || line[i] != '=' {
+        return None
+    }
+    return trim_leading_ascii_ws(line[i + 1..line.len])
+}
+
+fn extract_inline_table_string(rhs: []u8, key: []u8) -> Option[[..]u8] {
+    if rhs.len < 2 || rhs[0] != '{' {
+        return None
+    }
+    mut i := 1
+    mut in_dquote := false
+    mut in_squote := false
+    mut escaped := false
+    mut depth := 0
+    for i < rhs.len {
+        b := rhs[i]
+        if in_dquote {
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_dquote = false
+            }
+            i += 1
+            continue
+        }
+        if in_squote {
+            if b == '\'' {
+                in_squote = false
+            }
+            i += 1
+            continue
+        }
+        if b == '"' {
+            in_dquote = true
+            i += 1
+            continue
+        }
+        if b == '\'' {
+            in_squote = true
+            i += 1
+            continue
+        }
+        if b == '[' || b == '{' {
+            depth += 1
+            i += 1
+            continue
+        }
+        if b == ']' || b == '}' {
+            if depth == 0 {
+                break
+            }
+            depth -= 1
+            i += 1
+            continue
+        }
+        if depth == 0 && is_toml_key_byte(b) {
+            mut k_end := i
+            for k_end < rhs.len && is_toml_key_byte(rhs[k_end]) {
+                k_end += 1
+            }
+            is_target := bytes_eq(rhs[i..k_end], key)
+            mut eq := k_end
+            for eq < rhs.len && (rhs[eq] == ' ' || rhs[eq] == '\t') {
+                eq += 1
+            }
+            if is_target && eq < rhs.len && rhs[eq] == '=' {
+                return parse_toml_string_at(rhs, eq + 1)
+            }
+            i = k_end
+            continue
+        }
+        i += 1
+    }
+    return None
+}
+
+fn find_manifest_dep_path(manifest_text: []u8, dep_name: []u8) -> Option[[..]u8] {
+    // section: 0 = other, 1 = [deps] or [test-deps], 2 = [deps.<dep>] or [test-deps.<dep>]
+    mut section := 0
+    mut pos := 0
+    for pos < manifest_text.len {
+        mut line_end := pos
+        for line_end < manifest_text.len && manifest_text[line_end] != '\n' {
+            line_end += 1
+        }
+        line := strip_toml_comment_and_trim(manifest_text[pos..line_end])
+        pos = if line_end < manifest_text.len then line_end + 1 else manifest_text.len
+        if line.len == 0 {
+            continue
+        }
+        if line[0] == '[' && line[line.len - 1] == ']' {
+            hdr := trim_trailing_ascii_ws(trim_leading_ascii_ws(line[1..line.len - 1]))
+            if bytes_eq(hdr, "deps") || bytes_eq(hdr, "test-deps") {
+                section = 1
+            } else if bytes_starts_with(hdr, "deps.") && bytes_eq(hdr[5..hdr.len], dep_name) {
+                section = 2
+            } else if bytes_starts_with(hdr, "test-deps.") && bytes_eq(hdr[10..hdr.len], dep_name) {
+                section = 2
+            } else {
+                section = 0
+            }
+            continue
+        }
+        if section == 1 {
+            if rhs := match_toml_assign_rhs(line, dep_name) {
+                if p := extract_inline_table_string(rhs, "path") {
+                    return p
+                }
+            }
+            mut dotted := [..]u8{}
+            buf_push_bytes(mut dotted, dep_name)
+            buf_push_bytes(mut dotted, ".path")
+            if rhs := match_toml_assign_rhs(line, dotted) {
+                if p := parse_toml_string_at(rhs, 0) {
+                    return p
+                }
+            }
+        } else if section == 2 {
+            if rhs := match_toml_assign_rhs(line, "path") {
+                if p := parse_toml_string_at(rhs, 0) {
+                    return p
+                }
+            }
+        }
+    }
+    return None
+}
+
+fn find_manifest_pkg_name(manifest_text: []u8) -> Option[[..]u8] {
+    mut in_pkg := false
+    mut pos := 0
+    for pos < manifest_text.len {
+        mut line_end := pos
+        for line_end < manifest_text.len && manifest_text[line_end] != '\n' {
+            line_end += 1
+        }
+        line := strip_toml_comment_and_trim(manifest_text[pos..line_end])
+        pos = if line_end < manifest_text.len then line_end + 1 else manifest_text.len
+        if line.len == 0 {
+            continue
+        }
+        if line[0] == '[' && line[line.len - 1] == ']' {
+            hdr := trim_trailing_ascii_ws(trim_leading_ascii_ws(line[1..line.len - 1]))
+            in_pkg = bytes_eq(hdr, "package")
+            continue
+        }
+        if in_pkg {
+            if rhs := match_toml_assign_rhs(line, "name") {
+                return parse_toml_string_at(rhs, 0)
+            }
+        }
+    }
+    return None
+}
+
+fn find_nearest_package_root(doc_path: []u8) -> Option[string] {
+    doc_str := doc_path.utf8() or _ {
+        return None
+    }
+    mut cur := path.of(doc_str).parent().str()
+    for _ in 0..64 {
+        if cur.len == 0 {
+            return None
+        }
+        manifest := path.join(cur, "package.toml")
+        if is_existing_file(manifest) {
+            return cur
+        }
+        next := path.of(cur).parent().str()
+        if next.len == 0 || next == cur {
+            return None
+        }
+        cur = own next
+    }
+    return None
+}
+
+// Resolve a dependency directory to its entry file:
+// 1. `<dep>/src/lib.den`
+// 2. `<dep>/src/<dep_name>.den` (or `<dep>/src/<manifest_pkg_name>.den`)
+// 3. The sole `.den` file in `<dep>/src/` (if there is exactly one)
+// 4. `<dep>/package.toml`
+fn resolve_dep_entry_file(dep_dir: string, dep_name: []u8) -> Option[[..]u8] {
+    src_dir := path.join(dep_dir, "src")
+    lib_den := path.join(src_dir, "lib.den")
+    if is_existing_file(lib_den) {
+        return bytes_clone(lib_den)
+    }
+    switch dep_name.utf8() {
+        case Ok(dep_name_str):
+            named_den := path.join(src_dir, "{dep_name_str}.den")
+            if is_existing_file(named_den) {
+                return bytes_clone(named_den)
+            }
+        case Err(_):
+    }
+    manifest_path := path.join(dep_dir, "package.toml")
+    switch fs.read(manifest_path) {
+        case Ok(manifest_text):
+            if pkg_name := find_manifest_pkg_name(manifest_text) {
+                if !bytes_eq(pkg_name, dep_name) {
+                    switch pkg_name.utf8() {
+                        case Ok(pkg_name_str):
+                            pkg_den := path.join(src_dir, "{pkg_name_str}.den")
+                            if is_existing_file(pkg_den) {
+                                return bytes_clone(pkg_den)
+                            }
+                        case Err(_):
+                    }
+                }
+            }
+        case Err(_):
+    }
+    switch fs.list(src_dir) {
+        case Ok(entries):
+            mut den_count := 0
+            mut sole_name := ""
+            for i in 0..entries.len {
+                ent := entries[i]
+                if !ent.is_dir && bytes_ends_with(ent.name, ".den") {
+                    den_count += 1
+                    if den_count == 1 {
+                        sole_name = ent.name.clone()
+                    }
+                }
+            }
+            if den_count == 1 && sole_name.len > 0 {
+                sole_path := path.join(src_dir, sole_name)
+                if is_existing_file(sole_path) {
+                    return bytes_clone(sole_path)
+                }
+            }
+        case Err(_):
+    }
+    if is_existing_file(manifest_path) {
+        return bytes_clone(manifest_path)
+    }
+    return None
+}
+
+fn resolve_local_dep_use_target(doc_path: []u8, dep_name: []u8) -> Option[[..]u8] {
+    pkg_root := find_nearest_package_root(doc_path)?
+    manifest_path := path.join(pkg_root, "package.toml")
+    manifest_text := fs.read(manifest_path) or _ {
+        return None
+    }
+    raw_path_bytes := find_manifest_dep_path(manifest_text, dep_name)?
+    raw_path := raw_path_bytes.utf8() or _ {
+        return None
+    }
+    dep_dir := path.clean(path.join(pkg_root, raw_path))
+    return resolve_dep_entry_file(dep_dir, dep_name)
+}
+
+fn find_exe_on_path(bin_name: string) -> Option[string] {
+    for b in []u8(bin_name) {
+        if b == '/' || b == '\\' {
+            if is_existing_file(bin_name) {
+                return bin_name.clone()
+            }
+            return None
+        }
+    }
+    path_env := os.var("PATH")?
+    path_bytes := []u8(path_env)
+    sep := if target.os == .Windows then u8(';') else ':'
+    mut start := 0
+    for i in 0..=path_bytes.len {
+        if i == path_bytes.len || path_bytes[i] == sep {
+            if i > start {
+                dir := path_env[start..i]
+                cand := path.join(dir, bin_name)
+                if is_existing_file(cand) {
+                    return cand
+                }
+                if target.os == .Windows && !bytes_ends_with(bin_name, ".exe") {
+                    cand_exe := path.join(dir, "{bin_name}.exe")
+                    if is_existing_file(cand_exe) {
+                        return cand_exe
+                    }
+                }
+            }
+            start = i + 1
+        }
+    }
+    return None
+}
+
+fn resolve_std_use_file_fast(denim_bin: []u8, pkg_name: []u8) -> Option[[..]u8] {
+    bin_str := denim_bin.utf8() or _ {
+        return None
+    }
+    pkg_str := pkg_name.utf8() or _ {
+        return None
+    }
+    raw_bin := find_exe_on_path(bin_str)?
+    real_bin := switch fs.real_path(raw_bin) {
+        case Ok(rp): own rp
+        case Err(_): raw_bin.clone()
+    }
+    exe_dir := path.of(real_bin).parent().str()
+    if exe_dir.len == 0 {
+        return None
+    }
+    rel := "{pkg_str}/{pkg_str}.den"
+    p1 := path.of(exe_dir).parent().str()
+    p2 := if p1.len > 0 then path.of(p1).parent().str() else ""
+    p3 := if p2.len > 0 then path.of(p2).parent().str() else ""
+
+    mut bases := [..]string{}
+    bases.push(path.join(exe_dir, "std"))
+    if p1.len > 0 {
+        bases.push(path.join(p1, "std"))
+        bases.push(path.join(p1, "share/denim/std"))
+        bases.push(path.join(p1, "lib/denim/std"))
+    }
+    if p2.len > 0 {
+        bases.push(path.join(p2, "std"))
+    }
+    if p3.len > 0 {
+        bases.push(path.join(p3, "std"))
+    }
+    for i in 0..bases.len {
+        cand := path.join(bases[i], rel)
+        if is_existing_file(cand) {
+            return bytes_clone(cand)
         }
     }
     return None

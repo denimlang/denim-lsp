@@ -163,7 +163,7 @@ struct JsonParser {
         return JsonParser{
             pos: 0,
             depth: 0,
-            nodes: list(),
+            nodes: [..]JsonNode{},
         }
     }
 
@@ -422,7 +422,7 @@ fn parse_hex4(src: []u8, pos: int) -> Option[int] {
 }
 
 fn json_unescape_slice(raw: []u8) -> Option[[..]u8] {
-    mut out := list()
+    mut out := [..]u8{}
     out.reserve(raw.len)
     mut i := 0
     for i < raw.len {

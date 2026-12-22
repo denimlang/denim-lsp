@@ -73,7 +73,7 @@ struct FrameReader {
         if content_len > MAX_CONTENT_LENGTH {
             return Err(.BodyTooLarge)
         }
-        mut body := list()
+        mut body := [..]u8{}
         body.reserve(content_len)
         mut i := 0
         for i < content_len {
@@ -113,7 +113,7 @@ fn trim_ascii_ws(bs: []u8) -> []u8 {
 }
 
 fn write_message(stream: io.Stream, body: []u8) -> Result[void, io.Error] {
-    mut hdr := list()
+    mut hdr := [..]u8{}
     buf_push_bytes(mut hdr, "Content-Length: ")
     buf_push_int(mut hdr, body.len)
     buf_push_bytes(mut hdr, "\r\n\r\n")

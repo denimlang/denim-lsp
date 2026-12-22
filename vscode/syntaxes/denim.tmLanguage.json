@@ -286,7 +286,7 @@
         },
         {
           "name": "support.function.builtin.denim",
-          "match": "\\b(?:print|eprint|panic|assert|list|try_list|map|set)\\b(?=\\s*(?:\\[|\\())"
+          "match": "\\b(?:print|eprint|panic|assert|map|set)\\b(?=\\s*(?:\\[|\\())"
         },
         {
           "name": "variable.language.self.denim",

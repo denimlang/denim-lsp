@@ -51,9 +51,9 @@ struct Server {
             shutdown_requested: false,
             denim_bin: bytes_clone("denim"),
             out: own out,
-            docs: list(),
-            workspace_roots: list(),
-            pkg_symbols: list(),
+            docs: [..]OpenDoc{},
+            workspace_roots: [..][..]u8{},
+            pkg_symbols: [..]PkgSymbol{},
             meta: empty_compiler_meta(),
         }
     }
@@ -98,10 +98,10 @@ struct Server {
                     version: version,
                     has_version: has_version,
                     needs_check: true,
-                    fixes: list(),
-                    symbols: list(),
-                    checks: list(),
-                    type_hints: list(),
+                    fixes: [..]LspFix{},
+                    symbols: [..]LspSymbol{},
+                    checks: [..]LspCheck{},
+                    type_hints: [..]CachedTypeHint{},
                 }
                 self.docs.push(own doc)
         }
@@ -118,7 +118,7 @@ struct Server {
     }
 
     fn send_result(self, id_raw: []u8, result_json: []u8) {
-        mut body := list()
+        mut body := [..]u8{}
         buf_push_bytes(mut body, `{"jsonrpc":"2.0","id":`)
         buf_push_bytes(mut body, id_raw)
         buf_push_bytes(mut body, `,"result":`)
@@ -128,7 +128,7 @@ struct Server {
     }
 
     fn send_error(self, id_raw: []u8, code: int, message: []u8) {
-        mut body := list()
+        mut body := [..]u8{}
         buf_push_bytes(mut body, `{"jsonrpc":"2.0","id":`)
         buf_push_bytes(mut body, id_raw)
         buf_push_bytes(mut body, `,"error":{"code":`)
@@ -140,7 +140,7 @@ struct Server {
     }
 
     fn publish_diagnostics(self, uri: []u8, has_version: bool, version: int, diags: []LspDiag) {
-        mut body := list()
+        mut body := [..]u8{}
         buf_push_bytes(mut body, `{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":`)
         json_push_str(mut body, uri)
         if has_version {
@@ -195,7 +195,7 @@ struct Server {
     }
 
     fn publish_line1_error(self, idx: int, message: []u8) {
-        mut diags := list()
+        mut diags := [..]LspDiag{}
         end_char := line_utf16_len(self.docs[idx].text, 1)
         d := LspDiag{
             start_line: 0,
@@ -204,7 +204,7 @@ struct Server {
             end_char: end_char,
             severity: 1,
             message: bytes_clone(message),
-            related: list(),
+            related: [..]LspRelated{},
         }
         diags.push(own d)
         self.publish_diagnostics(self.docs[idx].uri, self.docs[idx].has_version, self.docs[idx].version, diags)
@@ -228,12 +228,12 @@ struct Server {
                 eprint("denim-lsp: invalid UTF-8; skipping check")
                 self.publish_line1_error(idx, "denim-lsp: invalid UTF-8 in document or path")
             case Err(.Proc(perr)):
-                mut msg := list()
+                mut msg := [..]u8{}
                 buf_push_bytes(mut msg, `could not start "`)
                 buf_push_bytes(mut msg, self.denim_bin)
                 buf_push_bytes(mut msg, `": `)
                 buf_push_bytes(mut msg, proc_error_desc(perr))
-                mut log := list()
+                mut log := [..]u8{}
                 buf_push_bytes(mut log, "denim-lsp: ")
                 buf_push_bytes(mut log, msg)
                 log.push('\n')
@@ -242,7 +242,7 @@ struct Server {
             case Err(.EmptyStdout(exit, stderr)):
                 exit_desc := proc_exit_desc(exit)
                 preview := first_nonempty_lines(stderr, 4)
-                mut log := list()
+                mut log := [..]u8{}
                 buf_push_bytes(mut log, "denim-lsp: `denim check --json --stdin` produced empty stdout (")
                 buf_push_bytes(mut log, exit_desc)
                 buf_push_bytes(mut log, ")")
@@ -256,14 +256,14 @@ struct Server {
                 if first.len > 0 {
                     self.publish_line1_error(idx, first)
                 } else {
-                    mut fallback := list()
+                    mut fallback := [..]u8{}
                     buf_push_bytes(mut fallback, "denim check produced empty stdout (")
                     buf_push_bytes(mut fallback, exit_desc)
                     fallback.push(')')
                     self.publish_line1_error(idx, fallback)
                 }
             case Err(.BadJson(jerr, line, col, pos, stderr)):
-                mut detail := list()
+                mut detail := [..]u8{}
                 buf_push_bytes(mut detail, "bad JSON from denim check at line ")
                 buf_push_int(mut detail, line)
                 buf_push_bytes(mut detail, ", col ")
@@ -272,7 +272,7 @@ struct Server {
                 buf_push_int(mut detail, pos)
                 buf_push_bytes(mut detail, "): ")
                 buf_push_bytes(mut detail, json_error_desc(jerr))
-                mut log := list()
+                mut log := [..]u8{}
                 buf_push_bytes(mut log, "denim-lsp: ")
                 buf_push_bytes(mut log, detail)
                 preview := first_nonempty_lines(stderr, 4)
@@ -289,10 +289,10 @@ struct Server {
                     self.publish_line1_error(idx, detail)
                 }
             case Err(.BadShape(reason, stderr)):
-                mut detail := list()
+                mut detail := [..]u8{}
                 buf_push_bytes(mut detail, "bad JSON from denim check: ")
                 buf_push_bytes(mut detail, reason)
-                mut log := list()
+                mut log := [..]u8{}
                 buf_push_bytes(mut log, "denim-lsp: ")
                 buf_push_bytes(mut log, detail)
                 preview := first_nonempty_lines(stderr, 4)
@@ -366,8 +366,8 @@ struct Server {
             }
         }
 
-        mut path := list()
-        mut cur_text := list()
+        mut path := [..]u8{}
+        mut cur_text := [..]u8{}
         switch self.find_doc(uri) {
             case Some(idx):
                 path = bytes_clone(self.docs[idx].path)
@@ -438,7 +438,7 @@ struct Server {
         uri_idx := doc.obj_get(src, td, "uri") or { return }
         uri := doc.node_string_bytes(src, uri_idx) or { return }
         self.remove_doc(uri)
-        empty := list()
+        empty := [..]LspDiag{}
         self.publish_diagnostics(uri, false, 0, empty)
     }
 
@@ -462,7 +462,7 @@ struct Server {
         switch format_document(self.denim_bin, self.docs[idx].text) {
             case Ok(Some(formatted)):
                 end := text_end_pos(self.docs[idx].text)
-                mut out := list()
+                mut out := [..]u8{}
                 buf_push_bytes(mut out, `[{"range":{"start":{"line":0,"character":0},"end":{"line":`)
                 buf_push_int(mut out, end.line)
                 buf_push_bytes(mut out, `,"character":`)
@@ -502,7 +502,7 @@ struct Server {
             self.send_result(id_raw, "[]")
             return
         }
-        mut out := list()
+        mut out := [..]u8{}
         out.push('[')
         for i in 0..self.docs[idx].symbols.len {
             if i > 0 {
@@ -628,7 +628,7 @@ struct Server {
             self.send_result(id_raw, "[]")
             return
         }
-        mut out := list()
+        mut out := [..]u8{}
         out.push('[')
         mut emitted := 0
         for i in 0..self.docs[idx].fixes.len {
@@ -739,7 +739,7 @@ struct Server {
             return
         }
 
-        mut md := list()
+        mut md := [..]u8{}
         mut has_range := false
         mut sl := 0
         mut sc := 0
@@ -790,7 +790,7 @@ struct Server {
             self.send_result(id_raw, "null")
             return
         }
-        mut out := list()
+        mut out := [..]u8{}
         buf_push_bytes(mut out, `{"contents":{"kind":"markdown","value":`)
         json_push_str(mut out, md)
         out.push('}')
@@ -842,7 +842,7 @@ struct Server {
         col_1 := utf16_char_to_utf8_col(self.docs[idx].text, pos_line, pos_char)
         switch complete_document(self.denim_bin, self.docs[idx].path, self.docs[idx].text, line_1, col_1) {
             case Ok(items):
-                mut out := list()
+                mut out := [..]u8{}
                 out.push('[')
                 for i in 0..items.len {
                     item := items[i]
@@ -896,7 +896,7 @@ struct Server {
                 mut el := if loc.end_line_1 > 0 then loc.end_line_1 - 1 else sl
                 mut sc := 0
                 mut ec := 0
-                mut target_uri := list()
+                mut target_uri := [..]u8{}
                 if bytes_eq(self.docs[idx].path, loc.file) {
                     target_uri = bytes_clone(self.docs[idx].uri)
                     sc = utf8_col_to_utf16(self.docs[idx].text, loc.line_1, loc.col_1)
@@ -925,7 +925,7 @@ struct Server {
                 } else if el == sl && ec < sc {
                     ec = sc
                 }
-                mut out := list()
+                mut out := [..]u8{}
                 buf_push_bytes(mut out, `{"uri":`)
                 json_push_str(mut out, target_uri)
                 buf_push_bytes(mut out, `,"range":{"start":{"line":`)
@@ -946,7 +946,7 @@ struct Server {
     }
 
     fn collect_candidate_files(self, primary_path: []u8) -> [..][..]u8 {
-        mut files := list()
+        mut files := [..][..]u8{}
         if primary_path.len > 0 {
             files.push(bytes_clone(primary_path))
         }
@@ -965,7 +965,7 @@ struct Server {
             }
         }
         // Add workspace `.den` files (or parent directory of primary_path if no roots).
-        mut roots := list()
+        mut roots := [..][..]u8{}
         for i in 0..self.workspace_roots.len {
             roots.push(bytes_clone(self.workspace_roots[i]))
         }
@@ -1038,7 +1038,7 @@ struct Server {
         pos_char: int
         include_decl: bool
     ) -> [..]RefLoc {
-        mut out := list()
+        mut out := [..]RefLoc{}
         cursor_off := line_utf16_to_byte_offset(self.docs[doc_idx].text, pos_line, pos_char)
         tokens := scan_tokens(self.docs[doc_idx].text)
         tok_idx := find_ident_at_offset(self.docs[doc_idx].text, tokens, cursor_off) or {
@@ -1127,7 +1127,7 @@ struct Server {
             return
         }
         ranges := collect_folding_ranges(self.docs[idx].text)
-        mut out := list()
+        mut out := [..]u8{}
         out.push('[')
         for i in 0..ranges.len {
             if i > 0 {
@@ -1183,7 +1183,7 @@ struct Server {
         }
         cursor_off := line_utf16_to_byte_offset(self.docs[idx].text, pos_line, pos_char)
         items := collect_document_highlights(self.docs[idx].text, cursor_off)
-        mut out := list()
+        mut out := [..]u8{}
         out.push('[')
         for i in 0..items.len {
             if i > 0 {
@@ -1234,7 +1234,7 @@ struct Server {
             return
         }
 
-        mut out := list()
+        mut out := [..]u8{}
         out.push('[')
         mut emitted := 0
         mut cur := doc.nodes[positions_idx].first_child
@@ -1349,7 +1349,7 @@ struct Server {
             active_p = 0
         }
 
-        mut out := list()
+        mut out := [..]u8{}
         buf_push_bytes(mut out, `{"signatures":[{"label":`)
         json_push_str(mut out, info.code)
         if info.doc.len > 0 {
@@ -1375,14 +1375,14 @@ struct Server {
 
     fn handle_workspace_symbol(self, doc: JsonDoc, src: []u8, id_raw: []u8, params_idx: int) {
         query := switch doc.obj_get(src, params_idx, "query") {
-            case Some(qi): doc.node_string_bytes(src, qi) or list()
-            case None: list()
+            case Some(qi): doc.node_string_bytes(src, qi) or [..]u8{}
+            case None: [..]u8{}
         }
 
-        mut out := list()
+        mut out := [..]u8{}
         out.push('[')
         mut emitted := 0
-        mut covered_files := list()
+        mut covered_files := [..][..]u8{}
 
         // 1. Emit cached package outline symbols (rich semantic symbols from denim check).
         for i in 0..self.pkg_symbols.len {
@@ -1544,7 +1544,7 @@ struct Server {
                     case Some(oi): bytes_clone(self.docs[oi].uri)
                     case None: path_to_uri(ps.file)
                 }
-                mut out := list()
+                mut out := [..]u8{}
                 buf_push_bytes(mut out, `{"uri":`)
                 json_push_str(mut out, furi)
                 buf_push_bytes(mut out, `,"range":{"start":{"line":`)
@@ -1576,7 +1576,7 @@ struct Server {
                         case Some(oi): bytes_clone(self.docs[oi].uri)
                         case None: path_to_uri(fpath)
                     }
-                    mut out := list()
+                    mut out := [..]u8{}
                     buf_push_bytes(mut out, `{"uri":`)
                     json_push_str(mut out, furi)
                     buf_push_bytes(mut out, `,"range":{"start":{"line":`)
@@ -1639,7 +1639,7 @@ struct Server {
         target_name := bytes_clone(self.docs[idx].text[tokens[tok_idx].start..tokens[tok_idx].end])
 
         cand_files := self.collect_candidate_files(self.docs[idx].path)
-        mut out := list()
+        mut out := [..]u8{}
         out.push('[')
         mut emitted := 0
         for fi in 0..cand_files.len {
@@ -1719,7 +1719,7 @@ struct Server {
         }
 
         refs := self.find_semantic_references(idx, pos_line, pos_char, include_decl)
-        mut out := list()
+        mut out := [..]u8{}
         out.push('[')
         for i in 0..refs.len {
             if i > 0 {
@@ -1805,7 +1805,7 @@ struct Server {
 
         sp := byte_offset_to_lsp_pos(self.docs[idx].text, t.start)
         ep := byte_offset_to_lsp_pos(self.docs[idx].text, t.end)
-        mut out := list()
+        mut out := [..]u8{}
         buf_push_bytes(mut out, `{"range":{"start":{"line":`)
         buf_push_int(mut out, sp.line)
         buf_push_bytes(mut out, `,"character":`)
@@ -1895,7 +1895,7 @@ struct Server {
         }
 
         // Group edits by unique URI.
-        mut uris := list()
+        mut uris := [..][..]u8{}
         for i in 0..refs.len {
             mut seen := false
             for u in 0..uris.len {
@@ -1909,7 +1909,7 @@ struct Server {
             }
         }
 
-        mut out := list()
+        mut out := [..]u8{}
         buf_push_bytes(mut out, `{"changes":{`)
         for u in 0..uris.len {
             if u > 0 {
@@ -1962,7 +1962,7 @@ struct Server {
             return
         }
         data := collect_semantic_tokens(self.docs[idx].text, self.docs[idx].symbols, self.pkg_symbols, self.meta)
-        mut out := list()
+        mut out := [..]u8{}
         buf_push_bytes(mut out, `{"data":[`)
         for i in 0..data.len {
             if i > 0 {
@@ -2017,7 +2017,7 @@ struct Server {
             }
         }
 
-        mut out := list()
+        mut out := [..]u8{}
         out.push('[')
         mut emitted := 0
 
@@ -2028,7 +2028,7 @@ struct Server {
         mut fresh_queries := 0
         for i in 0..sites.len {
             s := sites[i]
-            mut label := list()
+            mut label := [..]u8{}
             switch self.lookup_cached_type_hint(idx, s.line, s.col_utf16) {
                 case Some(ci):
                     label = bytes_clone(self.docs[idx].type_hints[ci].label)
@@ -2051,7 +2051,7 @@ struct Server {
                                 cached := CachedTypeHint{
                                     line: s.line,
                                     col_utf16: s.col_utf16,
-                                    label: list(),
+                                    label: [..]u8{},
                                 }
                                 self.docs[idx].type_hints.push(own cached)
                             }
@@ -2059,7 +2059,7 @@ struct Server {
                             cached := CachedTypeHint{
                                 line: s.line,
                                 col_utf16: s.col_utf16,
-                                label: list(),
+                                label: [..]u8{},
                             }
                             self.docs[idx].type_hints.push(own cached)
                         case Err(_):
@@ -2097,13 +2097,13 @@ struct Server {
             }
             last_chk_line = chk.line
             line_end_char := line_utf16_len(self.docs[idx].text, chk.line + 1)
-            mut lbl := list()
+            mut lbl := [..]u8{}
             buf_push_bytes(mut lbl, "runtime")
             if chk.kind.len > 0 {
                 buf_push_bytes(mut lbl, ": ")
                 buf_push_bytes(mut lbl, chk.kind)
             }
-            mut tip := list()
+            mut tip := [..]u8{}
             append_check_hover(mut tip, chk)
             if emitted > 0 {
                 out.push(',')
@@ -2186,11 +2186,11 @@ struct Server {
         probe_src.push('\n')
 
         mut probe_info := HoverInfo{
-            code: list(),
-            doc: list(),
-            package: list(),
-            facts: list(),
-            concepts: list(),
+            code: [..]u8{},
+            doc: [..]u8{},
+            package: [..]u8{},
+            facts: [..][..]u8{},
+            concepts: [..]HoverConcept{},
             has_range: false,
             line_1: 1,
             col_1: 1,
@@ -2207,13 +2207,13 @@ struct Server {
         }
 
         mut has_loc := false
-        mut loc_uri := list()
+        mut loc_uri := [..]u8{}
         mut loc_sl := 0
         mut loc_sc := 0
         mut loc_el := 0
         mut loc_ec := 0
-        mut def_file := list()
-        mut def_text := list()
+        mut def_file := [..]u8{}
+        mut def_text := [..]u8{}
         mut has_def_text := false
         mut def_line_1 := 0
         mut def_col_1 := 0
@@ -2284,7 +2284,7 @@ struct Server {
             }
         }
 
-        mut md := list()
+        mut md := [..]u8{}
         if has_probe_info {
             append_sema_hover(mut md, probe_info)
         }
@@ -2294,7 +2294,7 @@ struct Server {
             return
         }
 
-        mut out := list()
+        mut out := [..]u8{}
         out.push('{')
         mut fields := 0
         if md.len > 0 {
@@ -2341,7 +2341,7 @@ struct Server {
             return
         }
         lenses := scan_code_lenses(self.docs[idx].text)
-        mut out := list()
+        mut out := [..]u8{}
         out.push('[')
         for i in 0..lenses.len {
             if i > 0 {
@@ -2864,7 +2864,7 @@ fn snippet_filter_text(
     for dot_end > start_off && is_ident_ascii(text[dot_end - 1]) {
         dot_end -= 1
     }
-    mut out := list()
+    mut out := [..]u8{}
     buf_push_bytes(mut out, text[start_off..dot_end])
     buf_push_bytes(mut out, label)
     return out

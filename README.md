@@ -110,6 +110,21 @@ node vscode/test/installer.test.js
 node vscode/test/client.test.js
 ```
 
+## Sync from Stdlib & Release
+
+`scripts/release.py` syncs `denim-lsp`, the VS Code TextMate grammar, and the Tree-sitter grammar from `denim check --json --meta`, runs the build and test suite, bumps `vscode/package.json` + `vscode/CHANGELOG.md`, commits, tags `v<version>`, and pushes to `origin` (which triggers `.github/workflows/release.yml` to build binaries, update GitHub Releases, and publish to Open VSX):
+
+```sh
+# Sync only (no version bump, commit, or push)
+python3 scripts/release.py --sync-only
+
+# Rebuild ../lang, sync, test, bump patch version, commit, tag, and push
+python3 scripts/release.py --build-lang
+
+# Preview without modifying files or git history
+python3 scripts/release.py --dry-run
+```
+
 ## License
 
 MIT — see [LICENSE](LICENSE).

@@ -135,7 +135,7 @@ async function main() {
       textDocument: { uri },
       position: { line: 8, character: 23 },
     });
-    assert(checkHover && checkHover.contents.value.includes("bounds check: runtime"));
+    assert(checkHover && checkHover.contents.value.includes("Bounds check at runtime"));
 
     const fnHover = await client.request("textDocument/hover", {
       textDocument: { uri },

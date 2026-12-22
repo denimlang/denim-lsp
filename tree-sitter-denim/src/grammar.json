@@ -248,10 +248,6 @@
         },
         {
           "type": "STRING",
-          "value": "while"
-        },
-        {
-          "type": "STRING",
           "value": "with"
         }
       ]

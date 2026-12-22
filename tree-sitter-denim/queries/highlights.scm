@@ -23,7 +23,8 @@
 ((identifier) @type.builtin
   (#any-of? @type.builtin
     "int" "i8" "i16" "i32" "i64" "u8" "u16" "u32" "u64" "w8" "w16" "w32" "w64"
-    "f32" "f64" "bool" "string" "void" "never" "ref" "weak"))
+    "f32" "f64" "bool" "string" "void" "never" "c_char" "c_int" "c_uint"
+    "c_long" "c_ulong" "c_size" "c_ssize" "ref" "weak"))
 ((identifier) @variable.builtin (#eq? @variable.builtin "self"))
 
 ((type_identifier) @constant.builtin

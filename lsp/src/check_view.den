@@ -1,0 +1,536 @@
+// What the editor shows for compiler checks: how far each one reaches in the
+// source, which one is under the cursor, hover text, inlay hints, and which
+// checks survive an edit that does not compile.
+
+// `denim check --json` gives only where a check starts. Its end is read from
+// the tokens that follow; past this many bytes the range is cut short.
+const CHECK_SCAN_BYTES: int = 1000
+
+struct CheckEnd {
+    line: int
+    character: int
+}
+
+// Byte offset where each line of `text` starts.
+fn line_starts(text: []u8) -> [..]int {
+    mut starts := [..]int{}
+    starts.push(0)
+    for i in 0..text.len {
+        if text[i] == '\n' {
+            starts.push(i + 1)
+        }
+    }
+    return starts
+}
+
+fn utf16_width(bs: []u8) -> int {
+    mut n := 0
+    for b in bs {
+        // Continuation bytes add nothing; a 4-byte sequence is a surrogate pair.
+        if b >= 0xF0 {
+            n += 2
+        } else if b < 0x80 || b >= 0xC0 {
+            n += 1
+        }
+    }
+    return n
+}
+
+fn is_open_tok(k: TokKind) -> bool {
+    return k == .LParen || k == .LBracket || k == .LBrace
+}
+
+fn is_close_tok(k: TokKind) -> bool {
+    return k == .RParen || k == .RBracket || k == .RBrace
+}
+
+// Index of the bracket closing the one at `open`, or of the last token.
+fn matching_close(tokens: []Token, open: int) -> int {
+    mut depth := 0
+    mut i := open
+    for i >= 0 && i < tokens.len {
+        if is_open_tok(tokens[i].kind) {
+            depth += 1
+        } else if is_close_tok(tokens[i].kind) {
+            depth -= 1
+            if depth == 0 {
+                return i
+            }
+        }
+        i += 1
+    }
+    return tokens.len - 1
+}
+
+// Last token of `name.field[index](args)...` starting at the first token.
+fn primary_end(tokens: []Token) -> int {
+    if tokens.len == 0 {
+        return -1
+    }
+    mut last := 0
+    if is_open_tok(tokens[0].kind) {
+        last = matching_close(tokens, 0)
+    }
+    for {
+        next := last + 1
+        if next < 1 || next >= tokens.len || tokens[next].start != tokens[last].end {
+            return last
+        }
+        if tokens[next].kind == .LBracket || tokens[next].kind == .LParen {
+            last = matching_close(tokens, next)
+        } else if tokens[next].kind == .Dot && next + 1 < tokens.len && tokens[next + 1].kind == .Ident {
+            last = next + 1
+        } else {
+            return last
+        }
+    }
+}
+
+// `<`, `>`, `&&` or `||` here ends an arithmetic expression; `<<` and `>>` do not.
+fn ends_expression(src: []u8, tokens: []Token, i: int) -> bool {
+    if i < 0 || i >= tokens.len {
+        return true
+    }
+    t := tokens[i]
+    word := src[t.start..t.end]
+    if bytes_eq(word, "then") || bytes_eq(word, "else") || bytes_eq(word, "or") {
+        return true
+    }
+    if bytes_eq(word, "==") || bytes_eq(word, "!=") || bytes_eq(word, "<=") || bytes_eq(word, ">=") {
+        return true
+    }
+    if word.len != 1 {
+        return false
+    }
+    c := word[0]
+    doubled_after := t.end < src.len && src[t.end] == c
+    doubled_before := t.start > 0 && src[t.start - 1] == c
+    if c == '<' || c == '>' {
+        return !doubled_after && !doubled_before
+    }
+    if c == '&' || c == '|' {
+        return doubled_after || doubled_before
+    }
+    return false
+}
+
+// Last token of the expression or statement starting at the first token.
+fn expression_end(src: []u8, tokens: []Token) -> int {
+    mut depth := 0
+    mut last := -1
+    for i in 0..tokens.len {
+        t := tokens[i]
+        if depth == 0 {
+            // A new line ends it unless the previous line stops at an operator.
+            if last >= 0 && last < tokens.len && t.line > tokens[last].end_line {
+                k := tokens[last].kind
+                if k != .Other && k != .Assign && k != .ColonEq {
+                    return last
+                }
+            }
+            if t.kind == .LBrace || t.kind == .Comma || is_close_tok(t.kind) || is_comment_tok(t.kind) {
+                return last
+            }
+            if ends_expression(src, tokens, i) {
+                return last
+            }
+        }
+        if is_open_tok(t.kind) {
+            depth += 1
+        } else if is_close_tok(t.kind) {
+            depth -= 1
+        }
+        last = i
+    }
+    return last
+}
+
+// Where the check starting at byte `offset` on `line` ends, if it can be told.
+fn find_check_end(text: []u8, starts: []int, line: int, offset: int, kind: []u8) -> Option[CheckEnd] {
+    if offset < 0 || offset >= text.len {
+        return None
+    }
+    limit := if text.len - offset > CHECK_SCAN_BYTES then offset + CHECK_SCAN_BYTES else text.len
+    src := text[offset..limit]
+    tokens := scan_tokens(src)
+    primary := bytes_eq(kind, "bounds") || bytes_eq(kind, "conv_range") || bytes_eq(kind, "assert")
+    last := if primary then primary_end(tokens) else expression_end(src, tokens)
+    if last < 0 || last >= tokens.len {
+        return None
+    }
+    end_offset := offset + tokens[last].end
+    end_line := line + tokens[last].end_line
+    if end_line < 0 || end_line >= starts.len {
+        return None
+    }
+    line_start := starts[end_line]
+    if line_start < 0 || line_start > end_offset || end_offset > text.len {
+        return None
+    }
+    return CheckEnd{line: end_line, character: utf16_width(text[line_start..end_offset])}
+}
+
+fn check_contains(c: LspCheck, line: int, character: int) -> bool {
+    return pos_le(c.line, c.character, line, character) && !pos_le(c.end_line, c.end_character, line, character)
+}
+
+// Appends the hover of the innermost check at the cursor. A check whose end is
+// unknown keeps the older rule: the nearest one to the left on the same line.
+fn append_hover_check_at(mut md: [..]u8, text: []u8, checks: []LspCheck, line: int, character: int) {
+    mut best := -1
+    for i in 0..checks.len {
+        c := checks[i]
+        if c.end_line < 0 || !check_contains(c, line, character) {
+            continue
+        }
+        if best < 0 || best >= checks.len {
+            best = i
+            continue
+        }
+        b := checks[best]
+        later_start := !pos_le(c.line, c.character, b.line, b.character)
+        same_start := c.line == b.line && c.character == b.character
+        earlier_end := !pos_le(b.end_line, b.end_character, c.end_line, c.end_character)
+        if later_start || (same_start && earlier_end) {
+            best = i
+        }
+    }
+    if best < 0 {
+        for i in 0..checks.len {
+            c := checks[i]
+            if c.end_line >= 0 || c.line != line || c.character > character {
+                continue
+            }
+            if best < 0 || best >= checks.len || c.character > checks[best].character {
+                best = i
+            }
+        }
+    }
+    if best < 0 || best >= checks.len {
+        return
+    }
+    b := checks[best]
+    for i in 0..checks.len {
+        c := checks[i]
+        if c.line == b.line && c.character == b.character && c.end_line == b.end_line && c.end_character == b.end_character {
+            append_check_hover(mut md, text, c)
+        }
+    }
+    append_stale_note(mut md, b)
+}
+
+// Longest expression worth naming in front of its type.
+const HOVER_EXPR_BYTES: int = 40
+
+// The source a hover is about, or nothing when it spans lines.
+fn hovered_source(text: []u8, info: HoverInfo) -> []u8 {
+    if !info.has_range || info.line_1 != info.end_line_1 {
+        return text[0..0]
+    }
+    line := line_bytes(text, line_starts(text), info.line_1 - 1)
+    lo := info.col_1 - 1
+    hi := info.end_col_1 - 1
+    if lo < 0 || hi < lo || hi > line.len {
+        return text[0..0]
+    }
+    return line[lo..hi]
+}
+
+fn is_literal_source(src: []u8) -> bool {
+    if src.len == 0 {
+        return false
+    }
+    for b in src {
+        if !is_ident_ascii(b) && b != '.' {
+            return false
+        }
+    }
+    return src[0] >= '0' && src[0] <= '9'
+}
+
+// `src` when it is a short index expression such as `b[0]`, whose hover is only
+// a type; names, calls and declarations already say what they are.
+fn expression_label(src: []u8, code: []u8) -> []u8 {
+    if src.len == 0 || src.len > HOVER_EXPR_BYTES || bytes_starts_with(code, "struct ") || bytes_starts_with(code, "enum ") {
+        return src[0..0]
+    }
+    first := src[0]
+    if !is_ident_ascii(first) || (first >= '0' && first <= '9') || src[src.len - 1] != ']' {
+        return src[0..0]
+    }
+    if bytes_eq(src, code) {
+        return src[0..0]
+    }
+    return src
+}
+
+fn append_check_title(mut md: [..]u8, kind: []u8) {
+    if bytes_eq(kind, "div_zero") {
+        buf_push_bytes(mut md, "Division by zero check")
+        return
+    }
+    if bytes_eq(kind, "conv_range") {
+        buf_push_bytes(mut md, "Conversion range check")
+        return
+    }
+    if kind.len == 0 {
+        buf_push_bytes(mut md, "Check")
+        return
+    }
+    for i in 0..kind.len {
+        b := kind[i]
+        if b == '_' {
+            md.push(' ')
+        } else if i == 0 && b >= 'a' && b <= 'z' {
+            md.push(b - 32)
+        } else {
+            md.push(b)
+        }
+    }
+    buf_push_bytes(mut md, " check")
+}
+
+// `xs.len >= 0`, with or without a trailing `(line N)`, holds for every list.
+fn is_trivial_fact(fact: []u8) -> bool {
+    mut end := fact.len
+    for i in 0..fact.len {
+        if bytes_starts_with(fact[i..fact.len], " (line ") {
+            end = i
+            break
+        }
+    }
+    body := fact[0..end]
+    suffix := ".len >= 0"
+    if body.len <= suffix.len || !bytes_ends_with(body, suffix) {
+        return false
+    }
+    for b in body[0..body.len - suffix.len] {
+        if b == ' ' {
+            return false
+        }
+    }
+    return true
+}
+
+// The guarded check a quick fix at the cursor is about: the innermost one there,
+// or the first one on the line.
+fn guarded_check_near(checks: []LspCheck, line: int, character: int) -> Option[int] {
+    mut found := -1
+    mut found_inside := false
+    for i in 0..checks.len {
+        c := checks[i]
+        if c.proved || c.stale || c.guard.len == 0 || c.line != line {
+            continue
+        }
+        inside := check_contains(c, line, character)
+        if found < 0 || (inside && (!found_inside || (found < checks.len && c.character > checks[found].character))) {
+            found = i
+            found_inside = inside
+        }
+    }
+    if found < 0 || found >= checks.len {
+        return None
+    }
+    return found
+}
+
+fn binding_at(bindings: []BindingType, line_1: int, col_1: int) -> Option[int] {
+    for i in 0..bindings.len {
+        if bindings[i].line_1 == line_1 && bindings[i].col_1 == col_1 {
+            return i
+        }
+    }
+    return None
+}
+
+// `: T`, or nothing for a type too long to show inline.
+fn binding_label(ty: []u8) -> [..]u8 {
+    mut label := [..]u8{}
+    if ty.len > 0 && ty.len <= 48 {
+        buf_push_bytes(mut label, ": ")
+        buf_push_bytes(mut label, ty)
+    }
+    return label
+}
+
+// Why the check is not proved, where the missing facts do not say it.
+fn append_check_history(mut md: [..]u8, text: []u8, chk: LspCheck) {
+    if chk.held_until >= 0 {
+        whole := line_bytes(text, line_starts(text), chk.held_until)
+        mut end := whole.len
+        for end > 0 && end <= whole.len && (whole[end - 1] == '\n' || whole[end - 1] == '\r') {
+            end -= 1
+        }
+        line := if end >= 0 && end <= whole.len then whole[0..end] else whole
+        stmt := trim_trailing_ascii_ws(trim_leading_ascii_ws(line))
+        buf_push_bytes(mut md, "\n\nHeld until line ")
+        buf_push_int(mut md, chk.held_until + 1)
+        if stmt.len > 0 && stmt.len <= 80 {
+            buf_push_bytes(mut md, ": `")
+            buf_push_bytes(mut md, stmt)
+            md.push('`')
+        }
+    } else if chk.raw_reachable.len > 0 {
+        buf_push_bytes(mut md, "\n\nA raw pointer may change `")
+        buf_push_bytes(mut md, chk.raw_reachable)
+        buf_push_bytes(mut md, "`, so its value is not tracked.")
+    }
+}
+
+fn append_check_hover(mut md: [..]u8, text: []u8, chk: LspCheck) {
+    if md.len > 0 {
+        buf_push_bytes(mut md, "\n\n")
+    }
+    append_check_title(mut md, chk.kind)
+    if chk.proved {
+        buf_push_bytes(mut md, " proved")
+        return
+    }
+    buf_push_bytes(mut md, " at runtime")
+    if chk.reason.len > 0 {
+        buf_push_bytes(mut md, ": ")
+        buf_push_bytes(mut md, chk.reason)
+    }
+    needs := if chk.guard.len > 0 then chk.guard[0..chk.guard.len] else chk.missing[0..chk.missing.len]
+    if needs.len > 0 {
+        buf_push_bytes(mut md, "\n\nNeeds `")
+        buf_push_bytes(mut md, needs)
+        md.push('`')
+    }
+    append_check_history(mut md, text, chk)
+    mut listed := 0
+    for i in 0..chk.known.len {
+        if is_trivial_fact(chk.known[i]) {
+            continue
+        }
+        if listed == 0 {
+            buf_push_bytes(mut md, "\n\nKnown:")
+        }
+        listed += 1
+        buf_push_bytes(mut md, "\n- ")
+        buf_push_bytes(mut md, chk.known[i])
+    }
+}
+
+// Said once under the checks when they come from before an error.
+fn append_stale_note(mut md: [..]u8, chk: LspCheck) {
+    if chk.stale {
+        buf_push_bytes(mut md, "\n\nFrom the last check that compiled.")
+    }
+}
+
+fn has_unproved_before(checks: []LspCheck, idx: int) -> bool {
+    if idx < 0 || idx >= checks.len {
+        return false
+    }
+    for i in 0..idx {
+        if !checks[i].proved && checks[i].line == checks[idx].line {
+            return true
+        }
+    }
+    return false
+}
+
+// `· bounds, overflow` and one tooltip for the unproved checks on the line of
+// `checks[first]`.
+fn append_line_hint_text(mut label: [..]u8, mut tip: [..]u8, text: []u8, checks: []LspCheck, first: int) {
+    buf_push_bytes(mut label, "· ")
+    prefix_len := label.len
+    for i in 0..checks.len {
+        c := checks[i]
+        if i < first || first < 0 || first >= checks.len || c.proved || c.line != checks[first].line {
+            continue
+        }
+        append_check_hover(mut tip, text, c)
+        mut seen := false
+        for j in 0..i {
+            if j >= first && !checks[j].proved && checks[j].line == c.line && bytes_eq(checks[j].kind, c.kind) {
+                seen = true
+                break
+            }
+        }
+        if seen || c.kind.len == 0 {
+            continue
+        }
+        if label.len > prefix_len {
+            buf_push_bytes(mut label, ", ")
+        }
+        buf_push_bytes(mut label, c.kind)
+    }
+    if first >= 0 && first < checks.len {
+        append_stale_note(mut tip, checks[first])
+    }
+    if label.len == prefix_len {
+        buf_push_bytes(mut label, "runtime")
+    }
+}
+
+fn line_bytes(text: []u8, starts: []int, line: int) -> []u8 {
+    if line < 0 || line >= starts.len {
+        return text[0..0]
+    }
+    lo := starts[line]
+    hi := if line + 1 < starts.len then starts[line + 1] else text.len
+    if lo < 0 || hi < lo || hi > text.len {
+        return text[0..0]
+    }
+    return text[lo..hi]
+}
+
+// Moves checks from `old_text` to `new_text`: those on unchanged lines above the
+// edit stay, those below move with it, and those touching edited lines go.
+// ("Unchanged" means the common leading and trailing lines of the two texts.)
+fn move_checks(checks: []LspCheck, old_text: []u8, new_text: []u8) -> [..]LspCheck {
+    old := line_starts(old_text)
+    new := line_starts(new_text)
+    shortest := if old.len < new.len then old.len else new.len
+    mut head := 0
+    for head < shortest && bytes_eq(line_bytes(old_text, old, head), line_bytes(new_text, new, head)) {
+        head += 1
+    }
+    mut tail := 0
+    for tail < shortest - head && bytes_eq(line_bytes(old_text, old, old.len - 1 - tail), line_bytes(new_text, new, new.len - 1 - tail)) {
+        tail += 1
+    }
+
+    mut out := [..]LspCheck{}
+    for i in 0..checks.len {
+        c := checks[i]
+        last_line := if c.end_line > c.line then c.end_line else c.line
+        if last_line < head {
+            out.push(c.clone())
+        } else if c.line >= old.len - tail {
+            mut moved := c.clone()
+            moved.line += new.len - old.len
+            if new.len != old.len {
+                // Known facts name the lines they come from, which are now wrong.
+                moved.known = [..][..]u8{}
+            }
+            // The line it held until moves too, unless it was edited.
+            if moved.held_until >= old.len - tail {
+                moved.held_until += new.len - old.len
+            } else if moved.held_until >= head {
+                moved.held_until = -1
+            }
+            if moved.end_line >= 0 {
+                moved.end_line += new.len - old.len
+            }
+            out.push(own moved)
+        }
+    }
+    return out
+}
+
+// Checks to keep showing while the code does not compile. A proof no longer
+// holds for code the compiler has not accepted, so proved ones are dropped.
+fn stale_checks(checks: []LspCheck) -> [..]LspCheck {
+    mut out := [..]LspCheck{}
+    for i in 0..checks.len {
+        if !checks[i].proved {
+            mut c := checks[i].clone()
+            c.stale = true
+            out.push(own c)
+        }
+    }
+    return out
+}

@@ -9,6 +9,7 @@ framing edge cases, and exit codes.
 
 import json
 import os
+import re
 import select
 import shutil
 import stat
@@ -22,13 +23,17 @@ from pathlib import Path
 LSP_DIR = Path(__file__).resolve().parent.parent
 
 
+# macOS can take several seconds to scan a new script or binary before its first run.
+READ_TIMEOUT = 30.0
+
+
 def encode_frame(payload: dict, header_name: str = "Content-Length", extra_headers: str = "") -> bytes:
     body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
     header = f"{header_name}: {len(body)}\r\n{extra_headers}\r\n".encode("ascii")
     return header + body
 
 
-def read_exact_fd(fd: int, count: int, timeout: float = 5.0) -> bytes:
+def read_exact_fd(fd: int, count: int, timeout: float = READ_TIMEOUT) -> bytes:
     buf = bytearray()
     deadline = time.monotonic() + timeout
     while len(buf) < count:
@@ -45,7 +50,7 @@ def read_exact_fd(fd: int, count: int, timeout: float = 5.0) -> bytes:
     return bytes(buf)
 
 
-def read_line_fd(fd: int, timeout: float = 5.0) -> bytes:
+def read_line_fd(fd: int, timeout: float = READ_TIMEOUT) -> bytes:
     buf = bytearray()
     deadline = time.monotonic() + timeout
     while True:
@@ -63,7 +68,7 @@ def read_line_fd(fd: int, timeout: float = 5.0) -> bytes:
             return bytes(buf)
 
 
-def read_frame(stream, timeout: float = 5.0) -> dict:
+def read_frame(stream, timeout: float = READ_TIMEOUT) -> dict:
     fd = stream.fileno()
     headers = {}
     while True:
@@ -1134,16 +1139,17 @@ def test_step3_hover_and_completion(lsp_bin: Path, tmp_dir: Path) -> None:
         h_bounds = request_hover(10, src_uri, 9, 21)
         assert h_bounds is not None, "expected hover on bounds check"
         val_bounds = h_bounds["contents"]["value"]
-        assert "bounds check: runtime" in val_bounds, f"bad bounds hover: {val_bounds!r}"
-        assert "- known: a.len >= 0" in val_bounds, f"missing known fact: {val_bounds!r}"
-        assert "- missing: idx >= 0, and idx < a.len" in val_bounds, f"missing fact absent: {val_bounds!r}"
+        assert "Bounds check at runtime" in val_bounds, f"bad bounds hover: {val_bounds!r}"
+        # An older compiler sends no guard, so its `missing` text is shown.
+        assert re.search(r"Needs `idx >= 0(, and| &&) idx < a.len`", val_bounds), f"missing fact absent: {val_bounds!r}"
+        assert "a.len >= 0" not in val_bounds, f"trivial fact should be omitted: {val_bounds!r}"
 
         # 1b. Hover on proved overflow check `s += i` (line 15, char 10).
         h_proved = request_hover(11, src_uri, 15, 10)
         assert h_proved is not None, "expected hover on proved overflow check"
         val_proved = h_proved["contents"]["value"]
-        assert "overflow check: proved" in val_proved, f"bad proved hover: {val_proved!r}"
-        assert "missing:" not in val_proved, f"proved check should not show missing: {val_proved!r}"
+        assert "Overflow check proved" in val_proved, f"bad proved hover: {val_proved!r}"
+        assert "Needs" not in val_proved, f"proved check should not show missing: {val_proved!r}"
 
         # 1c. Hover on struct `Counter` (line 20, char 15): signature in denim block, no file path.
         h_struct = request_hover(12, src_uri, 20, 15)
@@ -1374,7 +1380,7 @@ def test_step3_hover_and_completion(lsp_bin: Path, tmp_dir: Path) -> None:
         h_mf_chk = request_hover(30, b_uri, 6, 16)
         assert h_mf_chk is not None, "expected multi-file check hover"
         val_mf_chk = h_mf_chk["contents"]["value"]
-        assert "overflow check: runtime" in val_mf_chk, f"bad mf check hover: {val_mf_chk!r}"
+        assert "Overflow check at runtime" in val_mf_chk, f"bad mf check hover: {val_mf_chk!r}"
         assert "pad() == 1 (line 7)" in val_mf_chk and "line 15" not in val_mf_chk, (
             f"known fact line was not file-local: {val_mf_chk!r}"
         )
@@ -2382,7 +2388,7 @@ def test_hover_sema(lsp_bin: Path, tmp_dir: Path) -> None:
 
 
 def test_concepts_hover_and_claim_quickfix(lsp_bin: Path, tmp_dir: Path) -> None:
-    """Hover lists the concepts a type or method meets; codeAction offers "claim `Show` here"."""
+    """Hover leaves out concepts; codeAction offers "claim `Show` here"."""
     pkg_dir = tmp_dir / "claimpkg"
     (pkg_dir / "src").mkdir(parents=True, exist_ok=True)
     (pkg_dir / "package.toml").write_text(
@@ -2483,20 +2489,13 @@ def test_concepts_hover_and_claim_quickfix(lsp_bin: Path, tmp_dir: Path) -> None
                 },
             )
 
-        # Hover on a type lists what it meets, claimed or not; on a method only what asks for it.
-        h_type = hover(4, 12)
-        assert h_type is not None, "expected hover on Plain"
-        val_type = h_type["contents"]["value"]
-        assert "\n\nconcepts\n- `Key`\n- `Show`" in val_type, f"bad concepts on type hover: {val_type!r}"
-        assert "(claimed)" not in val_type, val_type
-        h_method = hover(7, 12)
-        assert h_method is not None, "expected hover on show"
-        val_method = h_method["contents"]["value"]
-        assert "concepts\n- `Show`" in val_method and "Key" not in val_method.split("concepts", 1)[1], (
-            f"bad concepts on method hover: {val_method!r}"
-        )
-        val_has = hover(12, 12)["contents"]["value"]
-        assert "- `Key` (claimed)" in val_has and "- `Show`" in val_has, val_has
+        # Hover shows the declaration, not which concepts it meets.
+        for line, text in ((4, "struct Plain"), (7, "fn Plain.show"), (12, "struct ")):
+            h = hover(line, 12)
+            assert h is not None, f"expected hover on line {line}"
+            value = h["contents"]["value"]
+            assert text in value, value
+            assert "concepts" not in value and "`Key`" not in value and "`Show`" not in value, value
 
         # A type with no claims gets `: Show` after its name.
         acts = actions(4, 12)
@@ -3211,6 +3210,336 @@ def test_compiler_meta_dynamic(lsp_bin: Path, tmp_dir: Path) -> None:
             proc.wait(timeout=5)
 
 
+class LspSession:
+    """A running server, for tests that send one request at a time."""
+
+    def __init__(self, lsp_bin: Path, denim_path: Path | None = None) -> None:
+        self.proc = subprocess.Popen(
+            [str(lsp_bin)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=0,
+        )
+        self.next_id = 100
+        options = {} if denim_path is None else {"denimPath": str(denim_path)}
+        self.request("initialize", {"capabilities": {}, "initializationOptions": options})
+        self.notify("initialized", {})
+
+    def send_raw(self, data: bytes) -> None:
+        self.proc.stdin.write(data)
+        self.proc.stdin.flush()
+
+    def notify(self, method: str, params: dict) -> None:
+        self.send_raw(encode_frame({"jsonrpc": "2.0", "method": method, "params": params}))
+
+    def request(self, method: str, params, req_id=None):
+        if req_id is None:
+            self.next_id += 1
+            req_id = self.next_id
+        self.send_raw(encode_frame({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}))
+        while True:
+            reply = read_frame(self.proc.stdout)
+            if reply.get("method") != "textDocument/publishDiagnostics":
+                assert reply["id"] == req_id, reply
+                return reply.get("result")
+
+    def open(self, uri: str, text: str) -> list:
+        self.notify(
+            "textDocument/didOpen",
+            {"textDocument": {"uri": uri, "languageId": "denim", "version": 1, "text": text}},
+        )
+        return read_frame(self.proc.stdout)["params"]["diagnostics"]
+
+    def change(self, uri: str, text: str) -> list:
+        self.notify(
+            "textDocument/didChange",
+            {"textDocument": {"uri": uri, "version": 2}, "contentChanges": [{"text": text}]},
+        )
+        return read_frame(self.proc.stdout)["params"]["diagnostics"]
+
+    def hover(self, uri: str, line: int, ch: int) -> str:
+        result = self.request(
+            "textDocument/hover",
+            {"textDocument": {"uri": uri}, "position": {"line": line, "character": ch}},
+        )
+        return "" if result is None else result["contents"]["value"]
+
+    def check_hints(self, uri: str) -> dict:
+        hints = self.request(
+            "textDocument/inlayHint",
+            {
+                "textDocument": {"uri": uri},
+                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 1000, "character": 0}},
+            },
+        )
+        by_line = {}
+        for h in hints:
+            if h.get("data") == "check":
+                line = h["position"]["line"]
+                assert line not in by_line, f"two check hints on line {line}: {hints}"
+                by_line[line] = h
+        return by_line
+
+    def close(self) -> None:
+        if self.proc.poll() is None:
+            self.proc.kill()
+            self.proc.wait(timeout=5)
+
+
+CHECKS_SRC = (
+    "fn pick(a: []int, w: []int) -> int { for I in w { for J in w {\n"  # line 0
+    "    mut s := a[I] + a[J]\n"                    # line 1
+    "    s += a[a[I]]\n"                              # line 2
+    '    print("{a[J]} done")\n'                      # line 3
+    "    s += a[\n"                                     # line 4
+    "        I\n"                                     # line 5
+    "    ]\n"                                           # line 6
+    "    if s > 0 { return s } } }\n"                   # line 7
+    "    return 0 }\n"                                  # line 8
+    "fn main() {\n"                                     # line 9
+    "    xs := [1, 2, 3]\n"                             # line 10
+    "    _ := pick(xs, xs)\n"              # line 11
+    "}\n"                                               # line 12
+)
+
+
+def test_check_ranges_and_hints(lsp_bin: Path, tmp_dir: Path) -> None:
+    path = tmp_dir / "check_ranges.den"
+    uri = path_to_uri(path)
+    lsp = LspSession(lsp_bin)
+    try:
+        assert lsp.open(uri, CHECKS_SRC) == []
+
+        # Line 1 `    mut s := a[I] + a[J]`: bounds inside `[...]`, overflow on the `+`.
+        assert "Bounds check at runtime" in lsp.hover(uri, 1, 15)
+        assert "Needs `I >= 0" in lsp.hover(uri, 1, 15)
+        assert "Needs `J >= 0" in lsp.hover(uri, 1, 22)
+        between = lsp.hover(uri, 1, 18)  # on `+`
+        assert "Overflow check" in between and "Bounds" not in between, between
+        # Left of every check: nothing is borrowed from further right or left.
+        assert "check" not in lsp.hover(uri, 1, 9)
+
+        # `a[a[I]]`: the inner index wins inside it, the outer one elsewhere.
+        assert "Bounds check" in lsp.hover(uri, 2, 11)
+        assert "Needs `a[I] >= 0" not in lsp.hover(uri, 2, 11)
+        assert "Needs `a[I] >= 0" in lsp.hover(uri, 2, 9)
+
+        # A check inside string interpolation ends at its `]`.
+        assert "Bounds check" in lsp.hover(uri, 3, 14)
+        assert "check" not in lsp.hover(uri, 3, 18)
+
+        # A check spanning lines is found on its later lines.
+        assert "Bounds check" in lsp.hover(uri, 5, 8)
+
+        hints = lsp.check_hints(uri)
+        assert hints[1]["label"] == "· bounds, overflow", hints
+        assert hints[2]["label"].startswith("· ") and hints[2]["label"].count("bounds") == 1, hints
+        tip = hints[1]["tooltip"]["value"]
+        assert tip.count("Bounds check at runtime") == 2 and "Overflow check at runtime" in tip, tip
+    finally:
+        lsp.close()
+
+
+def test_index_hover_names(lsp_bin: Path, tmp_dir: Path) -> None:
+    uri = path_to_uri(tmp_dir / "index_hover.den")
+    src = (
+        "fn first(b: []int) -> int {\n"
+        "    return b[0]\n"
+        "}\n"
+        "fn main() {\n"
+        "    n := 5\n"
+        "    print(first([n]))\n"
+        "}\n"
+    )
+    lsp = LspSession(lsp_bin)
+    try:
+        assert lsp.open(uri, src) == []
+        assert lsp.hover(uri, 1, 11).startswith("```denim\nb: []int\n```")
+        for ch in (12, 14):  # `[` and `]`
+            on_bracket = lsp.hover(uri, 1, ch)
+            assert on_bracket.startswith("```denim\nb[0]: int\n```"), on_bracket
+            assert "Bounds check" in on_bracket, on_bracket
+        # The index literal shows the check alone; away from checks it keeps its type.
+        assert lsp.hover(uri, 1, 13).startswith("Bounds check")
+        assert "int" in lsp.hover(uri, 4, 9)
+    finally:
+        lsp.close()
+
+
+HISTORY_SRC = """\
+struct A { x: int }
+fn next(xs: []int, m: int) -> int {
+    mut n := m
+    if n >= 0 && n < xs.len && n < 100 {
+        n += 1
+        return xs[n]
+    }
+    return 0
+}
+fn show(list: [3]int, from: [1]int) {
+    mut a := A{x: 0}
+    unsafe {
+        p := RawMutPtr(a).slice(1)
+        a.x = from[0]
+        print(list[a.x])
+        print(p[0].x)
+    }
+}
+fn main() {
+    print(next([1, 2, 3], 1))
+    show([1, 2, 3], [1])
+}
+"""
+
+
+def test_check_history_guard_and_bindings(lsp_bin: Path, tmp_dir: Path) -> None:
+    """What the compiler says about a check, or the plain text when an older one says nothing."""
+    path = tmp_dir / "check_history.den"
+    uri = path_to_uri(path)
+    real_denim = shutil.which("denim")
+    out = subprocess.run(
+        [real_denim, "check", "--json", "--stdin", str(path)], input=HISTORY_SRC, capture_output=True, text=True
+    )
+    report = json.loads(out.stdout)
+    has_history = "bindings" in report
+    log = tmp_dir / "denim_calls.txt"
+    log.write_text("")
+    wrapper = tmp_dir / "logging-denim"
+    wrapper.write_text(f"#!/bin/sh\necho \"$*\" >> '{log}'\nexec '{real_denim}' \"$@\"\n", encoding="utf-8")
+    wrapper.chmod(wrapper.stat().st_mode | stat.S_IXUSR)
+
+    lsp = LspSession(lsp_bin, wrapper)
+    try:
+        assert lsp.open(uri, HISTORY_SRC) == []
+
+        def actions(line: int, ch: int) -> list:
+            at = {"line": line, "character": ch}
+            return lsp.request(
+                "textDocument/codeAction",
+                {
+                    "textDocument": {"uri": uri},
+                    "range": {"start": at, "end": at},
+                    "context": {"diagnostics": []},
+                },
+            )
+
+        hints = lsp.request(
+            "textDocument/inlayHint",
+            {
+                "textDocument": {"uri": uri},
+                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 100, "character": 0}},
+            },
+        )
+        types = [h["label"] if isinstance(h["label"], str) else h["label"][0]["value"] for h in hints if h.get("data") != "check"]
+        assert ": int" in types, hints
+        assert ("--hover" in log.read_text()) != has_history, log.read_text()
+
+        ended = lsp.hover(uri, 5, 18)
+        raw = lsp.hover(uri, 14, 19)
+        if not has_history:
+            assert "Bounds check at runtime\n\nNeeds `n < xs.len`" in ended, ended
+            assert "Held until" not in ended and "raw pointer" not in raw, (ended, raw)
+            assert actions(5, 18) == []
+            return
+        assert "Bounds check at runtime: index could be equal to length\n\nNeeds `n < xs.len`" in ended, ended
+        assert "Held until line 5: `n += 1`" in ended, ended
+        assert "A raw pointer may change `a`, so its value is not tracked." in raw, raw
+
+        # From anywhere on the line, the edit replaces the whole statement.
+        for ch in (18, 4):
+            (fix,) = actions(5, ch)
+            assert fix["title"] == "guard with `if n < xs.len`", fix
+            (edit,) = fix["edit"]["changes"][uri]
+            assert edit["range"] == {"start": {"line": 5, "character": 8}, "end": {"line": 5, "character": 20}}, edit
+            assert edit["newText"] == "if n < xs.len {\n            return xs[n]\n        }", edit
+        assert actions(7, 4) == []
+
+        # Moved with its line while the code does not compile.
+        broken = HISTORY_SRC.replace("    show([1", "    show(+[1")
+        assert lsp.change(uri, broken) != []
+        assert lsp.change(uri, "// one\n" + broken) != []
+        moved = lsp.hover(uri, 6, 18)
+        assert "Held until line 6: `n += 1`" in moved, moved
+        assert actions(6, 18) == []
+    finally:
+        lsp.close()
+
+
+def test_checks_survive_errors(lsp_bin: Path, tmp_dir: Path) -> None:
+    path = tmp_dir / "check_retained.den"
+    uri = path_to_uri(path)
+    lsp = LspSession(lsp_bin)
+    try:
+        assert lsp.open(uri, CHECKS_SRC) == []
+        clean = lsp.check_hints(uri)
+        proved_before = lsp.hover(uri, 11, 12)
+
+        # Line 2 edited into a syntax error, then two lines inserted above: two edits,
+        # as an editor sends them.
+        edited = CHECKS_SRC.replace("    s += a[a[I]]\n", "    s += a[a[I]] +\n    )\n")
+        assert edited != CHECKS_SRC
+        assert lsp.change(uri, edited) != []
+        assert lsp.change(uri, "// one\n// two\n" + edited) != []
+        kept = lsp.check_hints(uri)
+        assert kept[3]["label"] == clean[1]["label"], (kept, clean)  # moved down with its line
+        assert 4 not in kept, f"edited line must lose its hint: {kept}"
+        assert 1 not in kept, kept
+        assert sorted(kept) == [3, 7], kept
+        stale = lsp.hover(uri, 3, 15)
+        assert "From the last check that compiled." in stale, stale
+        # A check proved before the edit is never shown as proved while stale.
+        assert "proved" not in lsp.hover(uri, 13, 12), (proved_before, lsp.hover(uri, 13, 12))
+
+        # The next clean check replaces everything.
+        assert lsp.change(uri, CHECKS_SRC) == []
+        assert lsp.check_hints(uri) == clean
+        assert "last check that compiled" not in lsp.hover(uri, 1, 15)
+
+        # A clean file without checks clears them.
+        assert lsp.change(uri, "fn main() {\n}\n") == []
+        assert lsp.check_hints(uri) == {}
+    finally:
+        lsp.close()
+
+
+def test_json_edge_cases(lsp_bin: Path, tmp_dir: Path) -> None:
+    path = tmp_dir / "json_edges.den"
+    uri = path_to_uri(path)
+    lsp = LspSession(lsp_bin)
+    try:
+        src = 'fn main() {\n    print("\U0001f600 \u00e9 \\t \\\\ \\"q\\"")\n}\n'
+        # json.dumps writes the emoji as a surrogate pair and escapes the rest.
+        frame = json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": uri, "languageId": "denim", "version": 1, "text": src}},
+            },
+            ensure_ascii=True,
+        ).encode("ascii")
+        assert b"\\ud83d\\ude00" in frame
+        lsp.send_raw(b"Content-Length: %d\r\n\r\n" % len(frame) + frame)
+        assert read_frame(lsp.proc.stdout)["params"]["diagnostics"] == []
+        edits = lsp.request(
+            "textDocument/formatting",
+            {"textDocument": {"uri": uri}, "options": {"tabSize": 4, "insertSpaces": True}},
+        )
+        assert edits == [], f"decoded text should already be formatted: {edits}"
+
+        for req_id in ('abc-"quoted"\\id', 7, 0):
+            lsp.request("textDocument/documentSymbol", {"textDocument": {"uri": uri}}, req_id=req_id)
+
+        for bad in (b"{", b'{"id":1,}', b'{"a":"\\u12"}', b"[1] trailing", b"[" * 200):
+            lsp.send_raw(b"Content-Length: %d\r\n\r\n" % len(bad) + bad)
+            reply = read_frame(lsp.proc.stdout)
+            assert reply["error"]["code"] == -32700 and reply["id"] is None, (bad, reply)
+        # The server is still usable afterwards.
+        lsp.request("textDocument/documentSymbol", {"textDocument": {"uri": uri}})
+    finally:
+        lsp.close()
+
+
 def main() -> int:
     prebuilt = None
     if len(sys.argv) == 3 and sys.argv[1] == "--bin":
@@ -3267,6 +3596,13 @@ def main() -> int:
 
         print("Running dynamic compiler metadata (--meta) tests ...")
         test_compiler_meta_dynamic(lsp_bin, tmp_dir)
+
+        print("Running check range, merged hint, retained check and JSON edge case tests ...")
+        test_check_ranges_and_hints(lsp_bin, tmp_dir)
+        test_index_hover_names(lsp_bin, tmp_dir)
+        test_check_history_guard_and_bindings(lsp_bin, tmp_dir)
+        test_checks_survive_errors(lsp_bin, tmp_dir)
+        test_json_edge_cases(lsp_bin, tmp_dir)
 
     print("ALL LSP PIPE TESTS PASSED")
     return 0

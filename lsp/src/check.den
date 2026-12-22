@@ -62,10 +62,29 @@ struct PkgSymbol {
 struct LspCheck {
     line: int
     character: int
+    // `end_line` is -1 when the end of the checked code could not be told.
+    end_line: int
+    end_character: int
+    // Kept from an earlier check because the current text does not compile.
+    stale: bool
     kind: [..]u8
     proved: bool
     known: [..][..]u8
     missing: [..]u8
+    // Empty (or -1) when the compiler does not say.
+    reason: [..]u8
+    guard: [..]u8
+    // 0-based line of the statement after which the check was no longer known to hold.
+    held_until: int
+    // A local the check reads that a raw pointer may reach.
+    raw_reachable: [..]u8
+}
+
+// The type of the local declared at a 1-based line and UTF-8 byte column.
+struct BindingType {
+    line_1: int
+    col_1: int
+    ty: [..]u8
 }
 
 struct LspCompItem {
@@ -86,17 +105,11 @@ struct DefLocation {
     end_col_1: int
 }
 
-struct HoverConcept {
-    name: [..]u8
-    claimed: bool
-}
-
 struct HoverInfo {
     code: [..]u8
     doc: [..]u8
     package: [..]u8
     facts: [..][..]u8
-    concepts: [..]HoverConcept
     has_range: bool
     line_1: int
     col_1: int
@@ -110,6 +123,7 @@ struct CheckResult {
     symbols: [..]LspSymbol
     pkg_symbols: [..]PkgSymbol
     checks: [..]LspCheck
+    bindings: [..]BindingType
 }
 
 enum CheckError {
@@ -678,6 +692,45 @@ fn collect_outline_symbols(
     return symbols
 }
 
+fn obj_string(doc: JsonDoc, src: []u8, obj_idx: int, key: []u8) -> [..]u8 {
+    idx := doc.obj_get(src, obj_idx, key) or {
+        return [..]u8{}
+    }
+    return doc.node_string_bytes(src, idx) or [..]u8{}
+}
+
+fn obj_int(doc: JsonDoc, src: []u8, obj_idx: int, key: []u8, fallback: int) -> int {
+    idx := doc.obj_get(src, obj_idx, key) or {
+        return fallback
+    }
+    return doc.node_int(src, idx) or fallback
+}
+
+// `bindings` of the checked file; empty from a compiler that does not send them.
+fn collect_bindings(doc: JsonDoc, src: []u8) -> [..]BindingType {
+    mut out := [..]BindingType{}
+    list_idx := doc.obj_get(src, 0, "bindings") or {
+        return out
+    }
+    if doc.nodes[list_idx].kind != .Array {
+        return out
+    }
+    mut cur := doc.nodes[list_idx].first_child
+    for cur >= 0 && cur < doc.nodes.len {
+        next := doc.nodes[cur].next_sibling
+        if doc.nodes[cur].kind == .Object {
+            binding := BindingType{
+                line_1: obj_int(doc, src, cur, "line", 0),
+                col_1: obj_int(doc, src, cur, "col", 0),
+                ty: obj_string(doc, src, cur, "type"),
+            }
+            out.push(own binding)
+        }
+        cur = next
+    }
+    return out
+}
+
 fn collect_checks(
     doc: JsonDoc
     src: []u8
@@ -693,6 +746,7 @@ fn collect_checks(
         return checks
     }
 
+    starts := line_starts(text_bytes)
     mut cur := doc.nodes[checks_idx].first_child
     for cur >= 0 && cur < doc.nodes.len {
         next := doc.nodes[cur].next_sibling
@@ -740,13 +794,35 @@ fn collect_checks(
 
                 line_0 := if line_1 > 0 then line_1 - 1 else 0
                 char_0 := utf8_col_to_utf16(text_bytes, line_1, col_1)
+                offset := if line_0 < starts.len then starts[line_0] + col_1 - 1 else -1
+                mut end_line := -1
+                mut end_char := -1
+                end_line_1 := obj_int(doc, src, cur, "end_line", 0)
+                end_col_1 := obj_int(doc, src, cur, "end_col", 0)
+                // A loop's own checks span the whole loop: end them in its header, so they do
+                // not cover the body.
+                in_loop_header := offset >= 0 && offset < text_bytes.len && bytes_starts_with(text_bytes[offset..], "for ")
+                if end_line_1 > 0 && end_col_1 > 0 && !in_loop_header {
+                    end_line = end_line_1 - 1
+                    end_char = utf8_col_to_utf16(text_bytes, end_line_1, end_col_1)
+                } else if end := find_check_end(text_bytes, starts, line_0, offset, kind) {
+                    end_line = end.line
+                    end_char = end.character
+                }
                 chk := LspCheck{
                     line: line_0,
                     character: char_0,
+                    end_line: end_line,
+                    end_character: end_char,
+                    stale: false,
                     kind: own kind,
                     proved: proved,
                     known: own known,
                     missing: own missing,
+                    reason: obj_string(doc, src, cur, "reason"),
+                    guard: obj_string(doc, src, cur, "guard"),
+                    held_until: obj_int(doc, src, cur, "held_until", 0) - 1,
+                    raw_reachable: obj_string(doc, src, cur, "raw_reachable"),
                 }
                 checks.push(own chk)
             }
@@ -953,6 +1029,7 @@ fn check_document(
         symbols: own symbols,
         pkg_symbols: own pkg_symbols,
         checks: own checks,
+        bindings: collect_bindings(doc, out.stdout),
     }
 }
 
@@ -1151,12 +1228,15 @@ fn definition_document(
     }
 }
 
-// One "claim `Show` here" edit from `denim check --json --actions`: insert
-// `new_text` at the 1-based line and UTF-8 byte column.
-struct ClaimAction {
+// One edit from `denim check --json --actions`, such as "claim `Show` here" or
+// "guard with `if ...`": put `new_text` in place of a 1-based line and UTF-8
+// byte column range.
+struct SourceAction {
     title: [..]u8
     line_1: int
     col_1: int
+    end_line_1: int
+    end_col_1: int
     new_text: [..]u8
 }
 
@@ -1166,7 +1246,7 @@ fn actions_document(
     text_bytes: []u8
     line_1: int
     col_1: int
-) -> Result[[..]ClaimAction, CheckError] {
+) -> Result[[..]SourceAction, CheckError] {
     denim_bin_str := denim_bin_bytes.utf8() or _ {
         return Err(.BytesToString)
     }
@@ -1199,7 +1279,7 @@ fn actions_document(
     list_idx := doc.obj_get(out.stdout, 0, "actions") or {
         return Err(.BadShape("missing `actions` field", own out.stderr))
     }
-    mut actions := [..]ClaimAction{}
+    mut actions := [..]SourceAction{}
     if doc.nodes[list_idx].kind != .Array {
         return Err(.BadShape("`actions` is not an array", own out.stderr))
     }
@@ -1229,10 +1309,12 @@ fn actions_document(
         }
         action_line := doc.node_int(out.stdout, line_idx) or 1
         action_col := doc.node_int(out.stdout, col_idx) or 1
-        actions.push(ClaimAction{
+        actions.push(SourceAction{
             title: own title,
             line_1: action_line,
             col_1: action_col,
+            end_line_1: obj_int(doc, out.stdout, edit_idx, "end_line", action_line),
+            end_col_1: obj_int(doc, out.stdout, edit_idx, "end_col", action_col),
             new_text: own new_text,
         })
         cur = next
@@ -1314,25 +1396,6 @@ fn hover_document(
             }
         }
     }
-    mut concepts := [..]HoverConcept{}
-    if co_idx := doc.obj_get(out.stdout, hover_idx, "concepts") {
-        if doc.nodes[co_idx].kind == .Array {
-            mut cur := doc.nodes[co_idx].first_child
-            for cur >= 0 && cur < doc.nodes.len {
-                next := doc.nodes[cur].next_sibling
-                if name_idx := doc.obj_get(out.stdout, cur, "name") {
-                    if name := doc.node_string_bytes(out.stdout, name_idx) {
-                        claimed := switch doc.obj_get(out.stdout, cur, "claimed") {
-                            case Some(c_idx): doc.node_bool(out.stdout, c_idx) or false
-                            case None: false
-                        }
-                        concepts.push(HoverConcept{name: own name, claimed: claimed})
-                    }
-                }
-                cur = next
-            }
-        }
-    }
     mut has_range := false
     mut r_line_1 := 1
     mut r_col_1 := 1
@@ -1362,7 +1425,6 @@ fn hover_document(
         doc: own doc_text,
         package: own pkg,
         facts: own facts,
-        concepts: own concepts,
         has_range: has_range,
         line_1: r_line_1,
         col_1: r_col_1,

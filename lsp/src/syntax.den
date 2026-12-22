@@ -132,28 +132,28 @@ fn is_denim_keyword(bs: []u8) -> bool {
     if bs.len == 0 {
         return false
     }
-    if bytes_eq(bs, "fn") || bytes_eq(bs, "struct") || bytes_eq(bs, "enum") {
+    if bytes_eq(bs, "fn") || bytes_eq(bs, "struct") || bytes_eq(bs, "enum") || bytes_eq(bs, "concept") {
         return true
     }
-    if bytes_eq(bs, "concept") || bytes_eq(bs, "type") || bytes_eq(bs, "const") || bytes_eq(bs, "use") {
+    if bytes_eq(bs, "const") || bytes_eq(bs, "type") || bytes_eq(bs, "use") || bytes_eq(bs, "pub") {
         return true
     }
-    if bytes_eq(bs, "if") || bytes_eq(bs, "else") || bytes_eq(bs, "then") || bytes_eq(bs, "for") {
+    if bytes_eq(bs, "mut") || bytes_eq(bs, "own") || bytes_eq(bs, "if") || bytes_eq(bs, "then") {
         return true
     }
-    if bytes_eq(bs, "in") || bytes_eq(bs, "while") || bytes_eq(bs, "switch") || bytes_eq(bs, "case") {
+    if bytes_eq(bs, "else") || bytes_eq(bs, "for") || bytes_eq(bs, "in") || bytes_eq(bs, "switch") {
         return true
     }
-    if bytes_eq(bs, "default") || bytes_eq(bs, "return") || bytes_eq(bs, "break") || bytes_eq(bs, "continue") {
+    if bytes_eq(bs, "case") || bytes_eq(bs, "default") || bytes_eq(bs, "or") || bytes_eq(bs, "return") {
         return true
     }
-    if bytes_eq(bs, "mut") || bytes_eq(bs, "own") || bytes_eq(bs, "or") || bytes_eq(bs, "pub") {
+    if bytes_eq(bs, "break") || bytes_eq(bs, "continue") || bytes_eq(bs, "with") || bytes_eq(bs, "defer") {
         return true
     }
-    if bytes_eq(bs, "true") || bytes_eq(bs, "false") || bytes_eq(bs, "void") || bytes_eq(bs, "as") {
+    if bytes_eq(bs, "test") || bytes_eq(bs, "true") || bytes_eq(bs, "false") || bytes_eq(bs, "unsafe") {
         return true
     }
-    if bytes_eq(bs, "defer") || bytes_eq(bs, "extern") || bytes_eq(bs, "unsafe") || bytes_eq(bs, "test") || bytes_eq(bs, "with") {
+    if bytes_eq(bs, "distinct") || bytes_eq(bs, "as") || bytes_eq(bs, "extern") || bytes_eq(bs, "void") {
         return true
     }
     return false
@@ -975,40 +975,52 @@ fn scan_member_children(text: []u8, start_line: int, end_line: int, is_enum: boo
 // ---------------------------------------------------------------------------
 
 fn is_builtin_type(bs: []u8) -> bool {
-    if bytes_eq(bs, "int") || bytes_eq(bs, "bool") || bytes_eq(bs, "string") || bytes_eq(bs, "void") || bytes_eq(bs, "never") {
+    if bytes_eq(bs, "int") || bytes_eq(bs, "i8") || bytes_eq(bs, "i16") || bytes_eq(bs, "i32") {
         return true
     }
-    if bytes_eq(bs, "u8") || bytes_eq(bs, "u16") || bytes_eq(bs, "u32") || bytes_eq(bs, "u64") {
+    if bytes_eq(bs, "i64") || bytes_eq(bs, "u8") || bytes_eq(bs, "u16") || bytes_eq(bs, "u32") {
         return true
     }
-    if bytes_eq(bs, "i8") || bytes_eq(bs, "i16") || bytes_eq(bs, "i32") || bytes_eq(bs, "i64") {
+    if bytes_eq(bs, "u64") || bytes_eq(bs, "w8") || bytes_eq(bs, "w16") || bytes_eq(bs, "w32") {
         return true
     }
-    if bytes_eq(bs, "w8") || bytes_eq(bs, "w16") || bytes_eq(bs, "w32") || bytes_eq(bs, "w64") {
+    if bytes_eq(bs, "w64") || bytes_eq(bs, "f32") || bytes_eq(bs, "f64") || bytes_eq(bs, "bool") {
         return true
     }
-    if bytes_eq(bs, "f32") || bytes_eq(bs, "f64") || bytes_eq(bs, "Option") || bytes_eq(bs, "Result") {
+    if bytes_eq(bs, "string") || bytes_eq(bs, "void") || bytes_eq(bs, "never") || bytes_eq(bs, "c_char") {
         return true
     }
-    if bytes_eq(bs, "Ptr") || bytes_eq(bs, "MutPtr") || bytes_eq(bs, "ref") || bytes_eq(bs, "weak") {
+    if bytes_eq(bs, "c_int") || bytes_eq(bs, "c_uint") || bytes_eq(bs, "c_long") || bytes_eq(bs, "c_ulong") {
         return true
     }
-    if bytes_eq(bs, "Pool") || bytes_eq(bs, "Handle") || bytes_eq(bs, "AddPool") || bytes_eq(bs, "Id") {
+    if bytes_eq(bs, "c_size") || bytes_eq(bs, "c_ssize") || bytes_eq(bs, "Option") || bytes_eq(bs, "Result") {
         return true
     }
-    if bytes_eq(bs, "Map") || bytes_eq(bs, "Set") || bytes_eq(bs, "MapEntry") || bytes_eq(bs, "MapIter") || bytes_eq(bs, "SetIter") || bytes_eq(bs, "Hasher") {
+    if bytes_eq(bs, "Ptr") || bytes_eq(bs, "MutPtr") || bytes_eq(bs, "RawPtr") || bytes_eq(bs, "RawMutPtr") {
+        return true
+    }
+    if bytes_eq(bs, "ref") || bytes_eq(bs, "weak") || bytes_eq(bs, "Atomic") || bytes_eq(bs, "Lock") {
+        return true
+    }
+    if bytes_eq(bs, "Slot") || bytes_eq(bs, "Alloc") || bytes_eq(bs, "AllocError") || bytes_eq(bs, "Fs") {
+        return true
+    }
+    if bytes_eq(bs, "Net") || bytes_eq(bs, "Proc") || bytes_eq(bs, "Vars") || bytes_eq(bs, "Clock") {
+        return true
+    }
+    if bytes_eq(bs, "Random") || bytes_eq(bs, "Key") || bytes_eq(bs, "Ordered") || bytes_eq(bs, "Int") {
         return true
     }
     if bytes_eq(bs, "SplitOnce") || bytes_eq(bs, "Split") || bytes_eq(bs, "Lines") || bytes_eq(bs, "Chars") {
         return true
     }
-    if bytes_eq(bs, "Atomic") || bytes_eq(bs, "Lock") || bytes_eq(bs, "Slot") || bytes_eq(bs, "Alloc") || bytes_eq(bs, "AllocError") {
+    if bytes_eq(bs, "Handle") || bytes_eq(bs, "Pool") || bytes_eq(bs, "Id") || bytes_eq(bs, "AddPool") {
         return true
     }
-    if bytes_eq(bs, "Fs") || bytes_eq(bs, "Net") || bytes_eq(bs, "Proc") || bytes_eq(bs, "Vars") || bytes_eq(bs, "Clock") || bytes_eq(bs, "Random") {
+    if bytes_eq(bs, "Map") || bytes_eq(bs, "MapEntry") || bytes_eq(bs, "MapIter") || bytes_eq(bs, "Set") {
         return true
     }
-    if bytes_eq(bs, "Key") || bytes_eq(bs, "Ordered") || bytes_eq(bs, "Int") {
+    if bytes_eq(bs, "SetIter") || bytes_eq(bs, "Hasher") {
         return true
     }
     return false
@@ -1095,16 +1107,13 @@ fn is_builtin_fn_name(bs: []u8) -> bool {
     if bytes_eq(bs, "print") || bytes_eq(bs, "eprint") || bytes_eq(bs, "panic") || bytes_eq(bs, "assert") {
         return true
     }
-    if bytes_eq(bs, "map") || bytes_eq(bs, "set") {
+    if bytes_eq(bs, "size_of") || bytes_eq(bs, "align_of") || bytes_eq(bs, "binary_search") || bytes_eq(bs, "lower_bound") {
         return true
     }
-    if bytes_eq(bs, "binary_search") || bytes_eq(bs, "lower_bound") {
+    if bytes_eq(bs, "sort_unstable_by") || bytes_eq(bs, "sort_unstable") || bytes_eq(bs, "sort_by") || bytes_eq(bs, "try_sort_by") {
         return true
     }
-    if bytes_eq(bs, "sort") || bytes_eq(bs, "try_sort") || bytes_eq(bs, "sort_by") || bytes_eq(bs, "try_sort_by") {
-        return true
-    }
-    if bytes_eq(bs, "sort_unstable") || bytes_eq(bs, "sort_unstable_by") {
+    if bytes_eq(bs, "sort") || bytes_eq(bs, "try_sort") {
         return true
     }
     return false

@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- **Check hover:** shows only the check under the cursor, as "Bounds check at runtime" with what it needs, without trivial facts.
+- **Type hover:** no longer lists the concepts a type meets.
+- **Index hover:** `[` or `]` shows `b[0]: T`, and a number under a check no longer shows its own type.
+- **One hint per line:** `· bounds, overflow`, with every check in its tooltip.
+- **Why a check is at runtime** (needs a compiler with `check --json` reasons): the hover says what could go wrong, the line until which it held, or that a raw pointer may change the value.
+- **Guard quick fix** (same compiler): `guard with `if i < a.len`` wraps the statement, offered only when the result compiles with that check proved.
+- **Faster type hints** (same compiler): types come with the check result, not one compiler call per name.
+- **Checks stay while typing:** when the code does not compile, the last runtime checks stay on unchanged lines.
+
 ## 0.3.10
 
 - **Latest `std.core` & builtin awareness:** Updated `denim-lsp` fallback tables and TextMate grammar with `Pool`, `Handle`, `AddPool`, `Id`, `Ptr`, `MutPtr`, `Map`, `Set`, `MapEntry`, `MapIter`, `SetIter`, `SplitOnce`, `Split`, `Lines`, `Chars`, `AllocError`, `w8`–`w64`, `never`, and `std.core` prelude functions (`hash_int`, `hash_string`, `binary_search`, `lower_bound`, `sort*`).

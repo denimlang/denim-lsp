@@ -33,9 +33,9 @@ module.exports = grammar({
     keyword: (_) =>
       choice(
         "as", "break", "case", "concept", "const", "continue", "default", "defer",
-        "distinct", "else", "enum", "extern", "fn", "for", "if", "in", "mut", "or",
-        "own", "pub", "return", "struct", "switch", "test", "then", "type",
-        "unsafe", "use", "while", "with",
+        "distinct", "else", "enum", "extern", "fn", "for", "if", "in",
+        "mut", "or", "own", "pub", "return", "struct", "switch", "test",
+        "then", "type", "unsafe", "use", "with",
       ),
     boolean: (_) => choice("true", "false"),
 

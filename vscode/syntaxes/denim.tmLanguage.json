@@ -286,7 +286,7 @@
         },
         {
           "name": "support.function.builtin.denim",
-          "match": "\\b(?:print|eprint|panic|assert|map|set|binary_search|lower_bound|sort|try_sort|sort_by|try_sort_by|sort_unstable|sort_unstable_by)\\b(?=\\s*(?:\\[|\\())"
+          "match": "\\b(?:print|eprint|panic|assert|size_of|align_of|binary_search|lower_bound|sort_unstable_by|sort_unstable|sort_by|try_sort_by|sort|try_sort)\\b(?=\\s*(?:\\[|\\())"
         },
         {
           "name": "variable.language.self.denim",
@@ -345,7 +345,7 @@
         },
         {
           "name": "support.type.builtin.denim",
-          "match": "\\b(?:Option|Result|Ptr|MutPtr|Pool|Handle|AddPool|Id|Map|Set|MapEntry|MapIter|SetIter|SplitOnce|Split|Lines|Chars|ref|weak|Atomic|Lock|Slot|Alloc|AllocError|Fs|Net|Proc|Vars|Clock|Random|Key|Ordered|Int)\\b"
+          "match": "\\b(?:c_char|c_int|c_uint|c_long|c_ulong|c_size|c_ssize|Option|Result|Ptr|MutPtr|RawPtr|RawMutPtr|ref|weak|Atomic|Lock|Slot|Alloc|AllocError|Fs|Net|Proc|Vars|Clock|Random|Key|Ordered|Int|SplitOnce|Split|Lines|Chars|Handle|Pool|Id|AddPool|Map|MapEntry|MapIter|Set|SetIter|Hasher)\\b"
         },
         {
           "name": "constant.other.caps.denim",

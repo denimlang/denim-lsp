@@ -587,10 +587,6 @@
     "named": false
   },
   {
-    "type": "while",
-    "named": false
-  },
-  {
     "type": "with",
     "named": false
   },

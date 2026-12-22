@@ -27,6 +27,7 @@ struct OpenDoc {
     fixes: [..]LspFix
     symbols: [..]LspSymbol
     checks: [..]LspCheck
+    bindings: [..]BindingType
     type_hints: [..]CachedTypeHint
 }
 
@@ -79,6 +80,8 @@ struct Server {
     fn upsert_doc(mut self, own uri: [..]u8, own path: [..]u8, own text: [..]u8, has_version: bool, version: int) {
         switch self.find_doc(uri) {
             case Some(idx):
+                // Follow the edit, so these still line up if the new text does not compile.
+                self.docs[idx].checks = move_checks(self.docs[idx].checks, self.docs[idx].text, text)
                 self.docs[idx].path = own path
                 self.docs[idx].text = own text
                 if has_version {
@@ -88,7 +91,7 @@ struct Server {
                 self.docs[idx].needs_check = true
                 self.docs[idx].fixes.clear()
                 self.docs[idx].symbols.clear()
-                self.docs[idx].checks.clear()
+                self.docs[idx].bindings.clear()
                 self.docs[idx].type_hints.clear()
             case None:
                 doc := OpenDoc{
@@ -101,6 +104,7 @@ struct Server {
                     fixes: [..]LspFix{},
                     symbols: [..]LspSymbol{},
                     checks: [..]LspCheck{},
+                    bindings: [..]BindingType{},
                     type_hints: [..]CachedTypeHint{},
                 }
                 self.docs.push(own doc)
@@ -215,11 +219,24 @@ struct Server {
             return
         }
         self.docs[idx].needs_check = false
+        // Whatever is left counts as stale until this check succeeds and replaces it.
+        self.docs[idx].checks = stale_checks(self.docs[idx].checks)
         switch check_document(self.denim_bin, self.docs[idx].uri, self.docs[idx].path, self.docs[idx].text) {
             case Ok(res):
                 self.docs[idx].fixes = own res.fixes
                 self.docs[idx].symbols = own res.symbols
-                self.docs[idx].checks = own res.checks
+                self.docs[idx].bindings = own res.bindings
+                // With errors the compiler reports no checks at all; keep the last ones.
+                mut has_errors := false
+                for i in 0..res.diags.len {
+                    if res.diags[i].severity == 1 {
+                        has_errors = true
+                        break
+                    }
+                }
+                if !has_errors || res.checks.len > 0 {
+                    self.docs[idx].checks = own res.checks
+                }
                 if res.pkg_symbols.len > 0 {
                     self.pkg_symbols = own res.pkg_symbols
                 }
@@ -665,16 +682,24 @@ struct Server {
             }
         }
 
-        // "claim `Show` here" comes from `denim check --json --actions` at the start of the range.
-        // Only a line that declares a type or a method can be offered one, so the others cost no query.
-        claim_col_1 := utf16_char_to_utf8_col(self.docs[idx].text, rsl, rsc)
-        wants_claims := line_declares_type_or_fn(self.docs[idx].text, rsl)
-        if !wants_claims {
+        // "claim `Show` here" and "guard with `if ...`" come from `denim check --json --actions`.
+        // Only a line that declares a type or a method, or has a check with a known guard, can be
+        // offered one, so the others cost no query.
+        mut query_char := rsc
+        mut wants_query := line_declares_type_or_fn(self.docs[idx].text, rsl)
+        if !wants_query {
+            if ci := guarded_check_near(self.docs[idx].checks, rsl, rsc) {
+                query_char = self.docs[idx].checks[ci].character
+                wants_query = true
+            }
+        }
+        query_col_1 := utf16_char_to_utf8_col(self.docs[idx].text, rsl, query_char)
+        if !wants_query {
             out.push(']')
             self.send_result(id_raw, out)
             return
         }
-        switch actions_document(self.denim_bin, self.docs[idx].path, self.docs[idx].text, rsl + 1, claim_col_1) {
+        switch actions_document(self.denim_bin, self.docs[idx].path, self.docs[idx].text, rsl + 1, query_col_1) {
             case Ok(actions):
                 for i in 0..actions.len {
                     a := actions[i]
@@ -692,9 +717,9 @@ struct Server {
                     buf_push_bytes(mut out, `,"character":`)
                     buf_push_int(mut out, edit_char)
                     buf_push_bytes(mut out, `},"end":{"line":`)
-                    buf_push_int(mut out, a.line_1 - 1)
+                    buf_push_int(mut out, a.end_line_1 - 1)
                     buf_push_bytes(mut out, `,"character":`)
-                    buf_push_int(mut out, edit_char)
+                    buf_push_int(mut out, utf8_col_to_utf16(self.docs[idx].text, a.end_line_1, a.end_col_1))
                     buf_push_bytes(mut out, `}},"newText":`)
                     json_push_str(mut out, a.new_text)
                     buf_push_bytes(mut out, `}]}}}`)
@@ -746,12 +771,20 @@ struct Server {
         mut el := 0
         mut ec := 0
 
+        // The check at the cursor, shown under the sema hover.
+        mut chk_md := [..]u8{}
+        append_hover_check_at(mut chk_md, self.docs[idx].text, self.docs[idx].checks, pos_line, pos_char)
+
         // 1. Sema/prover hover from `denim check --json --hover`.
         line_1 := pos_line + 1
         col_1 := utf16_char_to_utf8_col(self.docs[idx].text, pos_line, pos_char)
         switch hover_document(self.denim_bin, self.docs[idx].path, self.docs[idx].text, line_1, col_1) {
             case Ok(Some(info)):
-                append_sema_hover(mut md, info)
+                hovered := hovered_source(self.docs[idx].text, info)
+                // Above a check, the type of a literal index says nothing about the check.
+                if chk_md.len == 0 || !is_literal_source(hovered) {
+                    append_sema_hover(mut md, info, expression_label(hovered, info.code))
+                }
                 if info.has_range {
                     sl = if info.line_1 > 0 then info.line_1 - 1 else 0
                     el = if info.end_line_1 > 0 then info.end_line_1 - 1 else sl
@@ -769,21 +802,12 @@ struct Server {
             case Err(_):
         }
 
-        // 2. Check hover from diagnostics, appended after sema hover.
-        mut best_col := -1
-        for i in 0..self.docs[idx].checks.len {
-            c := self.docs[idx].checks[i]
-            if c.line == pos_line && c.character <= pos_char && c.character > best_col {
-                best_col = c.character
+        // 2. Check hover, after the sema hover.
+        if chk_md.len > 0 {
+            if md.len > 0 {
+                buf_push_bytes(mut md, "\n\n")
             }
-        }
-        if best_col >= 0 {
-            for i in 0..self.docs[idx].checks.len {
-                c := self.docs[idx].checks[i]
-                if c.line == pos_line && c.character == best_col {
-                    append_check_hover(mut md, c)
-                }
-            }
+            buf_push_bytes(mut md, chk_md)
         }
 
         if md.len == 0 {
@@ -2093,37 +2117,26 @@ struct Server {
                 case Some(ci):
                     label = bytes_clone(self.docs[idx].type_hints[ci].label)
                 case None:
-                    if fresh_queries >= 48 {
-                        continue
+                    if bi := binding_at(self.docs[idx].bindings, s.line_1, s.col_1) {
+                        label = binding_label(self.docs[idx].bindings[bi].ty)
+                    } else {
+                        // An older compiler sends no `bindings`: ask for this one's hover.
+                        if fresh_queries >= 48 {
+                            continue
+                        }
+                        fresh_queries += 1
+                        switch hover_document(self.denim_bin, self.docs[idx].path, self.docs[idx].text, s.line_1, s.col_1) {
+                            case Ok(Some(info)): label = extract_inlay_type_from_hover(info.code) or [..]u8{}
+                            case Ok(None):
+                            case Err(_): continue
+                        }
                     }
-                    fresh_queries += 1
-                    switch hover_document(self.denim_bin, self.docs[idx].path, self.docs[idx].text, s.line_1, s.col_1) {
-                        case Ok(Some(info)):
-                            if ty := extract_inlay_type_from_hover(info.code) {
-                                label = bytes_clone(ty)
-                                cached := CachedTypeHint{
-                                    line: s.line,
-                                    col_utf16: s.col_utf16,
-                                    label: own ty,
-                                }
-                                self.docs[idx].type_hints.push(own cached)
-                            } else {
-                                cached := CachedTypeHint{
-                                    line: s.line,
-                                    col_utf16: s.col_utf16,
-                                    label: [..]u8{},
-                                }
-                                self.docs[idx].type_hints.push(own cached)
-                            }
-                        case Ok(None):
-                            cached := CachedTypeHint{
-                                line: s.line,
-                                col_utf16: s.col_utf16,
-                                label: [..]u8{},
-                            }
-                            self.docs[idx].type_hints.push(own cached)
-                        case Err(_):
+                    cached := CachedTypeHint{
+                        line: s.line,
+                        col_utf16: s.col_utf16,
+                        label: bytes_clone(label),
                     }
+                    self.docs[idx].type_hints.push(own cached)
             }
             if label.len > 0 {
                 if emitted > 0 {
@@ -2145,26 +2158,19 @@ struct Server {
             }
         }
 
-        // 2. Subtle inline hints for unproved runtime checks (from already-cached checks).
-        mut last_chk_line := -1
+        // 2. One subtle hint per line with unproved runtime checks (from already-cached checks).
         for i in 0..self.docs[idx].checks.len {
             chk := self.docs[idx].checks[i]
             if chk.proved || chk.line < start_line || chk.line > end_line {
                 continue
             }
-            if chk.line == last_chk_line {
+            if has_unproved_before(self.docs[idx].checks, i) {
                 continue
             }
-            last_chk_line = chk.line
             line_end_char := line_utf16_len(self.docs[idx].text, chk.line + 1)
             mut lbl := [..]u8{}
-            buf_push_bytes(mut lbl, "runtime")
-            if chk.kind.len > 0 {
-                buf_push_bytes(mut lbl, ": ")
-                buf_push_bytes(mut lbl, chk.kind)
-            }
             mut tip := [..]u8{}
-            append_check_hover(mut tip, chk)
+            append_line_hint_text(mut lbl, mut tip, self.docs[idx].text, self.docs[idx].checks, i)
             if emitted > 0 {
                 out.push(',')
             }
@@ -2250,7 +2256,6 @@ struct Server {
             doc: [..]u8{},
             package: [..]u8{},
             facts: [..][..]u8{},
-            concepts: [..]HoverConcept{},
             has_range: false,
             line_1: 1,
             col_1: 1,
@@ -2346,7 +2351,7 @@ struct Server {
 
         mut md := [..]u8{}
         if has_probe_info {
-            append_sema_hover(mut md, probe_info)
+            append_sema_hover(mut md, probe_info, "")
         }
 
         if md.len == 0 && !has_loc {
@@ -2812,39 +2817,15 @@ fn ranges_overlap(
     return pos_le(s1l, s1c, e2l, e2c) && pos_le(s2l, s2c, e1l, e1c)
 }
 
-fn append_check_hover(mut md: [..]u8, chk: LspCheck) {
-    if md.len > 0 {
-        buf_push_bytes(mut md, "\n\n")
-    }
-    if chk.kind.len > 0 {
-        buf_push_bytes(mut md, chk.kind)
-        buf_push_bytes(mut md, " check: ")
-    } else {
-        buf_push_bytes(mut md, "check: ")
-    }
-    if chk.proved {
-        buf_push_bytes(mut md, "proved")
-        return
-    }
-    buf_push_bytes(mut md, "runtime")
-    has_details := chk.known.len > 0 || chk.missing.len > 0
-    if has_details {
-        md.push('\n')
-    }
-    for i in 0..chk.known.len {
-        buf_push_bytes(mut md, "\n- known: ")
-        buf_push_bytes(mut md, chk.known[i])
-    }
-    if chk.missing.len > 0 {
-        buf_push_bytes(mut md, "\n- missing: ")
-        buf_push_bytes(mut md, chk.missing)
-    }
-}
-
-fn append_sema_hover(mut md: [..]u8, info: HoverInfo) {
+// `expr`, when not empty, names the expression whose type `info.code` is.
+fn append_sema_hover(mut md: [..]u8, info: HoverInfo, expr: []u8) {
     if info.code.len > 0 {
         compact := compact_hover_code(info.code)
         buf_push_bytes(mut md, "```denim\n")
+        if expr.len > 0 {
+            buf_push_bytes(mut md, expr)
+            buf_push_bytes(mut md, ": ")
+        }
         buf_push_bytes(mut md, compact)
         buf_push_bytes(mut md, "\n```")
     }
@@ -2860,20 +2841,6 @@ fn append_sema_hover(mut md: [..]u8, info: HoverInfo) {
         }
         buf_push_bytes(mut md, "· ")
         buf_push_bytes(mut md, info.package)
-    }
-    if info.concepts.len > 0 {
-        if md.len > 0 {
-            buf_push_bytes(mut md, "\n\n")
-        }
-        buf_push_bytes(mut md, "concepts")
-        for i in 0..info.concepts.len {
-            buf_push_bytes(mut md, "\n- `")
-            buf_push_bytes(mut md, info.concepts[i].name)
-            md.push('`')
-            if info.concepts[i].claimed {
-                buf_push_bytes(mut md, " (claimed)")
-            }
-        }
     }
     if info.facts.len > 0 {
         if md.len > 0 {

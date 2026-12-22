@@ -32,6 +32,9 @@ Low-effort, high-impact fixes on top of the current architecture:
 
 - [x] **Wire `textDocument/definition` in [`vscode/extension.js`](vscode/extension.js):** Registered `vscode.languages.registerDefinitionProvider` alongside all Phase 1 providers.
 - [x] **Incremental document sync (`textDocumentSync.change = 2`):** Apply ranged edits in-place (`apply_text_edit` in `lsp/src/bytes.den`) across `contentChanges` while remaining compatible with full-document sync.
+- [x] **Readable checks:** hover shows only the innermost check under the cursor, one merged inlay hint per line, and the last checks stay on unchanged lines while the code does not compile.
+  - [ ] Move to the `denimlang/json` package once it builds with the current compiler (see [`lsp/GAPS.md`](lsp/GAPS.md)).
+  - [x] Guard quick fix, check reasons, exact check ranges and binding types from `check --json`.
 - [x] **Stale-request cancellation & diagnostic versioning:**
   - Handle `$/cancelRequest` cleanly (and wire VS Code cancellation tokens in `vscode/lsp_client.js`).
   - Include document `version` in `publishDiagnostics` and ignore stale diagnostics in `vscode/extension.js`.

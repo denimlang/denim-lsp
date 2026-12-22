@@ -1073,14 +1073,9 @@ const workspaceSymbolProvider = vscode.languages.registerWorkspaceSymbolProvider
           out.push(hint);
         } else if (h.data === "check") {
           if (!showChecks) continue;
-          const rawLabel = String(h.label);
-          const quietLabel = rawLabel.startsWith("runtime: ")
-            ? `· ${rawLabel.slice("runtime: ".length)}`
-            : rawLabel === "runtime"
-            ? "· runtime"
-            : rawLabel;
+          // The server sends the final text; older servers' `runtime: ...` labels show as they are.
           const pos = new vscode.Position(line, h.position.character);
-          const hint = new vscode.InlayHint(pos, quietLabel, vscode.InlayHintKind.Parameter);
+          const hint = new vscode.InlayHint(pos, String(h.label), vscode.InlayHintKind.Parameter);
           hint.paddingLeft = true;
           hint.paddingRight = false;
           if (h.tooltip) {

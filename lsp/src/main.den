@@ -2897,6 +2897,76 @@ fn snippet_filter_text(
     return out
 }
 
+// Where a new `use` line goes: after the last one, else below the file's header comment.
+// A comment with no blank line after it documents the first item, so it stays with that item.
+fn use_insert_line(text: []u8) -> int {
+    mut at := 0
+    mut line := 0
+    mut after_use := -1
+    mut header_end := 0
+    mut in_header := true
+    for at < text.len {
+        mut end := at
+        for end < text.len && text[end] != '\n' {
+            end += 1
+        }
+        row := text[at..end]
+        if bytes_starts_with(row, "use ") {
+            after_use = line + 1
+        }
+        if in_header && !bytes_starts_with(row, "//") {
+            in_header = false
+            if row.len == 0 || (row.len == 1 && row[0] == '\r') {
+                header_end = line + 1
+            }
+        }
+        at = end + 1
+        line += 1
+    }
+    return if after_use >= 0 then after_use else header_end
+}
+
+fn last_dot(label: []u8) -> Option[int] {
+    mut i := label.len
+    for i > 0 {
+        i -= 1
+        if label[i] == '.' {
+            return i
+        }
+    }
+    return None
+}
+
+fn push_import_edit(mut out: [..]u8, text: []u8, import_path: []u8) {
+    line := use_insert_line(text)
+    mut new_text := [..]u8{}
+    buf_push_bytes(mut new_text, "use ")
+    buf_push_bytes(mut new_text, import_path)
+    new_text.push('\n')
+    // Keep the first `use` apart from the code below it.
+    at := line_utf16_to_byte_offset(text, line, 0)
+    below := text[at..]
+    if !bytes_starts_with(below, "use ") && !bytes_starts_with(below, "\n") && (at == 0 || !line_before_is_use(text, at)) {
+        new_text.push('\n')
+    }
+    buf_push_bytes(mut out, `,"additionalTextEdits":[{"range":{"start":{"line":`)
+    buf_push_int(mut out, line)
+    buf_push_bytes(mut out, `,"character":0},"end":{"line":`)
+    buf_push_int(mut out, line)
+    buf_push_bytes(mut out, `,"character":0}},"newText":`)
+    json_push_str(mut out, new_text)
+    buf_push_bytes(mut out, `}]`)
+}
+
+// `at` is the start of a line other than the first.
+fn line_before_is_use(text: []u8, at: int) -> bool {
+    mut start := at - 1
+    for start > 0 && text[start - 1] != '\n' {
+        start -= 1
+    }
+    return bytes_starts_with(text[start..], "use ")
+}
+
 fn push_completion_item(
     mut out: [..]u8
     emitted: int
@@ -2924,6 +2994,16 @@ fn push_completion_item(
     if item.sort_text.len > 0 {
         buf_push_bytes(mut out, `,"sortText":`)
         json_push_str(mut out, item.sort_text)
+    }
+    // `mem.none` offered for a typed `none` has to match on the member name.
+    if item.snippet.len == 0 {
+        if dot := last_dot(item.label) {
+            buf_push_bytes(mut out, `,"filterText":`)
+            json_push_str(mut out, item.label[dot + 1..])
+        }
+    }
+    if item.import_path.len > 0 {
+        push_import_edit(mut out, text, item.import_path)
     }
     if item.snippet.len > 0 {
         buf_push_bytes(mut out, `,"insertTextFormat":2`)

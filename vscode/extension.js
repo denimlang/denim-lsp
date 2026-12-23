@@ -914,6 +914,12 @@ const workspaceSymbolProvider = vscode.languages.registerWorkspaceSymbolProvider
             if (entry.filterText) {
               item.filterText = entry.filterText;
             }
+            // Auto-import: the `use` line added when the item is accepted.
+            if (entry.additionalTextEdits) {
+              item.additionalTextEdits = entry.additionalTextEdits.map((e) =>
+                vscode.TextEdit.replace(toRange(e.range), e.newText)
+              );
+            }
             const isSnippet = entry.insertTextFormat === 2;
             if (entry.textEdit && entry.textEdit.range) {
               item.range = toRange(entry.textEdit.range);

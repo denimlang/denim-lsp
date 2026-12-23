@@ -1042,6 +1042,58 @@ def test_step2_features_and_stale_skip(lsp_bin: Path, tmp_dir: Path) -> None:
             proc.wait()
 
 
+def test_completion_auto_import(lsp_bin: Path, tmp_dir: Path) -> None:
+    proc = subprocess.Popen(
+        [str(lsp_bin)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0
+    )
+    assert proc.stdin is not None and proc.stdout is not None
+    try:
+        proc.stdin.write(
+            encode_frame({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {}}})
+        )
+        proc.stdin.flush()
+        assert read_frame(proc.stdout)["id"] == 1
+
+        # (file text, cursor line, label, line the `use` must be inserted at, inserted text)
+        cases = [
+            ("fn main() {\n    x := none\n}\n", 1, "mem.none", 0, "use std.mem\n\n"),
+            ("fn main() {\n    x := mem.no\n}\n", 1, "none", 0, "use std.mem\n\n"),
+            ("// Header.\n\nfn main() {\n    x := none\n}\n", 3, "mem.none", 2, "use std.mem\n\n"),
+            ("// Doc.\nfn main() {\n    x := none\n}\n", 2, "mem.none", 0, "use std.mem\n\n"),
+            ("use std.fs\n\nfn main() {\n    x := none\n}\n", 3, "mem.none", 1, "use std.mem\n"),
+            ("use std.mem\n\nfn main() {\n    x := none\n}\n", 3, "mem.none", None, None),
+        ]
+        for n, (src, line, label, use_line, use_text) in enumerate(cases):
+            uri = path_to_uri(tmp_dir / f"auto_import_{n}.den")
+            doc = {"uri": uri, "languageId": "denim", "version": 1, "text": src}
+            pos = {"line": line, "character": len(src.split("\n")[line])}
+            proc.stdin.write(
+                encode_frame({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": doc}})
+                + encode_frame(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 10 + n,
+                        "method": "textDocument/completion",
+                        "params": {"textDocument": {"uri": uri}, "position": pos},
+                    }
+                )
+            )
+            proc.stdin.flush()
+            reply = read_frame(proc.stdout)
+            while reply.get("id") != 10 + n:
+                reply = read_frame(proc.stdout)
+            item = next(i for i in reply["result"] if i["label"] == label)
+            edits = item.get("additionalTextEdits")
+            if use_line is None:
+                assert edits is None, item
+            else:
+                assert edits[0]["range"]["start"] == {"line": use_line, "character": 0}, (n, edits)
+                assert edits[0]["newText"] == use_text, (n, edits)
+    finally:
+        proc.kill()
+        proc.wait()
+
+
 def test_step3_hover_and_completion(lsp_bin: Path, tmp_dir: Path) -> None:
     proc = subprocess.Popen(
         [str(lsp_bin)],
@@ -3569,6 +3621,7 @@ def main() -> int:
 
         print("Running completion snippet tests (Option/Result textEdit, insertTextFormat, UTF-16) ...")
         test_completion_snippets(lsp_bin, tmp_dir)
+        test_completion_auto_import(lsp_bin, tmp_dir)
 
         print("Running definition tests (local, cross-file, std, null, UTF-16) ...")
         test_definition(lsp_bin, tmp_dir)

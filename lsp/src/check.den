@@ -95,6 +95,8 @@ struct LspCompItem {
     sort_text: [..]u8
     snippet: [..]u8
     replace_start: int
+    // std path to `use` when the item is accepted, empty when nothing to add
+    import_path: [..]u8
 }
 
 struct DefLocation {
@@ -1128,6 +1130,7 @@ fn complete_document(
                 }
                 snippet := if sn_idx := doc.obj_get(out.stdout, cur, "snippet") then doc.node_string_bytes(out.stdout, sn_idx) or [..]u8{} else [..]u8{}
                 replace_start := if rs_idx := doc.obj_get(out.stdout, cur, "replaceStart") then doc.node_int(out.stdout, rs_idx) or 0 else 0
+                import_path := if im_idx := doc.obj_get(out.stdout, cur, "import") then doc.node_string_bytes(out.stdout, im_idx) or [..]u8{} else [..]u8{}
                 item := LspCompItem{
                     label: own label,
                     kind: map_completion_kind(kind_bytes),
@@ -1136,6 +1139,7 @@ fn complete_document(
                     sort_text: own sort_text,
                     snippet: own snippet,
                     replace_start: replace_start,
+                    import_path: own import_path,
                 }
                 items.push(own item)
             }

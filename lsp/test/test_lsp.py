@@ -2365,7 +2365,7 @@ def test_hover_sema(lsp_bin: Path, tmp_dir: Path) -> None:
         h_fn = request_hover(2, 16, fn_s + 2)
         assert h_fn is not None, "expected hover on add_one"
         val_fn = h_fn["contents"]["value"]
-        assert val_fn.startswith("```denim\nfn add_one(x: int) -> int\n```\n\nAdds one to x."), (
+        assert val_fn.startswith("```denim\nfn add_one(x: int) -> int\n```\n\n---\n\nAdds one to x."), (
             f"bad fn+doc hover: {val_fn!r}"
         )
         assert ".den" not in val_fn, f"file path leaked into fn hover: {val_fn!r}"
@@ -2374,13 +2374,12 @@ def test_hover_sema(lsp_bin: Path, tmp_dir: Path) -> None:
             "end": {"line": 16, "character": fn_e},
         }, f"bad UTF-16 hover range: {h_fn}"
 
-        # 2. Hover on a std method (`write_all`) showing `· io` and no file path.
+        # 2. Hover on a std method (`write_all`) showing `std.io` header above signature and no file path.
         wa_s, _ = utf16_col_of(main_src, 17, "write_all")
         h_std = request_hover(3, 17, wa_s + 2)
         assert h_std is not None, "expected hover on io.Stream.write_all"
         val_std = h_std["contents"]["value"]
-        assert "```denim\n" in val_std and "write_all" in val_std, f"bad std method hover: {val_std!r}"
-        assert "\n\n· std.io" in val_std, f"missing package tag in std hover: {val_std!r}"
+        assert val_std.startswith("```denim\nstd.io\n") and "write_all" in val_std, f"bad std method hover: {val_std!r}"
         assert ".den" not in val_std, f"file path leaked into std hover: {val_std!r}"
 
         # 3. Hover on a local with prover facts (`i` inside `for i in 0..items.len`).
@@ -2389,8 +2388,8 @@ def test_hover_sema(lsp_bin: Path, tmp_dir: Path) -> None:
         assert h_local is not None, "expected hover on loop local i"
         val_local = h_local["contents"]["value"]
         assert "```denim\n" in val_local and "i:" in val_local, f"bad local hover: {val_local!r}"
-        assert "\n\nknown\n" in val_local, f"missing known facts section: {val_local!r}"
-        known_section = val_local.split("\n\nknown\n", 1)[1].split("\n\n", 1)[0]
+        assert "\n\n---\n\nknown\n" in val_local, f"missing known facts section: {val_local!r}"
+        known_section = val_local.split("\n\n---\n\nknown\n", 1)[1].split("\n\n", 1)[0]
         fact_lines = known_section.splitlines()
         assert any("i" in line and "items.len" in line for line in fact_lines), (
             f"expected prover fact for i in 0..items.len, got: {val_local!r}"
@@ -3265,7 +3264,7 @@ def test_compiler_meta_dynamic(lsp_bin: Path, tmp_dir: Path) -> None:
 class LspSession:
     """A running server, for tests that send one request at a time."""
 
-    def __init__(self, lsp_bin: Path, denim_path: Path | None = None) -> None:
+    def __init__(self, lsp_bin: Path, denim_path: Path | None = None, root_uri: str | None = None) -> None:
         self.proc = subprocess.Popen(
             [str(lsp_bin)],
             stdin=subprocess.PIPE,
@@ -3275,7 +3274,10 @@ class LspSession:
         )
         self.next_id = 100
         options = {} if denim_path is None else {"denimPath": str(denim_path)}
-        self.request("initialize", {"capabilities": {}, "initializationOptions": options})
+        init_params = {"capabilities": {}, "initializationOptions": options}
+        if root_uri is not None:
+            init_params["rootUri"] = root_uri
+        self.request("initialize", init_params)
         self.notify("initialized", {})
 
     def send_raw(self, data: bytes) -> None:
@@ -3285,7 +3287,7 @@ class LspSession:
     def notify(self, method: str, params: dict) -> None:
         self.send_raw(encode_frame({"jsonrpc": "2.0", "method": method, "params": params}))
 
-    def request(self, method: str, params, req_id=None):
+    def request_raw(self, method: str, params, req_id=None) -> dict:
         if req_id is None:
             self.next_id += 1
             req_id = self.next_id
@@ -3294,7 +3296,10 @@ class LspSession:
             reply = read_frame(self.proc.stdout)
             if reply.get("method") != "textDocument/publishDiagnostics":
                 assert reply["id"] == req_id, reply
-                return reply.get("result")
+                return reply
+
+    def request(self, method: str, params, req_id=None):
+        return self.request_raw(method, params, req_id=req_id).get("result")
 
     def open(self, uri: str, text: str) -> list:
         self.notify(
@@ -3592,6 +3597,201 @@ def test_json_edge_cases(lsp_bin: Path, tmp_dir: Path) -> None:
         lsp.close()
 
 
+def test_package_docs_definition_refs_and_rename(lsp_bin: Path, tmp_dir: Path) -> None:
+    root = tmp_dir / "pkgdocs"
+
+    # Workspace package with `<pkg>.den` Markdown header (lists + backticks).
+    helper_dir = root / "helper"
+    (helper_dir / "src").mkdir(parents=True, exist_ok=True)
+    (helper_dir / "package.toml").write_text(
+        '[package]\nname = "helper"\nversion = "0.1.0"\n',
+        encoding="utf-8",
+    )
+    helper_den = helper_dir / "src" / "helper.den"
+    helper_den.write_text(
+        "// Small helper package.\n"
+        "//\n"
+        "// - `foo()` returns `1`\n"
+        "// - `bar()` returns `2`\n"
+        "\n"
+        "pub fn foo() -> int {\n"
+        "    return 1\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (helper_dir / "src" / "extra.den").write_text(
+        "// Internal file header that must not be used as package docs.\n"
+        "\n"
+        "pub fn bar() -> int {\n"
+        "    return 2\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    # Workspace package without `<pkg>.den` -> no package doc, definition stays on `use`.
+    nodoc_dir = root / "nodoc"
+    (nodoc_dir / "src").mkdir(parents=True, exist_ok=True)
+    (nodoc_dir / "package.toml").write_text(
+        '[package]\nname = "nodoc"\nversion = "0.1.0"\n',
+        encoding="utf-8",
+    )
+    (nodoc_dir / "src" / "only.den").write_text(
+        "// File header in non-matching file.\n"
+        "\n"
+        "pub const VAL: int = 7\n",
+        encoding="utf-8",
+    )
+
+    app_dir = root / "app"
+    (app_dir / "src").mkdir(parents=True, exist_ok=True)
+    (app_dir / "package.toml").write_text(
+        '[package]\nname = "app"\nversion = "0.1.0"\n\n'
+        '[deps]\n'
+        'helper = { path = "../helper" }\n'
+        'nodoc = { path = "../nodoc" }\n',
+        encoding="utf-8",
+    )
+    main_path = app_dir / "src" / "main.den"
+    main_src = (
+        "use std.args\n"                     # line 0
+        "use helper\n"                       # line 1
+        "use nodoc\n"                        # line 2
+        "\n"                                 # line 3
+        "fn main() {\n"                      # line 4
+        "    _ := args.of([..]string{})\n"     # line 5
+        "    _ := helper.foo() + nodoc.VAL + other()\n"  # line 6
+        "}\n"                                # line 7
+    )
+    extra_path = app_dir / "src" / "extra.den"
+    extra_src = (
+        "use std.args\n"                     # line 0
+        "use helper\n"                       # line 1
+        "\n"                                 # line 2
+        "fn other() -> int {\n"              # line 3
+        "    _ := args.of([..]string{})\n"     # line 4
+        "    return helper.bar()\n"          # line 5
+        "}\n"                                # line 6
+    )
+    main_path.write_text(main_src, encoding="utf-8")
+    extra_path.write_text(extra_src, encoding="utf-8")
+    main_uri = path_to_uri(main_path)
+    extra_uri = path_to_uri(extra_path)
+
+    lsp = LspSession(lsp_bin, root_uri=path_to_uri(root))
+    try:
+        diags = lsp.open(main_uri, main_src)
+        assert diags == [], f"unexpected diagnostics: {diags}"
+
+        # 1. Hover on `std.args` renders Markdown header and covers all of `std.args`.
+        std_hover = lsp.request(
+            "textDocument/hover",
+            {"textDocument": {"uri": main_uri}, "position": {"line": 0, "character": 9}},
+        )
+        assert std_hover is not None, std_hover
+        assert std_hover["contents"]["kind"] == "markdown", std_hover
+        std_val = std_hover["contents"]["value"]
+        assert std_val.startswith("```denim\nuse std.args\n```\n\n---\n\n"), std_val
+        assert "`[]string`" in std_val and "`of(argv)`" in std_val, std_val
+        assert std_hover["range"] == {
+            "start": {"line": 0, "character": 4},
+            "end": {"line": 0, "character": 12},
+        }, std_hover
+
+        # Hover on `args` at call site also renders `std.args` Markdown docs.
+        args_call_hover = lsp.hover(main_uri, 5, 11)
+        assert args_call_hover.startswith("```denim\nuse std.args\n```\n\n---\n\n"), args_call_hover
+        assert "`[]string`" in args_call_hover, args_call_hover
+
+        # Hover on workspace package `helper` renders Markdown list + backticks from `helper.den`.
+        for line, ch in ((1, 5), (6, 12)):
+            hval = lsp.hover(main_uri, line, ch)
+            assert hval.startswith("```denim\nuse helper\n```\n\n---\n\n"), hval
+            assert "- `foo()` returns `1`" in hval and "- `bar()` returns `2`" in hval, hval
+            assert "Internal file header" not in hval, hval
+
+        # Hover on workspace package `nodoc` (no `nodoc.den`) has no doc text.
+        nodoc_hover = lsp.hover(main_uri, 2, 5)
+        assert nodoc_hover == "```denim\nuse nodoc\n```", nodoc_hover
+
+        # 2. Go-to-definition handles empty 1:1 range for `<pkg>.den` and falls back to `use` for `nodoc`.
+        zero_range = {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}}
+        args_def = lsp.request(
+            "textDocument/definition",
+            {"textDocument": {"uri": main_uri}, "position": {"line": 5, "character": 11}},
+        )
+        assert args_def is not None and args_def["range"] == zero_range, args_def
+        assert args_def["uri"].endswith("std/args/args.den"), args_def
+
+        helper_def = lsp.request(
+            "textDocument/definition",
+            {"textDocument": {"uri": main_uri}, "position": {"line": 6, "character": 12}},
+        )
+        assert helper_def == {"uri": path_to_uri(helper_den), "range": zero_range}, helper_def
+
+        nodoc_def = lsp.request(
+            "textDocument/definition",
+            {"textDocument": {"uri": main_uri}, "position": {"line": 6, "character": 27}},
+        )
+        assert nodoc_def == {
+            "uri": main_uri,
+            "range": {"start": {"line": 2, "character": 4}, "end": {"line": 2, "character": 9}},
+        }, nodoc_def
+
+        # 3. Refuse prepareRename and rename on package names (workspace packages with & without `<pkg>.den`, plus std).
+        for line, ch in ((0, 9), (1, 5), (2, 5), (5, 11), (6, 12), (6, 27)):
+            prep = lsp.request(
+                "textDocument/prepareRename",
+                {"textDocument": {"uri": main_uri}, "position": {"line": line, "character": ch}},
+            )
+            assert prep is None, f"expected prepareRename None at {line}:{ch}, got {prep}"
+            ren_reply = lsp.request_raw(
+                "textDocument/rename",
+                {
+                    "textDocument": {"uri": main_uri},
+                    "position": {"line": line, "character": ch},
+                    "newName": "renamed_pkg",
+                },
+            )
+            assert "error" in ren_reply and ren_reply["error"]["code"] == -32602, (
+                f"expected rename refusal at {line}:{ch}, got {ren_reply}"
+            )
+
+        # 4. Find-references on a package name finds all uses across files.
+        helper_refs = lsp.request(
+            "textDocument/references",
+            {
+                "textDocument": {"uri": main_uri},
+                "position": {"line": 6, "character": 12},
+                "context": {"includeDeclaration": True},
+            },
+        )
+        helper_ref_pairs = sorted((r["uri"], r["range"]["start"]["line"]) for r in helper_refs)
+        assert helper_ref_pairs == sorted([
+            (main_uri, 1),
+            (main_uri, 6),
+            (extra_uri, 1),
+            (extra_uri, 5),
+        ]), f"expected cross-file helper refs, got {helper_refs}"
+
+        args_refs = lsp.request(
+            "textDocument/references",
+            {
+                "textDocument": {"uri": main_uri},
+                "position": {"line": 5, "character": 11},
+                "context": {"includeDeclaration": True},
+            },
+        )
+        args_ref_pairs = sorted((r["uri"], r["range"]["start"]["line"]) for r in args_refs)
+        assert args_ref_pairs == sorted([
+            (main_uri, 0),
+            (main_uri, 5),
+            (extra_uri, 0),
+            (extra_uri, 4),
+        ]), f"expected cross-file std.args refs, got {args_refs}"
+    finally:
+        lsp.close()
+
+
 def main() -> int:
     prebuilt = None
     if len(sys.argv) == 3 and sys.argv[1] == "--bin":
@@ -3656,6 +3856,9 @@ def main() -> int:
         test_check_history_guard_and_bindings(lsp_bin, tmp_dir)
         test_checks_survive_errors(lsp_bin, tmp_dir)
         test_json_edge_cases(lsp_bin, tmp_dir)
+
+        print("Running package docs hover, definition, cross-file refs and refused rename tests ...")
+        test_package_docs_definition_refs_and_rename(lsp_bin, tmp_dir)
 
     print("ALL LSP PIPE TESTS PASSED")
     return 0

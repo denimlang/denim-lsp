@@ -805,7 +805,7 @@ struct Server {
         // 2. Check hover, after the sema hover.
         if chk_md.len > 0 {
             if md.len > 0 {
-                buf_push_bytes(mut md, "\n\n")
+                buf_push_bytes(mut md, "\n\n---\n\n")
             }
             buf_push_bytes(mut md, chk_md)
         }
@@ -1826,6 +1826,26 @@ struct Server {
         self.send_result(id_raw, out)
     }
 
+    fn is_package_name_ref(self, doc_text: []u8, cursor_off: int, def_loc: DefLocation) -> bool {
+        if _ := find_use_import_at_offset(doc_text, cursor_off) {
+            return true
+        }
+        // Compiler returns `<pkg>.den` at 1:1 with an empty range for package definitions.
+        if def_loc.line_1 == 1 && def_loc.col_1 == 1 && def_loc.end_line_1 == 1 && def_loc.end_col_1 == 1 {
+            return true
+        }
+        // Packages without `<pkg>.den` define the package name at the `use` line.
+        if def_text := self.read_doc_or_disk(def_loc.file) {
+            def_col_u16 := utf8_col_to_utf16(def_text, def_loc.line_1, def_loc.col_1)
+            def_line_0 := if def_loc.line_1 > 0 then def_loc.line_1 - 1 else 0
+            def_off := line_utf16_to_byte_offset(def_text, def_line_0, def_col_u16)
+            if _ := find_use_import_at_offset(def_text, def_off) {
+                return true
+            }
+        }
+        return false
+    }
+
     fn handle_prepare_rename(self, doc: JsonDoc, src: []u8, id_raw: []u8, params_idx: int) {
         td := doc.obj_get(src, params_idx, "textDocument") or {
             self.send_result(id_raw, "null")
@@ -1883,6 +1903,10 @@ struct Server {
             return
         }
         if !self.path_in_workspace(def_loc.file, self.docs[idx].path) {
+            self.send_result(id_raw, "null")
+            return
+        }
+        if self.is_package_name_ref(self.docs[idx].text, cursor_off, def_loc) {
             self.send_result(id_raw, "null")
             return
         }
@@ -1950,7 +1974,8 @@ struct Server {
             return
         }
 
-        // Refuse renaming symbols defined outside the workspace (e.g. stdlib).
+        // Refuse renaming symbols defined outside the workspace (e.g. stdlib) or package names.
+        cursor_off := line_utf16_to_byte_offset(self.docs[idx].text, pos_line, pos_char)
         line_1 := pos_line + 1
         col_1 := utf16_char_to_utf8_col(self.docs[idx].text, pos_line, pos_char)
         def_opt := definition_document(
@@ -1969,6 +1994,10 @@ struct Server {
         }
         if !self.path_in_workspace(def_loc.file, self.docs[idx].path) {
             self.send_error(id_raw, -32602, "cannot rename external/stdlib symbol")
+            return
+        }
+        if self.is_package_name_ref(self.docs[idx].text, cursor_off, def_loc) {
+            self.send_error(id_raw, -32602, "cannot rename package")
             return
         }
 
@@ -2819,32 +2848,33 @@ fn ranges_overlap(
 
 // `expr`, when not empty, names the expression whose type `info.code` is.
 fn append_sema_hover(mut md: [..]u8, info: HoverInfo, expr: []u8) {
-    if info.code.len > 0 {
-        compact := compact_hover_code(info.code)
+    if info.package.len > 0 || info.code.len > 0 {
         buf_push_bytes(mut md, "```denim\n")
-        if expr.len > 0 {
-            buf_push_bytes(mut md, expr)
-            buf_push_bytes(mut md, ": ")
+        if info.package.len > 0 {
+            buf_push_bytes(mut md, info.package)
+            if info.code.len > 0 {
+                md.push('\n')
+            }
         }
-        buf_push_bytes(mut md, compact)
+        if info.code.len > 0 {
+            compact := compact_hover_code(info.code)
+            if expr.len > 0 {
+                buf_push_bytes(mut md, expr)
+                buf_push_bytes(mut md, ": ")
+            }
+            buf_push_bytes(mut md, compact)
+        }
         buf_push_bytes(mut md, "\n```")
     }
     if info.doc.len > 0 {
         if md.len > 0 {
-            buf_push_bytes(mut md, "\n\n")
+            buf_push_bytes(mut md, "\n\n---\n\n")
         }
         buf_push_bytes(mut md, info.doc)
     }
-    if info.package.len > 0 {
-        if md.len > 0 {
-            buf_push_bytes(mut md, "\n\n")
-        }
-        buf_push_bytes(mut md, "· ")
-        buf_push_bytes(mut md, info.package)
-    }
     if info.facts.len > 0 {
         if md.len > 0 {
-            buf_push_bytes(mut md, "\n\n")
+            buf_push_bytes(mut md, "\n\n---\n\n")
         }
         buf_push_bytes(mut md, "known")
         for i in 0..info.facts.len {

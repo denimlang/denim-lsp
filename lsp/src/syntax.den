@@ -1872,8 +1872,8 @@ fn compact_hover_code(code: []u8) -> [..]u8 {
     return bytes_clone(code)
 }
 
-// Extract the primary target type expression (e.g. `args.Args`, `fs.DirEntry`, `Action`)
-// from a type string like `args.Args`, `[..]fs.DirEntry`, `Option[Action]`, or `Result[Parsed, args.Error]`.
+// Extract the primary target type expression (e.g. `cli.Parser`, `fs.DirEntry`, `Action`)
+// from a type string like `cli.Parser`, `[..]fs.DirEntry`, `Option[Action]`, or `Result[Parsed, cli.Error]`.
 fn extract_probe_type_expr(ty: []u8) -> Option[[..]u8] {
     tokens := scan_tokens(ty)
     for i in 0..tokens.len {

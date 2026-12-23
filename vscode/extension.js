@@ -1028,7 +1028,7 @@ const workspaceSymbolProvider = vscode.languages.registerWorkspaceSymbolProvider
     const dotIdx = typeOnly.lastIndexOf(".");
     const shortType = dotIdx >= 0 ? typeOnly.slice(dotIdx + 1) : typeOnly;
     // Skip redundant hints when the RHS already explicitly names the type
-    // (e.g. `Action.Help`, `Counter{...}`, `args.Args.new(...)`).
+    // (e.g. `Action.Help`, `Counter{...}`, `cli.Parser.new(...)`).
     if (
       rhs.startsWith(`${typeOnly}.`) ||
       rhs.startsWith(`${typeOnly}{`) ||

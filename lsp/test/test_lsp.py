@@ -3653,22 +3653,22 @@ def test_package_docs_definition_refs_and_rename(lsp_bin: Path, tmp_dir: Path) -
     )
     main_path = app_dir / "src" / "main.den"
     main_src = (
-        "use std.args\n"                     # line 0
+        "use std.cli\n"                     # line 0
         "use helper\n"                       # line 1
         "use nodoc\n"                        # line 2
         "\n"                                 # line 3
         "fn main() {\n"                      # line 4
-        "    _ := args.of([..]string{})\n"     # line 5
+        "    _ := cli.parser([..]string{})\n"     # line 5
         "    _ := helper.foo() + nodoc.VAL + other()\n"  # line 6
         "}\n"                                # line 7
     )
     extra_path = app_dir / "src" / "extra.den"
     extra_src = (
-        "use std.args\n"                     # line 0
+        "use std.cli\n"                     # line 0
         "use helper\n"                       # line 1
         "\n"                                 # line 2
         "fn other() -> int {\n"              # line 3
-        "    _ := args.of([..]string{})\n"     # line 4
+        "    _ := cli.parser([..]string{})\n"     # line 4
         "    return helper.bar()\n"          # line 5
         "}\n"                                # line 6
     )
@@ -3682,7 +3682,7 @@ def test_package_docs_definition_refs_and_rename(lsp_bin: Path, tmp_dir: Path) -
         diags = lsp.open(main_uri, main_src)
         assert diags == [], f"unexpected diagnostics: {diags}"
 
-        # 1. Hover on `std.args` renders Markdown header and covers all of `std.args`.
+        # 1. Hover on `std.cli` renders Markdown header and covers all of `std.cli`.
         std_hover = lsp.request(
             "textDocument/hover",
             {"textDocument": {"uri": main_uri}, "position": {"line": 0, "character": 9}},
@@ -3690,17 +3690,17 @@ def test_package_docs_definition_refs_and_rename(lsp_bin: Path, tmp_dir: Path) -
         assert std_hover is not None, std_hover
         assert std_hover["contents"]["kind"] == "markdown", std_hover
         std_val = std_hover["contents"]["value"]
-        assert std_val.startswith("```denim\nuse std.args\n```\n\n---\n\n"), std_val
-        assert "`[]string`" in std_val and "`of(argv)`" in std_val, std_val
+        assert std_val.startswith("```denim\nuse std.cli\n```\n\n---\n\n"), std_val
+        assert "`[]string`" in std_val and "`parser(argv)`" in std_val, std_val
         assert std_hover["range"] == {
             "start": {"line": 0, "character": 4},
-            "end": {"line": 0, "character": 12},
+            "end": {"line": 0, "character": 11},
         }, std_hover
 
-        # Hover on `args` at call site also renders `std.args` Markdown docs.
-        args_call_hover = lsp.hover(main_uri, 5, 11)
-        assert args_call_hover.startswith("```denim\nuse std.args\n```\n\n---\n\n"), args_call_hover
-        assert "`[]string`" in args_call_hover, args_call_hover
+        # Hover on `cli` at call site also renders `std.cli` Markdown docs.
+        cli_call_hover = lsp.hover(main_uri, 5, 11)
+        assert cli_call_hover.startswith("```denim\nuse std.cli\n```\n\n---\n\n"), cli_call_hover
+        assert "`[]string`" in cli_call_hover, cli_call_hover
 
         # Hover on workspace package `helper` renders Markdown list + backticks from `helper.den`.
         for line, ch in ((1, 5), (6, 12)):
@@ -3715,12 +3715,12 @@ def test_package_docs_definition_refs_and_rename(lsp_bin: Path, tmp_dir: Path) -
 
         # 2. Go-to-definition handles empty 1:1 range for `<pkg>.den` and falls back to `use` for `nodoc`.
         zero_range = {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}}
-        args_def = lsp.request(
+        cli_def = lsp.request(
             "textDocument/definition",
             {"textDocument": {"uri": main_uri}, "position": {"line": 5, "character": 11}},
         )
-        assert args_def is not None and args_def["range"] == zero_range, args_def
-        assert args_def["uri"].endswith("std/args/args.den"), args_def
+        assert cli_def is not None and cli_def["range"] == zero_range, cli_def
+        assert cli_def["uri"].endswith("std/cli/cli.den"), cli_def
 
         helper_def = lsp.request(
             "textDocument/definition",
@@ -3773,7 +3773,7 @@ def test_package_docs_definition_refs_and_rename(lsp_bin: Path, tmp_dir: Path) -
             (extra_uri, 5),
         ]), f"expected cross-file helper refs, got {helper_refs}"
 
-        args_refs = lsp.request(
+        cli_refs = lsp.request(
             "textDocument/references",
             {
                 "textDocument": {"uri": main_uri},
@@ -3781,13 +3781,13 @@ def test_package_docs_definition_refs_and_rename(lsp_bin: Path, tmp_dir: Path) -
                 "context": {"includeDeclaration": True},
             },
         )
-        args_ref_pairs = sorted((r["uri"], r["range"]["start"]["line"]) for r in args_refs)
-        assert args_ref_pairs == sorted([
+        cli_ref_pairs = sorted((r["uri"], r["range"]["start"]["line"]) for r in cli_refs)
+        assert cli_ref_pairs == sorted([
             (main_uri, 0),
             (main_uri, 5),
             (extra_uri, 0),
             (extra_uri, 4),
-        ]), f"expected cross-file std.args refs, got {args_refs}"
+        ]), f"expected cross-file std.cli refs, got {cli_refs}"
     finally:
         lsp.close()
 

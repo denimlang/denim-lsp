@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.11
+
+- **Release:** Synced `denim-lsp` and editor grammars with the latest Denim compiler and stdlib.
+
 ## Unreleased
 
 - **Check hover:** shows only the check under the cursor, as "Bounds check at runtime" with what it needs, without trivial facts.

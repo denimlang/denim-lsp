@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.13
+
+- First published build with syntax highlighting and a file icon for `.facts` files.
+
 ## 0.3.12
 
 - Syntax highlighting and a file icon for `.facts` files.

@@ -778,7 +778,7 @@ struct Server {
         // 1. Sema/prover hover from `denim check --json --hover`.
         line_1 := pos_line + 1
         col_1 := utf16_char_to_utf8_col(self.docs[idx].text, pos_line, pos_char)
-        switch hover_document(self.denim_bin, self.docs[idx].path, self.docs[idx].text, line_1, col_1) {
+        switch hover_or_recover(self.denim_bin, self.docs[idx].path, self.docs[idx].text, line_1, col_1) {
             case Ok(Some(info)):
                 hovered := hovered_source(self.docs[idx].text, info)
                 // Above a check, the type of a literal index says nothing about the check.

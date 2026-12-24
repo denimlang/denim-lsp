@@ -3792,6 +3792,157 @@ def test_package_docs_definition_refs_and_rename(lsp_bin: Path, tmp_dir: Path) -
         lsp.close()
 
 
+def test_hover_method_invariant(lsp_bin: Path, tmp_dir: Path) -> None:
+    real_denim = shutil.which("denim")
+    assert real_denim is not None
+    # An older compiler sends no `cond`, the source of the type's `assert`. A wrapper takes it
+    # out to stand in for one.
+    wrapper = tmp_dir / "denim_without_cond"
+    wrapper.write_text(
+        f"#!{sys.executable}\n"
+        "import json, subprocess, sys\n"
+        f"out = subprocess.run([{real_denim!r}] + sys.argv[1:], input=sys.stdin.buffer.read(), capture_output=True)\n"
+        "text = out.stdout\n"
+        "if '--json' in sys.argv and '--meta' not in sys.argv:\n"
+        "    reply = json.loads(text)\n"
+        "    for check in reply.get('checks', []):\n"
+        "        check.pop('cond', None)\n"
+        "    text = json.dumps(reply).encode()\n"
+        "sys.stdout.buffer.write(text)\n",
+        encoding="utf-8",
+    )
+    wrapper.chmod(wrapper.stat().st_mode | stat.S_IXUSR)
+    check_invariant_hover(lsp_bin, tmp_dir, {}, "✓ Keeps `i >= 0`")
+    check_invariant_hover(lsp_bin, tmp_dir, {"denimPath": str(wrapper)}, "Type invariant check proved")
+
+
+def check_invariant_hover(lsp_bin: Path, tmp_dir: Path, options: dict, said: str) -> None:
+    proc = subprocess.Popen(
+        [str(lsp_bin)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        bufsize=0,
+    )
+    assert proc.stdin is not None and proc.stdout is not None
+    try:
+        src_uri = path_to_uri(tmp_dir / "invariant_hover.den")
+        src = (
+            "struct Cursor {\n"                  # line 0
+            "    i: int\n"                       # line 1
+            "    assert(i >= 0)\n"               # line 2
+            "\n"                                 # line 3
+            "    fn reset(mut self, b: bool) {\n"  # line 4
+            "        if b {\n"                   # line 5
+            "            self.i = 0\n"           # line 6
+            "            return\n"               # line 7
+            "        }\n"                        # line 8
+            "        self.i = 1\n"               # line 9
+            "    }\n"                            # line 10
+            "}\n"                                # line 11
+            "fn main() {\n"                      # line 12
+            "    mut c := Cursor{ i: 0 }\n"      # line 13
+            "    c.reset(true)\n"                # line 14
+            "}\n"                                # line 15
+        )
+        proc.stdin.write(
+            encode_frame({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {}, "initializationOptions": options}})
+            + encode_frame(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/didOpen",
+                    "params": {"textDocument": {"uri": src_uri, "languageId": "denim", "version": 1, "text": src}},
+                }
+            )
+        )
+        proc.stdin.flush()
+        read_frame(proc.stdout)  # initialize
+        read_frame(proc.stdout)  # diagnostics
+
+        def hover(req_id: int, line: int, ch: int) -> str:
+            proc.stdin.write(
+                encode_frame(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "method": "textDocument/hover",
+                        "params": {"textDocument": {"uri": src_uri}, "position": {"line": line, "character": ch}},
+                    }
+                )
+            )
+            proc.stdin.flush()
+            reply = read_frame(proc.stdout)
+            return "" if reply["result"] is None else reply["result"]["contents"]["value"]
+
+        # Two returns, one line in the hover.
+        name = hover(2, 4, 7)
+        assert name.count(said) == 1, f"bad method name hover: {name!r}"
+        body = hover(3, 6, 17)
+        assert said not in body, f"invariant shown in method body: {body!r}"
+    finally:
+        proc.kill()
+        proc.wait()
+
+
+def test_hover_with_syntax_error(lsp_bin: Path, tmp_dir: Path) -> None:
+    proc = subprocess.Popen(
+        [str(lsp_bin)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        bufsize=0,
+    )
+    assert proc.stdin is not None and proc.stdout is not None
+    try:
+        src_uri = path_to_uri(tmp_dir / "broken_hover.den")
+        src = (
+            "use std.cli\n"                                        # line 0
+            "use std.fs\n"                                         # line 1
+            "use std.os\n"                                         # line 2
+            "fn main() {\n"                                        # line 3
+            "    mut p := cli.parser(os.args())\n"                 # line 4
+            "    switch true {\n"                                  # line 5
+            "    case true:\n"                                     # line 6
+            "        file_arg := if fs.read(p.next()) then\n"      # line 7
+            "    case false:\n"                                    # line 8
+            "    }\n"                                              # line 9
+            "}\n"                                                  # line 10
+        )
+        proc.stdin.write(
+            encode_frame({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {}}})
+            + encode_frame(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/didOpen",
+                    "params": {"textDocument": {"uri": src_uri, "languageId": "denim", "version": 1, "text": src}},
+                }
+            )
+        )
+        proc.stdin.flush()
+        read_frame(proc.stdout)  # initialize
+        read_frame(proc.stdout)  # diagnostics
+
+        for req_id, word, said in ((2, "read", "fn read(path: string)"), (3, "next", "fn Parser.next(mut self)")):
+            col = src.split("\n")[7].index(word)
+            proc.stdin.write(
+                encode_frame(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "method": "textDocument/hover",
+                        "params": {"textDocument": {"uri": src_uri}, "position": {"line": 7, "character": col + 1}},
+                    }
+                )
+            )
+            proc.stdin.flush()
+            result = read_frame(proc.stdout)["result"]
+            assert result is not None and said in result["contents"]["value"], f"bad hover on {word}: {result}"
+            assert result["range"]["start"] == {"line": 7, "character": col}, result
+    finally:
+        proc.kill()
+        proc.wait()
+
+
 def main() -> int:
     prebuilt = None
     if len(sys.argv) == 3 and sys.argv[1] == "--bin":
@@ -3818,6 +3969,8 @@ def main() -> int:
 
         print("Running Step 3 tests (hover on checks, completion and hover from outline) ...")
         test_step3_hover_and_completion(lsp_bin, tmp_dir)
+        test_hover_method_invariant(lsp_bin, tmp_dir)
+        test_hover_with_syntax_error(lsp_bin, tmp_dir)
 
         print("Running completion snippet tests (Option/Result textEdit, insertTextFormat, UTF-16) ...")
         test_completion_snippets(lsp_bin, tmp_dir)

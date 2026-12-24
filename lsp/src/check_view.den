@@ -174,6 +174,35 @@ fn check_contains(c: LspCheck, line: int, character: int) -> bool {
     return pos_le(c.line, c.character, line, character) && !pos_le(c.end_line, c.end_character, line, character)
 }
 
+fn same_check_range(a: LspCheck, b: LspCheck) -> bool {
+    return a.line == b.line && a.character == b.character && a.end_line == b.end_line && a.end_character == b.end_character
+}
+
+// Whether a check before `idx` already says "proved" for this kind and range.
+fn proved_earlier(checks: []LspCheck, idx: int) -> bool {
+    if idx < 0 || idx >= checks.len {
+        return false
+    }
+    for i in 0..idx {
+        c := checks[i]
+        if c.proved && same_check_range(c, checks[idx]) && bytes_eq(c.kind, checks[idx].kind) && bytes_eq(c.cond, checks[idx].cond) {
+            return true
+        }
+    }
+    return false
+}
+
+// A type's `assert` checked when a method returns is reported over the whole
+// method, so it is told apart by the source it starts at.
+fn is_method_invariant(text: []u8, c: LspCheck) -> bool {
+    if !bytes_eq(c.kind, "assert") {
+        return false
+    }
+    line := line_bytes(text, line_starts(text), c.line)
+    src := trim_leading_ascii_ws(line)
+    return bytes_starts_with(src, "fn ") || bytes_starts_with(src, "pub fn ")
+}
+
 // Appends the hover of the innermost check at the cursor. A check whose end is
 // unknown keeps the older rule: the nearest one to the left on the same line.
 fn append_hover_check_at(mut md: [..]u8, text: []u8, checks: []LspCheck, line: int, character: int) {
@@ -181,6 +210,10 @@ fn append_hover_check_at(mut md: [..]u8, text: []u8, checks: []LspCheck, line: i
     for i in 0..checks.len {
         c := checks[i]
         if c.end_line < 0 || !check_contains(c, line, character) {
+            continue
+        }
+        // A proved invariant says nothing about a line in the method body.
+        if c.proved && line != c.line && is_method_invariant(text, c) {
             continue
         }
         if best < 0 || best >= checks.len {
@@ -210,9 +243,10 @@ fn append_hover_check_at(mut md: [..]u8, text: []u8, checks: []LspCheck, line: i
         return
     }
     b := checks[best]
+    // A method with several returns has one invariant check per return.
     for i in 0..checks.len {
         c := checks[i]
-        if c.line == b.line && c.character == b.character && c.end_line == b.end_line && c.end_character == b.end_character {
+        if same_check_range(c, b) && !(c.proved && proved_earlier(checks, i)) {
             append_check_hover(mut md, text, c)
         }
     }
@@ -381,7 +415,22 @@ fn append_check_hover(mut md: [..]u8, text: []u8, chk: LspCheck) {
     if md.len > 0 {
         buf_push_bytes(mut md, "\n\n")
     }
-    append_check_title(mut md, chk.kind)
+    invariant := is_method_invariant(text, chk)
+    if invariant && chk.cond.len > 0 {
+        if chk.proved {
+            buf_push_bytes(mut md, "✓ Keeps `")
+            buf_push_bytes(mut md, chk.cond)
+            md.push('`')
+            return
+        }
+        buf_push_bytes(mut md, "Invariant `")
+        buf_push_bytes(mut md, chk.cond)
+        md.push('`')
+    } else if invariant {
+        buf_push_bytes(mut md, "Type invariant check")
+    } else {
+        append_check_title(mut md, chk.kind)
+    }
     if chk.proved {
         buf_push_bytes(mut md, " proved")
         return
@@ -455,7 +504,11 @@ fn append_line_hint_text(mut label: [..]u8, mut tip: [..]u8, text: []u8, checks:
         if label.len > prefix_len {
             buf_push_bytes(mut label, ", ")
         }
-        buf_push_bytes(mut label, c.kind)
+        if is_method_invariant(text, c) {
+            buf_push_bytes(mut label, "invariant")
+        } else {
+            buf_push_bytes(mut label, c.kind)
+        }
     }
     if first >= 0 && first < checks.len {
         append_stale_note(mut tip, checks[first])

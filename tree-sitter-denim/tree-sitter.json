@@ -1,4 +1,4 @@
 {
-  "grammars": [{ "name": "denim", "scope": "source.denim", "file-types": ["den"], "highlights": "queries/highlights.scm" }],
+  "grammars": [{ "name": "denim", "scope": "source.denim", "file-types": ["den", "facts"], "highlights": "queries/highlights.scm" }],
   "metadata": { "version": "0.1.0", "license": "MIT", "description": "Denim grammar for Tree-sitter" }
 }

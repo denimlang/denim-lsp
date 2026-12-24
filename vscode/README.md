@@ -4,7 +4,7 @@ Language support for the [Denim](https://github.com/denimlang/denim) programming
 
 ## Features
 
-- **Syntax highlighting** for `.den` source files
+- **Syntax highlighting** for `.den` source files and `.facts` files (C declarations), each with its own file icon
 - **Code snippets** and bracket/comment editing configuration
 - **Language server (`denim-lsp`) integration**:
   - Automatic `denim-lsp` download from [GitHub Releases](https://github.com/denimlang/denim-lsp/releases) when not installed locally

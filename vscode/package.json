@@ -56,6 +56,20 @@
           "light": "./assets/denim-light.svg",
           "dark": "./assets/denim-dark.svg"
         }
+      },
+      {
+        "id": "denim-facts",
+        "aliases": [
+          "Denim Facts"
+        ],
+        "extensions": [
+          ".facts"
+        ],
+        "configuration": "./language-configuration.json",
+        "icon": {
+          "light": "./assets/denim-facts-light.svg",
+          "dark": "./assets/denim-facts-dark.svg"
+        }
       }
     ],
     "grammars": [
@@ -74,6 +88,11 @@
           "string.quoted.double.denim",
           "string.quoted.single.denim"
         ]
+      },
+      {
+        "language": "denim-facts",
+        "scopeName": "source.denim-facts",
+        "path": "./syntaxes/denim-facts.tmLanguage.json"
       }
     ],
     "snippets": [

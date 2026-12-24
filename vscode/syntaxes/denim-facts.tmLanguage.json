@@ -1,0 +1,52 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Denim Facts",
+  "scopeName": "source.denim-facts",
+  "patterns": [
+    { "include": "source.denim#comments" },
+    { "include": "#extern-fn" },
+    { "include": "#caps" },
+    { "include": "source.denim" }
+  ],
+  "repository": {
+    "extern-fn": {
+      "name": "meta.function.extern.denim-facts",
+      "begin": "\\b(extern)\\s+(fn)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+      "end": "(?=\\{)|$",
+      "beginCaptures": {
+        "1": { "name": "storage.modifier.denim" },
+        "2": { "name": "storage.type.function.denim" },
+        "3": { "name": "entity.name.function.denim" }
+      },
+      "patterns": [
+        { "include": "source.denim#comments" },
+        { "include": "source.denim#param-list" },
+        { "include": "source.denim#types" },
+        { "include": "source.denim#keywords" },
+        { "include": "source.denim#numbers" },
+        { "include": "source.denim#operators" },
+        { "include": "source.denim#punctuation" }
+      ]
+    },
+    "caps": {
+      "name": "meta.caps.denim-facts",
+      "begin": "\\b(caps)\\s*(\\[)",
+      "end": "(\\])|$",
+      "beginCaptures": {
+        "1": { "name": "keyword.other.caps.denim-facts" },
+        "2": { "name": "punctuation.section.brackets.begin.denim-facts" }
+      },
+      "endCaptures": {
+        "1": { "name": "punctuation.section.brackets.end.denim-facts" }
+      },
+      "patterns": [
+        { "include": "source.denim#comments" },
+        {
+          "name": "constant.language.capability.denim-facts",
+          "match": "\\b(?:fs|net|proc|vars|random)\\b"
+        },
+        { "include": "source.denim#punctuation" }
+      ]
+    }
+  }
+}

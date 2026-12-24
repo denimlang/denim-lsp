@@ -3437,8 +3437,8 @@ fn next(xs: []int, m: int) -> int {
 fn show(list: [3]int, from: [1]int) {
     mut a := A{x: 0}
     unsafe {
-        p := RawMutPtr(a).slice(1)
         a.x = from[0]
+        p := RawMutPtr(a).slice(1)
         print(list[a.x])
         print(p[0].x)
     }

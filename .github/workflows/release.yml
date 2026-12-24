@@ -124,6 +124,9 @@ jobs:
     name: Publish Release & Open VSX
     needs: build
     runs-on: ubuntu-latest
+    env:
+      # `secrets` cannot be read in a step's `if`.
+      HAS_OVSX_PAT: ${{ secrets.OVSX_PAT != '' }}
     steps:
       - name: Checkout denim-lsp
         uses: actions/checkout@v4
@@ -188,7 +191,7 @@ jobs:
           fi
 
       - name: Publish VSIX to Open VSX
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.OVSX_PAT != ''
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && env.HAS_OVSX_PAT == 'true'
         shell: bash
         env:
           OVSX_PAT: ${{ secrets.OVSX_PAT }}

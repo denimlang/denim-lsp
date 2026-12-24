@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.12
+
+- Syntax highlighting and a file icon for `.facts` files.
+
 ## 0.3.11
 
 - **Release:** Synced `denim-lsp` and editor grammars with the latest Denim compiler and stdlib.

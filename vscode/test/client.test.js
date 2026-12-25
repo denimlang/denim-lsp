@@ -420,6 +420,29 @@ async function testAutoRestartAndStderrLogging() {
     await new Promise((r) => setTimeout(r, 50));
     assert.strictEqual(exits.length, exitsBeforeStop);
     assert.strictEqual(restartCount, 4);
+
+    // Cancelled request settles immediately with code -32800 instead of hanging.
+    await client.start();
+    let cancelCb = null;
+    const token = {
+      isCancellationRequested: false,
+      onCancellationRequested(cb) {
+        cancelCb = cb;
+        return { dispose() {} };
+      },
+    };
+    const pendingReq = client.request("test/neverReply", {}, 10000, token);
+    assert(typeof cancelCb === "function", "expected cancellation listener");
+    cancelCb();
+    let cancelledErr = null;
+    try {
+      await pendingReq;
+    } catch (err) {
+      cancelledErr = err;
+    }
+    assert(cancelledErr && cancelledErr.cancelled && cancelledErr.code === -32800, `expected cancelled error, got: ${cancelledErr}`);
+    assert.strictEqual(client.pending.size, 0, "cancelled request must be removed from pending map");
+    await client.stop();
   } finally {
     await client.stop();
     fs.rmSync(tmpDir, { recursive: true, force: true });

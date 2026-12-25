@@ -225,6 +225,12 @@ class LspClient {
     if (!this.proc || !this.proc.stdin || this.proc.stdin.destroyed) {
       return Promise.reject(new Error("denim-lsp is not running"));
     }
+    if (cancellationToken && cancellationToken.isCancellationRequested) {
+      const err = new Error(`denim-lsp request cancelled: ${method}`);
+      err.code = -32800;
+      err.cancelled = true;
+      return Promise.reject(err);
+    }
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
       let cancelSub = null;
@@ -257,6 +263,14 @@ class LspClient {
       if (cancellationToken && typeof cancellationToken.onCancellationRequested === "function") {
         cancelSub = cancellationToken.onCancellationRequested(() => {
           this.notify("$/cancelRequest", { id });
+          if (this.pending.has(id)) {
+            this.pending.delete(id);
+            cleanup();
+            const err = new Error(`denim-lsp request cancelled: ${method}`);
+            err.code = -32800;
+            err.cancelled = true;
+            reject(err);
+          }
         });
       }
       try {

@@ -122,6 +122,11 @@ def expected_lsp_diags(path: Path, source: str) -> list:
         sc = utf8_col_to_utf16(source, d["line"], d["col"])
         el = max(0, d["end_line"] - 1)
         ec = utf8_col_to_utf16(source, d["end_line"], d["end_col"])
+        if el > sl:
+            el = sl
+            lines = source.splitlines()
+            raw_line = lines[sl] if sl < len(lines) else ""
+            ec = len(raw_line.encode("utf-16-le")) // 2
         if el < sl or (el == sl and ec < sc):
             el, ec = sl, sc
 
@@ -241,7 +246,7 @@ def test_full_lifecycle_and_diagnostics(lsp_bin: Path, tmp_dir: Path) -> None:
         assert caps["textDocumentSync"] == {
             "openClose": True,
             "change": 2,
-            "save": {"includeText": False},
+            "save": {"includeText": True},
         }, f"bad caps: {caps}"
         assert caps["documentFormattingProvider"] is True, f"missing formatting cap: {caps}"
         assert caps["documentSymbolProvider"] is True, f"missing documentSymbol cap: {caps}"
@@ -3943,6 +3948,99 @@ def test_hover_with_syntax_error(lsp_bin: Path, tmp_dir: Path) -> None:
         proc.wait()
 
 
+def test_save_resync_cancel_and_multiline_clamp(lsp_bin: Path, tmp_dir: Path) -> None:
+    proc = subprocess.Popen(
+        [str(lsp_bin)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    assert proc.stdin and proc.stdout and proc.stderr
+    try:
+        proc.stdin.write(encode_frame({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"processId": None, "rootUri": None, "capabilities": {}},
+        }))
+        proc.stdin.flush()
+        _ = read_frame(proc.stdout)
+        proc.stdin.write(encode_frame({"jsonrpc": "2.0", "method": "initialized", "params": {}}))
+        proc.stdin.flush()
+
+        # 1. Multi-line syntax error must be clamped to start_line.
+        doc_path = tmp_dir / "save_cancel.den"
+        doc_uri = doc_path.as_uri()
+        bad_src = "fn main() {\n    a := 1\n    b := a +\n    c := 2\n    _ := c\n}\n"
+        proc.stdin.write(encode_frame({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": {
+                    "uri": doc_uri,
+                    "languageId": "denim",
+                    "version": 1,
+                    "text": bad_src,
+                }
+            },
+        }))
+        proc.stdin.flush()
+        d1 = read_frame(proc.stdout)
+        assert d1["method"] == "textDocument/publishDiagnostics"
+        assert len(d1["params"]["diagnostics"]) >= 1
+        for diag in d1["params"]["diagnostics"]:
+            r = diag["range"]
+            assert r["start"]["line"] == r["end"]["line"], f"expected single-line clamped range: {r}"
+
+        # 2. didSave with `text` resyncs buffer and clears diagnostics.
+        good_src = "fn main() {\n    a := 1\n    b := a + 2\n    _ := b\n}\n"
+        proc.stdin.write(encode_frame({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didSave",
+            "params": {
+                "textDocument": {"uri": doc_uri},
+                "text": good_src,
+            },
+        }))
+        proc.stdin.flush()
+        d2 = read_frame(proc.stdout)
+        assert d2["method"] == "textDocument/publishDiagnostics"
+        assert d2["params"]["diagnostics"] == [], f"expected didSave text to clear errors: {d2}"
+
+        # 3. Queued $/cancelRequest cancels an earlier request in the same batch with -32800.
+        proc.stdin.write(
+            encode_frame({
+                "jsonrpc": "2.0",
+                "id": 900,
+                "method": "textDocument/hover",
+                "params": {
+                    "textDocument": {"uri": doc_uri},
+                    "position": {"line": 2, "character": 4},
+                },
+            })
+            + encode_frame({
+                "jsonrpc": "2.0",
+                "method": "$/cancelRequest",
+                "params": {"id": 900},
+            })
+        )
+        proc.stdin.flush()
+        cancel_reply = read_frame(proc.stdout)
+        assert cancel_reply["id"] == 900
+        assert cancel_reply["error"]["code"] == -32800, f"expected RequestCancelled: {cancel_reply}"
+
+        proc.stdin.write(encode_frame({"jsonrpc": "2.0", "id": 999, "method": "shutdown"}))
+        proc.stdin.flush()
+        _ = read_frame(proc.stdout)
+        proc.stdin.write(encode_frame({"jsonrpc": "2.0", "method": "exit"}))
+        proc.stdin.flush()
+        assert proc.wait(timeout=5) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
 def main() -> int:
     prebuilt = None
     if len(sys.argv) == 3 and sys.argv[1] == "--bin":
@@ -4012,6 +4110,9 @@ def main() -> int:
 
         print("Running package docs hover, definition, cross-file refs and refused rename tests ...")
         test_package_docs_definition_refs_and_rename(lsp_bin, tmp_dir)
+
+        print("Running didSave resync, $/cancelRequest, and multi-line diagnostic clamp tests ...")
+        test_save_resync_cancel_and_multiline_clamp(lsp_bin, tmp_dir)
 
     print("ALL LSP PIPE TESTS PASSED")
     return 0

@@ -128,6 +128,8 @@ struct CheckResult {
     pkg_symbols: [..]PkgSymbol
     checks: [..]LspCheck
     bindings: [..]BindingType
+    has_bindings_field: bool
+    has_errors: bool
 }
 
 enum CheckError {
@@ -931,6 +933,12 @@ fn check_document(
                 mut end_line := if end_line_1 > 0 then end_line_1 - 1 else start_line
                 mut end_char := utf8_col_to_utf16(text_bytes, end_line_1, end_col_1)
 
+                // Keep multi-line diagnostic spans on the starting line so a small
+                // syntax error does not paint an entire block red.
+                if end_line > start_line {
+                    end_line = start_line
+                    end_char = line_utf16_len(text_bytes, line_1)
+                }
                 if end_line < start_line {
                     end_line = start_line
                     end_char = start_char
@@ -1028,6 +1036,16 @@ fn check_document(
     symbols := collect_outline_symbols(doc, out.stdout, top_file, path_bytes, text_bytes)
     pkg_symbols := collect_pkg_symbols(doc, out.stdout, top_file, path_bytes)
     checks := collect_checks(doc, out.stdout, top_file, path_bytes, text_bytes)
+    has_bindings_field := doc.obj_get(out.stdout, 0, "bindings") != None
+    mut has_errors := other_err_count > 0
+    if !has_errors {
+        for i in 0..out_diags.len {
+            if out_diags[i].severity == 1 {
+                has_errors = true
+                break
+            }
+        }
+    }
     return CheckResult{
         diags: own out_diags,
         fixes: own out_fixes,
@@ -1035,6 +1053,8 @@ fn check_document(
         pkg_symbols: own pkg_symbols,
         checks: own checks,
         bindings: collect_bindings(doc, out.stdout),
+        has_bindings_field: has_bindings_field,
+        has_errors: has_errors,
     }
 }
 
@@ -1338,11 +1358,12 @@ fn hover_or_recover(
     text: []u8
     line_1: int
     col_1: int
+    has_errors: bool
 ) -> Result[Option[HoverInfo], CheckError] {
     first := hover_document(denim_bin, path, text, line_1, col_1) or e {
         return Err(own e)
     }
-    if first != None {
+    if first != None || !has_errors {
         return first
     }
     starts := line_starts(text)

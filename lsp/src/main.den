@@ -24,6 +24,8 @@ struct OpenDoc {
     version: int
     has_version: bool
     needs_check: bool
+    has_bindings_field: bool
+    has_errors: bool
     fixes: [..]LspFix
     symbols: [..]LspSymbol
     checks: [..]LspCheck
@@ -101,6 +103,8 @@ struct Server {
                     version: version,
                     has_version: has_version,
                     needs_check: true,
+                    has_bindings_field: false,
+                    has_errors: false,
                     fixes: [..]LspFix{},
                     symbols: [..]LspSymbol{},
                     checks: [..]LspCheck{},
@@ -226,15 +230,10 @@ struct Server {
                 self.docs[idx].fixes = own res.fixes
                 self.docs[idx].symbols = own res.symbols
                 self.docs[idx].bindings = own res.bindings
+                self.docs[idx].has_bindings_field = res.has_bindings_field
+                self.docs[idx].has_errors = res.has_errors
                 // With errors the compiler reports no checks at all; keep the last ones.
-                mut has_errors := false
-                for i in 0..res.diags.len {
-                    if res.diags[i].severity == 1 {
-                        has_errors = true
-                        break
-                    }
-                }
-                if !has_errors || res.checks.len > 0 {
+                if !res.has_errors || res.checks.len > 0 {
                     self.docs[idx].checks = own res.checks
                 }
                 if res.pkg_symbols.len > 0 {
@@ -242,9 +241,11 @@ struct Server {
                 }
                 self.publish_diagnostics(self.docs[idx].uri, self.docs[idx].has_version, self.docs[idx].version, res.diags)
             case Err(.BytesToString):
+                self.docs[idx].has_errors = true
                 eprint("denim-lsp: invalid UTF-8; skipping check")
                 self.publish_line1_error(idx, "denim-lsp: invalid UTF-8 in document or path")
             case Err(.Proc(perr)):
+                self.docs[idx].has_errors = true
                 mut msg := [..]u8{}
                 buf_push_bytes(mut msg, `could not start "`)
                 buf_push_bytes(mut msg, self.denim_bin)
@@ -257,6 +258,7 @@ struct Server {
                 _ := io.stderr().write(log)
                 self.publish_line1_error(idx, msg)
             case Err(.EmptyStdout(exit, stderr)):
+                self.docs[idx].has_errors = true
                 exit_desc := proc_exit_desc(exit)
                 preview := first_nonempty_lines(stderr, 4)
                 mut log := [..]u8{}
@@ -280,6 +282,7 @@ struct Server {
                     self.publish_line1_error(idx, fallback)
                 }
             case Err(.BadJson(jerr, line, col, pos, stderr)):
+                self.docs[idx].has_errors = true
                 mut detail := [..]u8{}
                 buf_push_bytes(mut detail, "bad JSON from denim check at line ")
                 buf_push_int(mut detail, line)
@@ -306,6 +309,7 @@ struct Server {
                     self.publish_line1_error(idx, detail)
                 }
             case Err(.BadShape(reason, stderr)):
+                self.docs[idx].has_errors = true
                 mut detail := [..]u8{}
                 buf_push_bytes(mut detail, "bad JSON from denim check: ")
                 buf_push_bytes(mut detail, reason)
@@ -444,7 +448,34 @@ struct Server {
         }
     }
 
-    fn handle_did_save(mut self) {
+    fn handle_did_save(mut self, doc: JsonDoc, src: []u8, params_idx: int) {
+        if td := doc.obj_get(src, params_idx, "textDocument") {
+            if uri_idx := doc.obj_get(src, td, "uri") {
+                if uri := doc.node_string_bytes(src, uri_idx) {
+                    if text_idx := doc.obj_get(src, params_idx, "text") {
+                        if text := doc.node_string_bytes(src, text_idx) {
+                            switch self.find_doc(uri) {
+                                case Some(idx):
+                                    path := bytes_clone(self.docs[idx].path)
+                                    has_ver := self.docs[idx].has_version
+                                    ver := self.docs[idx].version
+                                    self.upsert_doc(own uri, own path, own text, has_ver, ver)
+                                case None:
+                                    if path := uri_to_path(uri) {
+                                        self.upsert_doc(own uri, own path, own text, false, 0)
+                                    }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for i in 0..self.docs.len {
+            self.docs[i].needs_check = true
+        }
+    }
+
+    fn handle_watched_files(mut self) {
         for i in 0..self.docs.len {
             self.docs[i].needs_check = true
         }
@@ -778,7 +809,7 @@ struct Server {
         // 1. Sema/prover hover from `denim check --json --hover`.
         line_1 := pos_line + 1
         col_1 := utf16_char_to_utf8_col(self.docs[idx].text, pos_line, pos_char)
-        switch hover_or_recover(self.denim_bin, self.docs[idx].path, self.docs[idx].text, line_1, col_1) {
+        switch hover_or_recover(self.denim_bin, self.docs[idx].path, self.docs[idx].text, line_1, col_1, self.docs[idx].has_errors) {
             case Ok(Some(info)):
                 hovered := hovered_source(self.docs[idx].text, info)
                 // Above a check, the type of a literal index says nothing about the check.
@@ -2148,7 +2179,7 @@ struct Server {
                 case None:
                     if bi := binding_at(self.docs[idx].bindings, s.line_1, s.col_1) {
                         label = binding_label(self.docs[idx].bindings[bi].ty)
-                    } else {
+                    } else if !self.docs[idx].has_bindings_field && !self.docs[idx].has_errors {
                         // An older compiler sends no `bindings`: ask for this one's hover.
                         if fresh_queries >= 48 {
                             continue
@@ -2539,7 +2570,7 @@ struct Server {
                 if id_i := id_opt {
                     self.send_result(
                         doc.node_json_token(src, id_i),
-                        `{"capabilities":{"textDocumentSync":{"openClose":true,"change":2,"save":{"includeText":false}},"documentFormattingProvider":true,"documentSymbolProvider":true,"codeActionProvider":{"codeActionKinds":["quickfix"]},"hoverProvider":true,"definitionProvider":true,"typeDefinitionProvider":true,"implementationProvider":true,"referencesProvider":true,"renameProvider":{"prepareProvider":true},"documentHighlightProvider":true,"foldingRangeProvider":true,"selectionRangeProvider":true,"signatureHelpProvider":{"triggerCharacters":["(",","]},"workspaceSymbolProvider":true,"inlayHintProvider":{"resolveProvider":true},"codeLensProvider":{"resolveProvider":false},"semanticTokensProvider":{"legend":{"tokenTypes":["namespace","type","struct","enum","interface","enumMember","function","method","property","parameter","variable"],"tokenModifiers":["declaration","readonly","modification","defaultLibrary","static"]},"full":true},"completionProvider":{"triggerCharacters":["."]}},"serverInfo":{"name":"denim-lsp","version":"0.3.8"}}`,
+                        `{"capabilities":{"textDocumentSync":{"openClose":true,"change":2,"save":{"includeText":true}},"documentFormattingProvider":true,"documentSymbolProvider":true,"codeActionProvider":{"codeActionKinds":["quickfix"]},"hoverProvider":true,"definitionProvider":true,"typeDefinitionProvider":true,"implementationProvider":true,"referencesProvider":true,"renameProvider":{"prepareProvider":true},"documentHighlightProvider":true,"foldingRangeProvider":true,"selectionRangeProvider":true,"signatureHelpProvider":{"triggerCharacters":["(",","]},"workspaceSymbolProvider":true,"inlayHintProvider":{"resolveProvider":true},"codeLensProvider":{"resolveProvider":false},"semanticTokensProvider":{"legend":{"tokenTypes":["namespace","type","struct","enum","interface","enumMember","function","method","property","parameter","variable"],"tokenModifiers":["declaration","readonly","modification","defaultLibrary","static"]},"full":true},"completionProvider":{"triggerCharacters":["."]}},"serverInfo":{"name":"denim-lsp","version":"0.3.8"}}`,
                     )
                 }
                 return .Continue
@@ -2590,8 +2621,16 @@ struct Server {
             return .Continue
         }
 
-        if doc.node_string_eq(src, method_idx, "textDocument/didSave") || doc.node_string_eq(src, method_idx, "workspace/didChangeWatchedFiles") {
-            self.handle_did_save()
+        if doc.node_string_eq(src, method_idx, "textDocument/didSave") {
+            switch doc.obj_get(src, 0, "params") {
+                case Some(p_idx): self.handle_did_save(doc, src, p_idx)
+                case None: self.handle_watched_files()
+            }
+            return .Continue
+        }
+
+        if doc.node_string_eq(src, method_idx, "workspace/didChangeWatchedFiles") {
+            self.handle_watched_files()
             return .Continue
         }
 
@@ -3100,6 +3139,38 @@ fn code_action_wants_quickfix(doc: JsonDoc, src: []u8, params_idx: int) -> bool 
     return false
 }
 
+fn extract_cancel_id(src: []u8) -> Option[[..]u8] {
+    doc := json_parse(src) or _ { return None }
+    if doc.nodes.len == 0 || doc.nodes[0].kind != .Object {
+        return None
+    }
+    method_idx := doc.obj_get(src, 0, "method") or { return None }
+    if !doc.node_string_eq(src, method_idx, "$/cancelRequest") {
+        return None
+    }
+    p_idx := doc.obj_get(src, 0, "params") or { return None }
+    id_idx := doc.obj_get(src, p_idx, "id") or { return None }
+    return bytes_clone(doc.node_json_token(src, id_idx))
+}
+
+fn extract_request_id(src: []u8) -> Option[[..]u8] {
+    doc := json_parse(src) or _ { return None }
+    if doc.nodes.len == 0 || doc.nodes[0].kind != .Object {
+        return None
+    }
+    id_idx := doc.obj_get(src, 0, "id") or { return None }
+    return bytes_clone(doc.node_json_token(src, id_idx))
+}
+
+fn id_in_list(ids: [..][..]u8, needle: []u8) -> bool {
+    for i in 0..ids.len {
+        if bytes_eq(ids[i], needle) {
+            return true
+        }
+    }
+    return false
+}
+
 fn main() -> int {
     mut reader := FrameReader.new(own io.stdin())
     mut server := Server.new(own io.stdout())
@@ -3108,19 +3179,17 @@ fn main() -> int {
         msg_opt := reader.read_message() or _ {
             return if server.shutdown_requested then 0 else 1
         }
+        mut batch := [..][..]u8{}
         switch msg_opt {
             case None:
                 return if server.shutdown_requested then 0 else 1
             case Some(body):
-                switch server.dispatch(body) {
-                    case .Continue:
-                    case .Exit(code):
-                        return code
-                }
+                batch.push(bytes_clone(body))
         }
 
         // Drain any additional complete messages already buffered in FrameReader
-        // so stale didChange checks for the same URI are skipped.
+        // so stale didChange checks are skipped and queued $/cancelRequest
+        // notifications cancel earlier requests in the same batch.
         for {
             next_opt := reader.try_read_buffered_message() or _ {
                 return if server.shutdown_requested then 0 else 1
@@ -3129,11 +3198,30 @@ fn main() -> int {
                 case None:
                     break
                 case Some(next_body):
-                    switch server.dispatch(next_body) {
-                        case .Continue:
-                        case .Exit(code):
-                            return code
+                    batch.push(bytes_clone(next_body))
+            }
+        }
+
+        mut cancelled := [..][..]u8{}
+        for i in 0..batch.len {
+            if cid := extract_cancel_id(batch[i]) {
+                cancelled.push(own cid)
+            }
+        }
+
+        for i in 0..batch.len {
+            if cancelled.len > 0 {
+                if req_id := extract_request_id(batch[i]) {
+                    if id_in_list(cancelled, req_id) {
+                        server.send_error(req_id, -32800, "request cancelled")
+                        continue
                     }
+                }
+            }
+            switch server.dispatch(batch[i]) {
+                case .Continue:
+                case .Exit(code):
+                    return code
             }
         }
 

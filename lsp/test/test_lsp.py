@@ -250,7 +250,9 @@ def test_full_lifecycle_and_diagnostics(lsp_bin: Path, tmp_dir: Path) -> None:
         }, f"bad caps: {caps}"
         assert caps["documentFormattingProvider"] is True, f"missing formatting cap: {caps}"
         assert caps["documentSymbolProvider"] is True, f"missing documentSymbol cap: {caps}"
-        assert caps["codeActionProvider"] == {"codeActionKinds": ["quickfix"]}, f"bad codeAction cap: {caps}"
+        assert caps["codeActionProvider"] == {
+            "codeActionKinds": ["quickfix", "refactor.rewrite", "refactor.extract", "source.organizeImports"]
+        }, f"bad codeAction cap: {caps}"
         assert caps["hoverProvider"] is True, f"missing hover cap: {caps}"
         assert caps["definitionProvider"] is True, f"missing definition cap: {caps}"
         assert caps["typeDefinitionProvider"] is True, f"missing typeDefinition cap: {caps}"
@@ -262,7 +264,7 @@ def test_full_lifecycle_and_diagnostics(lsp_bin: Path, tmp_dir: Path) -> None:
         assert caps["selectionRangeProvider"] is True, f"missing selectionRange cap: {caps}"
         assert caps["signatureHelpProvider"] == {"triggerCharacters": ["(", ","]}, f"bad signatureHelp cap: {caps}"
         assert caps["workspaceSymbolProvider"] is True, f"missing workspaceSymbol cap: {caps}"
-        assert caps["completionProvider"] == {"triggerCharacters": ["."]}, f"bad completion cap: {caps}"
+        assert caps["completionProvider"] == {"triggerCharacters": ["."], "resolveProvider": True}, f"bad completion cap: {caps}"
 
         # 3. Initialized notification + unknown notification + methodless response message
         #    (all 3 must produce NO reply) + unknown request with string id (must produce -32601).
@@ -4041,6 +4043,1073 @@ def test_save_resync_cancel_and_multiline_clamp(lsp_bin: Path, tmp_dir: Path) ->
             proc.wait(timeout=5)
 
 
+def test_declaration(lsp_bin: Path, tmp_dir: Path) -> None:
+    """textDocument/declaration resolves concept method declarations, call sites, and falls back to definitions."""
+    pkg_dir = tmp_dir / "decl_pkg"
+    (pkg_dir / "src").mkdir(parents=True, exist_ok=True)
+    (pkg_dir / "package.toml").write_text(
+        '[package]\nname = "declpkg"\nversion = "0.1.0"\n',
+        encoding="utf-8",
+    )
+    main_path = pkg_dir / "src" / "main.den"
+    main_src = (
+        "pub concept Show {\n"                         # line 0
+        "    fn show(self) -> int\n"                   # line 1
+        "}\n"                                          # line 2
+        "\n"                                           # line 3
+        "pub concept Other {\n"                        # line 4
+        "    fn show(self) -> int\n"                   # line 5
+        "}\n"                                          # line 6
+        "\n"                                           # line 7
+        "pub struct Has: Show {\n"                     # line 8
+        "    a: int\n"                                 # line 9
+        "    pub fn show(self) -> int {\n"             # line 10
+        "        return self.a\n"                      # line 11
+        "    }\n"                                      # line 12
+        "}\n"                                          # line 13
+        "\n"                                           # line 14
+        "pub struct Plain {\n"                         # line 15
+        "    a: int\n"                                 # line 16
+        "    pub fn show(self) -> int {\n"             # line 17
+        "        return self.a\n"                      # line 18
+        "    }\n"                                      # line 19
+        "}\n"                                          # line 20
+        "\n"                                           # line 21
+        "fn helper() -> int {\n"                       # line 22
+        "    return 42\n"                              # line 23
+        "}\n"                                          # line 24
+        "\n"                                           # line 25
+        "pub fn main() {\n"                            # line 26
+        "    h := Has{a: 1}\n"                         # line 27
+        "    _ := h.show()\n"                          # line 28
+        "    _ := helper()\n"                          # line 29
+        "}\n"                                          # line 30
+    )
+    main_path.write_text(main_src, encoding="utf-8")
+    main_uri = path_to_uri(main_path)
+
+    proc = subprocess.Popen(
+        [str(lsp_bin)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        bufsize=0,
+    )
+    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+    try:
+        proc.stdin.write(
+            encode_frame(
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {}}}
+            )
+            + encode_frame({"jsonrpc": "2.0", "method": "initialized", "params": {}})
+        )
+        proc.stdin.flush()
+        init_reply = read_frame(proc.stdout)
+        assert init_reply["id"] == 1
+        assert init_reply["result"]["capabilities"]["declarationProvider"] is True, init_reply
+
+        proc.stdin.write(
+            encode_frame({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": main_uri,
+                        "languageId": "denim",
+                        "version": 1,
+                        "text": main_src,
+                    }
+                },
+            })
+        )
+        proc.stdin.flush()
+        diag = read_frame(proc.stdout)
+        assert diag["method"] == "textDocument/publishDiagnostics"
+
+        def req_decl(req_id: int, line: int, ch: int):
+            proc.stdin.write(
+                encode_frame({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "textDocument/declaration",
+                    "params": {
+                        "textDocument": {"uri": main_uri},
+                        "position": {"line": line, "character": ch},
+                    },
+                })
+            )
+            proc.stdin.flush()
+            reply = read_frame(proc.stdout)
+            assert reply["id"] == req_id, f"unexpected declaration reply: {reply}"
+            return reply["result"]
+
+        # 1. Method impl on `Has: Show` (line 10, `show` at col 11) -> claimed concept `Show.show` (line 1, col 7..11).
+        claimed_decl = req_decl(10, 10, 12)
+        assert isinstance(claimed_decl, dict), f"expected single Location for claimed concept: {claimed_decl}"
+        assert claimed_decl["uri"] == main_uri
+        assert claimed_decl["range"] == {
+            "start": {"line": 1, "character": 7},
+            "end": {"line": 1, "character": 11},
+        }, f"bad claimed concept declaration: {claimed_decl}"
+
+        # 2. Method impl on `Plain` (no explicit claim, line 17) -> both `Show.show` (line 1) and `Other.show` (line 5).
+        unclaimed_decl = req_decl(11, 17, 12)
+        assert isinstance(unclaimed_decl, list) and len(unclaimed_decl) == 2, f"expected 2 concept locations: {unclaimed_decl}"
+        lines = sorted(loc["range"]["start"]["line"] for loc in unclaimed_decl)
+        assert lines == [1, 5], f"expected lines [1, 5]: {unclaimed_decl}"
+
+        # 3. Call site `h.show()` (line 28, `show` at col 12) -> jumps through Has.show to `Show.show` (line 1).
+        call_decl = req_decl(12, 28, 13)
+        assert isinstance(call_decl, dict), f"expected Location for h.show() declaration: {call_decl}"
+        assert call_decl["range"]["start"]["line"] == 1, f"expected Show.show line 1: {call_decl}"
+
+        # 4. Regular function call `helper()` (line 29) -> falls back to `fn helper()` (line 22).
+        helper_decl = req_decl(13, 29, 12)
+        assert isinstance(helper_decl, dict), f"expected Location for helper() fallback: {helper_decl}"
+        assert helper_decl["range"]["start"]["line"] == 22, f"expected helper line 22: {helper_decl}"
+
+        proc.stdin.write(encode_frame({"jsonrpc": "2.0", "id": 99, "method": "shutdown"}))
+        proc.stdin.flush()
+        _ = read_frame(proc.stdout)
+        proc.stdin.write(encode_frame({"jsonrpc": "2.0", "method": "exit"}))
+        proc.stdin.flush()
+        assert proc.wait(timeout=5) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+def test_document_links(lsp_bin: Path, tmp_dir: Path) -> None:
+    """textDocument/documentLink returns clickable links for use imports and comment URLs."""
+    pkg_dir = tmp_dir / "link_pkg"
+    dep_dir = tmp_dir / "link_dep"
+    (pkg_dir / "src").mkdir(parents=True, exist_ok=True)
+    (dep_dir / "src").mkdir(parents=True, exist_ok=True)
+    (dep_dir / "package.toml").write_text(
+        '[package]\nname = "mylib"\nversion = "0.1.0"\n',
+        encoding="utf-8",
+    )
+    dep_lib = dep_dir / "src" / "lib.den"
+    dep_lib.write_text("pub fn ping() -> int { return 1 }\n", encoding="utf-8")
+    (pkg_dir / "package.toml").write_text(
+        '[package]\nname = "linkpkg"\nversion = "0.1.0"\n\n'
+        '[deps]\nmylib = { path = "../link_dep" }\n',
+        encoding="utf-8",
+    )
+    main_path = pkg_dir / "src" / "main.den"
+    main_src = (
+        "// Docs: https://denimlang.org/docs/guide.\n"  # line 0
+        "/* Also see (http://example.com/a_(b)) */\n"   # line 1
+        "use std.os\n"                                  # line 2
+        "use mylib\n"                                   # line 3
+        "pub fn main() {\n"                             # line 4
+        "    _ := mylib.ping()\n"                       # line 5
+        "}\n"                                           # line 6
+    )
+    main_path.write_text(main_src, encoding="utf-8")
+    main_uri = path_to_uri(main_path)
+
+    proc = subprocess.Popen(
+        [str(lsp_bin)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        bufsize=0,
+    )
+    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+    try:
+        proc.stdin.write(
+            encode_frame(
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {}}}
+            )
+            + encode_frame({"jsonrpc": "2.0", "method": "initialized", "params": {}})
+        )
+        proc.stdin.flush()
+        init_reply = read_frame(proc.stdout)
+        assert init_reply["id"] == 1
+        assert init_reply["result"]["capabilities"]["documentLinkProvider"] == {"resolveProvider": False}, init_reply
+
+        proc.stdin.write(
+            encode_frame({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": main_uri,
+                        "languageId": "denim",
+                        "version": 1,
+                        "text": main_src,
+                    }
+                },
+            })
+        )
+        proc.stdin.flush()
+        diag = read_frame(proc.stdout)
+        assert diag["method"] == "textDocument/publishDiagnostics"
+
+        proc.stdin.write(
+            encode_frame({
+                "jsonrpc": "2.0",
+                "id": 20,
+                "method": "textDocument/documentLink",
+                "params": {"textDocument": {"uri": main_uri}},
+            })
+        )
+        proc.stdin.flush()
+        reply = read_frame(proc.stdout)
+        assert reply["id"] == 20, reply
+        links = reply["result"]
+        assert isinstance(links, list), links
+        targets = {link["target"]: link["range"] for link in links}
+
+        # Local dep link
+        assert path_to_uri(dep_lib) in targets, f"missing local dep link: {links}"
+        assert targets[path_to_uri(dep_lib)] == {
+            "start": {"line": 3, "character": 4},
+            "end": {"line": 3, "character": 9},
+        }
+        # Stdlib link
+        std_links = [l for l in links if l["range"]["start"]["line"] == 2]
+        assert len(std_links) == 1 and std_links[0]["target"].endswith(".den"), f"missing std.fmt link: {links}"
+        # Comment URL links (trailing '.' stripped, balanced '(b)' kept while outer ')' stripped)
+        assert "https://denimlang.org/docs/guide" in targets, f"missing https url link: {links}"
+        assert "http://example.com/a_(b)" in targets, f"missing balanced-paren url link: {links}"
+
+        proc.stdin.write(encode_frame({"jsonrpc": "2.0", "id": 99, "method": "shutdown"}))
+        proc.stdin.flush()
+        _ = read_frame(proc.stdout)
+        proc.stdin.write(encode_frame({"jsonrpc": "2.0", "method": "exit"}))
+        proc.stdin.flush()
+        assert proc.wait(timeout=5) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+def test_rich_and_pull_diagnostics(lsp_bin: Path, tmp_dir: Path) -> None:
+    """Rich diagnostics (code, codeDescription.href, tags) and pull textDocument/diagnostic."""
+    fake_dir = tmp_dir / "rich_diag_pkg"
+    fake_dir.mkdir(parents=True, exist_ok=True)
+    fake_denim = fake_dir / "fake_denim.py"
+    fake_denim.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        "args = sys.argv[1:]\n"
+        "if '--meta' in args:\n"
+        "    print(json.dumps({'keywords': [], 'primitiveTypes': [], 'builtinTypes': [], 'builtinFns': []}))\n"
+        "    sys.exit(0)\n"
+        "target = args[-1] if args else 'main.den'\n"
+        "out = {\n"
+        "    'file': target,\n"
+        "    'diagnostics': [\n"
+        "        {\n"
+        "            'file': target,\n"
+        "            'line': 1,\n"
+        "            'col': 5,\n"
+        "            'end_line': 1,\n"
+        "            'end_col': 9,\n"
+        "            'severity': 'warning',\n"
+        "            'code': 'W0101',\n"
+        "            'message': 'unused variable `temp`',\n"
+        "        },\n"
+        "        {\n"
+        "            'file': target,\n"
+        "            'line': 2,\n"
+        "            'col': 5,\n"
+        "            'end_line': 2,\n"
+        "            'end_col': 12,\n"
+        "            'severity': 'warning',\n"
+        "            'code': 'W0202',\n"
+        "            'href': 'https://docs.example/W0202',\n"
+        "            'tags': ['deprecated'],\n"
+        "            'message': 'old API',\n"
+        "        },\n"
+        "    ],\n"
+        "    'outline': [],\n"
+        "    'checks': [],\n"
+        "}\n"
+        "print(json.dumps(out))\n",
+        encoding="utf-8",
+    )
+    fake_denim.chmod(0o755)
+    doc_path = fake_dir / "main.den"
+    doc_src = "fn main() {\n    temp := 1\n    old_api()\n}\n"
+    doc_path.write_text(doc_src, encoding="utf-8")
+    doc_uri = path_to_uri(doc_path)
+
+    proc = subprocess.Popen(
+        [str(lsp_bin)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        bufsize=0,
+    )
+    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+    try:
+        proc.stdin.write(
+            encode_frame({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "capabilities": {},
+                    "initializationOptions": {"denimPath": str(fake_denim)},
+                },
+            })
+            + encode_frame({"jsonrpc": "2.0", "method": "initialized", "params": {}})
+        )
+        proc.stdin.flush()
+        init_reply = read_frame(proc.stdout)
+        assert init_reply["id"] == 1
+        assert init_reply["result"]["capabilities"]["diagnosticProvider"] == {
+            "interFileDependencies": True,
+            "workspaceDiagnostics": False,
+        }, init_reply
+
+        proc.stdin.write(
+            encode_frame({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": doc_uri,
+                        "languageId": "denim",
+                        "version": 1,
+                        "text": doc_src,
+                    }
+                },
+            })
+        )
+        proc.stdin.flush()
+        push_diag = read_frame(proc.stdout)
+        assert push_diag["method"] == "textDocument/publishDiagnostics"
+        items = push_diag["params"]["diagnostics"]
+        assert len(items) == 2, items
+        assert items[0]["code"] == "W0101"
+        assert items[0]["codeDescription"] == {"href": "https://denimlang.org/errors/W0101"}
+        assert items[0]["tags"] == [1], items[0]
+        assert items[1]["code"] == "W0202"
+        assert items[1]["codeDescription"] == {"href": "https://docs.example/W0202"}
+        assert items[1]["tags"] == [2], items[1]
+
+        # Pull diagnostics returns the exact same rich diagnostics.
+        proc.stdin.write(
+            encode_frame({
+                "jsonrpc": "2.0",
+                "id": 30,
+                "method": "textDocument/diagnostic",
+                "params": {"textDocument": {"uri": doc_uri}},
+            })
+        )
+        proc.stdin.flush()
+        pull_reply = read_frame(proc.stdout)
+        assert pull_reply["id"] == 30, pull_reply
+        assert pull_reply["result"]["kind"] == "full"
+        assert pull_reply["result"]["items"] == items, pull_reply
+
+        proc.stdin.write(encode_frame({"jsonrpc": "2.0", "id": 99, "method": "shutdown"}))
+        proc.stdin.flush()
+        _ = read_frame(proc.stdout)
+        proc.stdin.write(encode_frame({"jsonrpc": "2.0", "method": "exit"}))
+        proc.stdin.flush()
+        assert proc.wait(timeout=5) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+def test_range_and_on_type_formatting(lsp_bin: Path, tmp_dir: Path) -> None:
+    """textDocument/rangeFormatting formats only selected lines; onTypeFormatting continues /// and re-indents }."""
+    pkg_dir = tmp_dir / "fmt_extra_pkg"
+    (pkg_dir / "src").mkdir(parents=True, exist_ok=True)
+    (pkg_dir / "package.toml").write_text(
+        '[package]\nname = "fmtextra"\nversion = "0.1.0"\n',
+        encoding="utf-8",
+    )
+    doc_path = pkg_dir / "src" / "main.den"
+    doc_src = (
+        "fn a() {\n"        # line 0
+        "  x:=1\n"          # line 1 (poorly formatted)
+        "  _ := x\n"        # line 2
+        "}\n"               # line 3
+        "/// Doc line 1\n"  # line 4
+        "    \n"            # line 5 (after Enter on doc comment)
+        "fn b() {\n"        # line 6
+        "  y:=2\n"          # line 7 (poorly formatted, outside range!)
+        "  _ := y\n"        # line 8
+        "    }\n"           # line 9 (misindented closing brace)
+    )
+    doc_path.write_text(doc_src, encoding="utf-8")
+    doc_uri = path_to_uri(doc_path)
+
+    proc = subprocess.Popen(
+        [str(lsp_bin)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        bufsize=0,
+    )
+    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+    try:
+        proc.stdin.write(
+            encode_frame(
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {}}}
+            )
+            + encode_frame({"jsonrpc": "2.0", "method": "initialized", "params": {}})
+        )
+        proc.stdin.flush()
+        init_reply = read_frame(proc.stdout)
+        caps = init_reply["result"]["capabilities"]
+        assert caps["documentRangeFormattingProvider"] is True, caps
+        assert caps["documentOnTypeFormattingProvider"]["firstTriggerCharacter"] == "\n", caps
+
+        proc.stdin.write(
+            encode_frame({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": doc_uri,
+                        "languageId": "denim",
+                        "version": 1,
+                        "text": doc_src,
+                    }
+                },
+            })
+        )
+        proc.stdin.flush()
+        _ = read_frame(proc.stdout)
+
+        # 1. Range formatting only lines 1..2 -> must not touch lines 7..9.
+        proc.stdin.write(
+            encode_frame({
+                "jsonrpc": "2.0",
+                "id": 40,
+                "method": "textDocument/rangeFormatting",
+                "params": {
+                    "textDocument": {"uri": doc_uri},
+                    "range": {"start": {"line": 1, "character": 0}, "end": {"line": 2, "character": 8}},
+                    "options": {"tabSize": 4, "insertSpaces": True},
+                },
+            })
+        )
+        proc.stdin.flush()
+        rf_reply = read_frame(proc.stdout)
+        assert rf_reply["id"] == 40, rf_reply
+        rf_edits = rf_reply["result"]
+        assert len(rf_edits) == 1, rf_edits
+        assert rf_edits[0]["range"]["start"]["line"] == 1
+        assert rf_edits[0]["range"]["end"]["line"] <= 3
+        assert "    x := 1" in rf_edits[0]["newText"], rf_edits
+        assert "y :=" not in rf_edits[0]["newText"], rf_edits
+
+        # 2. On-type formatting after Enter on line 5 (following `/// Doc line 1` on line 4).
+        proc.stdin.write(
+            encode_frame({
+                "jsonrpc": "2.0",
+                "id": 41,
+                "method": "textDocument/onTypeFormatting",
+                "params": {
+                    "textDocument": {"uri": doc_uri},
+                    "position": {"line": 5, "character": 4},
+                    "ch": "\n",
+                    "options": {"tabSize": 4, "insertSpaces": True},
+                },
+            })
+        )
+        proc.stdin.flush()
+        ot_reply = read_frame(proc.stdout)
+        assert ot_reply["id"] == 41, ot_reply
+        assert ot_reply["result"] == [{
+            "range": {"start": {"line": 5, "character": 0}, "end": {"line": 5, "character": 4}},
+            "newText": "/// ",
+        }], ot_reply
+
+        # 3. On-type formatting on `}` at line 9 re-indents only line 9.
+        proc.stdin.write(
+            encode_frame({
+                "jsonrpc": "2.0",
+                "id": 42,
+                "method": "textDocument/onTypeFormatting",
+                "params": {
+                    "textDocument": {"uri": doc_uri},
+                    "position": {"line": 9, "character": 5},
+                    "ch": "}",
+                    "options": {"tabSize": 4, "insertSpaces": True},
+                },
+            })
+        )
+        proc.stdin.flush()
+        brace_reply = read_frame(proc.stdout)
+        assert brace_reply["id"] == 42, brace_reply
+        assert len(brace_reply["result"]) == 1, brace_reply
+        assert brace_reply["result"][0]["range"]["start"]["line"] == 9
+        assert brace_reply["result"][0]["newText"].startswith("}"), brace_reply
+
+        proc.stdin.write(encode_frame({"jsonrpc": "2.0", "id": 99, "method": "shutdown"}))
+        proc.stdin.flush()
+        _ = read_frame(proc.stdout)
+        proc.stdin.write(encode_frame({"jsonrpc": "2.0", "method": "exit"}))
+        proc.stdin.flush()
+        assert proc.wait(timeout=5) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+def test_postfix_and_completion_resolve(lsp_bin: Path, tmp_dir: Path) -> None:
+    """Postfix completions (expr.if, expr.return, expr.own, expr.dbg) and completionItem/resolve."""
+    pkg_dir = tmp_dir / "postfix_pkg"
+    (pkg_dir / "src").mkdir(parents=True, exist_ok=True)
+    (pkg_dir / "package.toml").write_text(
+        '[package]\nname = "postfixpkg"\nversion = "0.1.0"\n',
+        encoding="utf-8",
+    )
+    doc_path = pkg_dir / "src" / "main.den"
+    doc_src = (
+        "/// Computes the magic value.\n"
+        "pub fn magic() -> int {\n"
+        "    return 7\n"
+        "}\n"
+        "pub fn main() {\n"
+        "    flag := true\n"
+        "    flag.if\n"
+        "}\n"
+    )
+    doc_path.write_text(doc_src, encoding="utf-8")
+    doc_uri = path_to_uri(doc_path)
+
+    proc = subprocess.Popen(
+        [str(lsp_bin)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        bufsize=0,
+    )
+    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+    try:
+        proc.stdin.write(
+            encode_frame(
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {}}}
+            )
+            + encode_frame({"jsonrpc": "2.0", "method": "initialized", "params": {}})
+        )
+        proc.stdin.flush()
+        init_reply = read_frame(proc.stdout)
+        assert init_reply["result"]["capabilities"]["completionProvider"]["resolveProvider"] is True, init_reply
+
+        # Open clean version first so pkg_symbols is populated with `magic`.
+        clean_src = doc_src.replace("    flag.if\n", "    _ := flag\n")
+        proc.stdin.write(
+            encode_frame({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": doc_uri,
+                        "languageId": "denim",
+                        "version": 1,
+                        "text": clean_src,
+                    }
+                },
+            })
+        )
+        proc.stdin.flush()
+        _ = read_frame(proc.stdout)
+
+        # 1. completionItem/resolve attaches doc comment and detail for `magic`.
+        proc.stdin.write(
+            encode_frame({
+                "jsonrpc": "2.0",
+                "id": 50,
+                "method": "completionItem/resolve",
+                "params": {"label": "magic", "kind": 3},
+            })
+        )
+        proc.stdin.flush()
+        res_reply = read_frame(proc.stdout)
+        assert res_reply["id"] == 50, res_reply
+        resolved = res_reply["result"]
+        assert "Computes the magic value." in resolved["documentation"]["value"], resolved
+
+        # 2. Postfix completion on `flag.if` (line 6, char 11).
+        proc.stdin.write(
+            encode_frame({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didChange",
+                "params": {
+                    "textDocument": {"uri": doc_uri, "version": 2},
+                    "contentChanges": [{"text": doc_src}],
+                },
+            })
+        )
+        proc.stdin.flush()
+        _ = read_frame(proc.stdout)
+
+        proc.stdin.write(
+            encode_frame({
+                "jsonrpc": "2.0",
+                "id": 51,
+                "method": "textDocument/completion",
+                "params": {
+                    "textDocument": {"uri": doc_uri},
+                    "position": {"line": 6, "character": 11},
+                },
+            })
+        )
+        proc.stdin.flush()
+        comp_reply = read_frame(proc.stdout)
+        assert comp_reply["id"] == 51, comp_reply
+        items = comp_reply["result"]
+        if_item = next((c for c in items if c["label"] == "if"), None)
+        assert if_item is not None, f"missing postfix `if`: {items}"
+        assert if_item["insertTextFormat"] == 2
+        assert if_item["textEdit"]["range"] == {
+            "start": {"line": 6, "character": 4},
+            "end": {"line": 6, "character": 11},
+        }, if_item
+        assert if_item["textEdit"]["newText"].startswith("if flag {"), if_item
+
+        # 3. Postfix completion right after `flag.` offers all 7 postfix templates.
+        dot_src = doc_src.replace("    flag.if\n", "    flag.\n")
+        proc.stdin.write(
+            encode_frame({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didChange",
+                "params": {
+                    "textDocument": {"uri": doc_uri, "version": 3},
+                    "contentChanges": [{"text": dot_src}],
+                },
+            })
+        )
+        proc.stdin.flush()
+        _ = read_frame(proc.stdout)
+        proc.stdin.write(
+            encode_frame({
+                "jsonrpc": "2.0",
+                "id": 52,
+                "method": "textDocument/completion",
+                "params": {
+                    "textDocument": {"uri": doc_uri},
+                    "position": {"line": 6, "character": 9},
+                },
+            })
+        )
+        proc.stdin.flush()
+        dot_reply = read_frame(proc.stdout)
+        labels = {c["label"] for c in dot_reply["result"]}
+        for expected in ("if", "switch", "return", "own", "mut", "for", "dbg"):
+            assert expected in labels, f"missing postfix `{expected}` in {labels}"
+
+        proc.stdin.write(encode_frame({"jsonrpc": "2.0", "id": 99, "method": "shutdown"}))
+        proc.stdin.flush()
+        _ = read_frame(proc.stdout)
+        proc.stdin.write(encode_frame({"jsonrpc": "2.0", "method": "exit"}))
+        proc.stdin.flush()
+        assert proc.wait(timeout=5) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+def test_rich_code_actions(lsp_bin: Path, tmp_dir: Path) -> None:
+    """Rich code actions: source.organizeImports, refactor.rewrite (invert if/else), refactor.extract (local var)."""
+    pkg_dir = tmp_dir / "ca_rich_pkg"
+    (pkg_dir / "src").mkdir(parents=True, exist_ok=True)
+    (pkg_dir / "package.toml").write_text(
+        '[package]\nname = "carich"\nversion = "0.1.0"\n',
+        encoding="utf-8",
+    )
+    doc_path = pkg_dir / "src" / "main.den"
+    doc_src = (
+        "use std.os\n"                    # line 0
+        "use std.fmt\n"                   # line 1
+        "use std.os\n"                    # line 2 (duplicate)
+        "\n"                              # line 3
+        "pub fn demo(x: int) -> int {\n"  # line 4
+        "    if x < 10 {\n"               # line 5
+        "        return x + 1\n"          # line 6
+        "    } else {\n"                  # line 7
+        "        return x - 1\n"          # line 8
+        "    }\n"                         # line 9
+        "}\n"                             # line 10
+    )
+    doc_path.write_text(doc_src, encoding="utf-8")
+    doc_uri = path_to_uri(doc_path)
+
+    proc = subprocess.Popen(
+        [str(lsp_bin)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        bufsize=0,
+    )
+    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+    try:
+        proc.stdin.write(
+            encode_frame(
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {}}}
+            )
+            + encode_frame({"jsonrpc": "2.0", "method": "initialized", "params": {}})
+        )
+        proc.stdin.flush()
+        assert read_frame(proc.stdout)["id"] == 1
+
+        proc.stdin.write(
+            encode_frame({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": doc_uri,
+                        "languageId": "denim",
+                        "version": 1,
+                        "text": doc_src,
+                    }
+                },
+            })
+        )
+        proc.stdin.flush()
+        _ = read_frame(proc.stdout)
+
+        # 1. source.organizeImports deduplicates and sorts `use std.fmt` before `use std.os`.
+        proc.stdin.write(
+            encode_frame({
+                "jsonrpc": "2.0",
+                "id": 60,
+                "method": "textDocument/codeAction",
+                "params": {
+                    "textDocument": {"uri": doc_uri},
+                    "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}},
+                    "context": {"diagnostics": [], "only": ["source.organizeImports"]},
+                },
+            })
+        )
+        proc.stdin.flush()
+        org_reply = read_frame(proc.stdout)
+        assert org_reply["id"] == 60, org_reply
+        org_actions = org_reply["result"]
+        assert len(org_actions) == 1 and org_actions[0]["kind"] == "source.organizeImports", org_actions
+        org_edit = org_actions[0]["edit"]["changes"][doc_uri][0]
+        assert org_edit["newText"] == "use std.fmt\nuse std.os\n", org_edit
+
+        # 2. refactor.rewrite on `if x < 10 { ... } else { ... }` (line 5) inverts to `if x >= 10` and swaps branches.
+        proc.stdin.write(
+            encode_frame({
+                "jsonrpc": "2.0",
+                "id": 61,
+                "method": "textDocument/codeAction",
+                "params": {
+                    "textDocument": {"uri": doc_uri},
+                    "range": {"start": {"line": 5, "character": 4}, "end": {"line": 5, "character": 4}},
+                    "context": {"diagnostics": [], "only": ["refactor.rewrite"]},
+                },
+            })
+        )
+        proc.stdin.flush()
+        inv_reply = read_frame(proc.stdout)
+        assert inv_reply["id"] == 61, inv_reply
+        inv_actions = inv_reply["result"]
+        assert len(inv_actions) == 1 and inv_actions[0]["kind"] == "refactor.rewrite", inv_actions
+        inv_text = inv_actions[0]["edit"]["changes"][doc_uri][0]["newText"]
+        assert inv_text.startswith("if x >= 10 {\n        return x - 1\n    } else {\n        return x + 1\n    }"), inv_text
+
+        # 3. refactor.extract on `x + 1` (line 6, chars 15..20).
+        proc.stdin.write(
+            encode_frame({
+                "jsonrpc": "2.0",
+                "id": 62,
+                "method": "textDocument/codeAction",
+                "params": {
+                    "textDocument": {"uri": doc_uri},
+                    "range": {"start": {"line": 6, "character": 15}, "end": {"line": 6, "character": 20}},
+                    "context": {"diagnostics": [], "only": ["refactor.extract"]},
+                },
+            })
+        )
+        proc.stdin.flush()
+        ext_reply = read_frame(proc.stdout)
+        assert ext_reply["id"] == 62, ext_reply
+        ext_actions = ext_reply["result"]
+        assert len(ext_actions) == 1 and ext_actions[0]["kind"] == "refactor.extract", ext_actions
+        ext_text = ext_actions[0]["edit"]["changes"][doc_uri][0]["newText"]
+        assert ext_text == "        extracted := x + 1\n        return extracted\n", repr(ext_text)
+
+        proc.stdin.write(encode_frame({"jsonrpc": "2.0", "id": 99, "method": "shutdown"}))
+        proc.stdin.flush()
+        _ = read_frame(proc.stdout)
+        proc.stdin.write(encode_frame({"jsonrpc": "2.0", "method": "exit"}))
+        proc.stdin.flush()
+        assert proc.wait(timeout=5) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+def test_parameter_inlay_hints(lsp_bin: Path, tmp_dir: Path) -> None:
+    """Parameter name inlay hints appear at call sites and skip arguments matching the param name."""
+    pkg_dir = tmp_dir / "param_hint_pkg"
+    (pkg_dir / "src").mkdir(parents=True, exist_ok=True)
+    (pkg_dir / "package.toml").write_text(
+        '[package]\nname = "paramhint"\nversion = "0.1.0"\n',
+        encoding="utf-8",
+    )
+    doc_path = pkg_dir / "src" / "main.den"
+    doc_src = (
+        "fn add(left: int, right: int) -> int {\n"  # line 0
+        "    return left + right\n"                 # line 1
+        "}\n"                                       # line 2
+        "pub fn main() {\n"                         # line 3
+        "    left := 10\n"                          # line 4
+        "    _ := add(left, 20)\n"                  # line 5 (`left` skipped, `right:` shown before 20)
+        "    _ := add(1, 2)\n"                      # line 6 (`left:` and `right:` both shown)
+        "}\n"                                       # line 7
+    )
+    doc_path.write_text(doc_src, encoding="utf-8")
+    doc_uri = path_to_uri(doc_path)
+
+    proc = subprocess.Popen(
+        [str(lsp_bin)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        bufsize=0,
+    )
+    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+    try:
+        proc.stdin.write(
+            encode_frame(
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {}}}
+            )
+            + encode_frame({"jsonrpc": "2.0", "method": "initialized", "params": {}})
+        )
+        proc.stdin.flush()
+        assert read_frame(proc.stdout)["id"] == 1
+
+        proc.stdin.write(
+            encode_frame({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": doc_uri,
+                        "languageId": "denim",
+                        "version": 1,
+                        "text": doc_src,
+                    }
+                },
+            })
+        )
+        proc.stdin.flush()
+        _ = read_frame(proc.stdout)
+
+        proc.stdin.write(
+            encode_frame({
+                "jsonrpc": "2.0",
+                "id": 70,
+                "method": "textDocument/inlayHint",
+                "params": {
+                    "textDocument": {"uri": doc_uri},
+                    "range": {"start": {"line": 0, "character": 0}, "end": {"line": 7, "character": 0}},
+                },
+            })
+        )
+        proc.stdin.flush()
+        reply = read_frame(proc.stdout)
+        assert reply["id"] == 70, reply
+        param_hints = [h for h in reply["result"] if h.get("data") == "param"]
+        assert len(param_hints) == 3, f"expected 3 param hints: {param_hints}"
+        # Line 5: only `right:` at col 19 (since `left` matches param name)
+        l5 = [h for h in param_hints if h["position"]["line"] == 5]
+        assert len(l5) == 1 and l5[0]["label"] == "right:" and l5[0]["position"]["character"] == 19, l5
+        # Line 6: `left:` at col 13 and `right:` at col 16
+        l6 = [(h["label"], h["position"]["character"]) for h in param_hints if h["position"]["line"] == 6]
+        assert l6 == [("left:", 13), ("right:", 16)], l6
+
+        proc.stdin.write(encode_frame({"jsonrpc": "2.0", "id": 99, "method": "shutdown"}))
+        proc.stdin.flush()
+        _ = read_frame(proc.stdout)
+        proc.stdin.write(encode_frame({"jsonrpc": "2.0", "method": "exit"}))
+        proc.stdin.flush()
+        assert proc.wait(timeout=5) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+def test_call_and_type_hierarchy(lsp_bin: Path, tmp_dir: Path) -> None:
+    """Call hierarchy (prepare, incoming, outgoing) and Type hierarchy (prepare, supertypes, subtypes)."""
+    pkg_dir = tmp_dir / "hier_pkg"
+    (pkg_dir / "src").mkdir(parents=True, exist_ok=True)
+    (pkg_dir / "package.toml").write_text(
+        '[package]\nname = "hierpkg"\nversion = "0.1.0"\n',
+        encoding="utf-8",
+    )
+    doc_path = pkg_dir / "src" / "main.den"
+    doc_src = (
+        "pub concept Show {\n"          # line 0
+        "    fn show(self) -> int\n"    # line 1
+        "}\n"                           # line 2
+        "pub struct Item: Show {\n"     # line 3
+        "    v: int\n"                  # line 4
+        "    pub fn show(self) -> int {\n"  # line 5
+        "        return self.v\n"       # line 6
+        "    }\n"                       # line 7
+        "}\n"                           # line 8
+        "fn leaf() -> int {\n"          # line 9
+        "    return 1\n"                # line 10
+        "}\n"                           # line 11
+        "fn middle() -> int {\n"        # line 12
+        "    return leaf()\n"           # line 13
+        "}\n"                           # line 14
+        "pub fn main() {\n"             # line 15
+        "    _ := middle()\n"           # line 16
+        "}\n"                           # line 17
+    )
+    doc_path.write_text(doc_src, encoding="utf-8")
+    doc_uri = path_to_uri(doc_path)
+
+    proc = subprocess.Popen(
+        [str(lsp_bin)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        bufsize=0,
+    )
+    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+    try:
+        proc.stdin.write(
+            encode_frame(
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {}}}
+            )
+            + encode_frame({"jsonrpc": "2.0", "method": "initialized", "params": {}})
+        )
+        proc.stdin.flush()
+        init_reply = read_frame(proc.stdout)
+        caps = init_reply["result"]["capabilities"]
+        assert caps["callHierarchyProvider"] is True, caps
+        assert caps["typeHierarchyProvider"] is True, caps
+
+        proc.stdin.write(
+            encode_frame({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": doc_uri,
+                        "languageId": "denim",
+                        "version": 1,
+                        "text": doc_src,
+                    }
+                },
+            })
+        )
+        proc.stdin.flush()
+        _ = read_frame(proc.stdout)
+
+        # 1. Prepare call hierarchy on `middle` (line 12, char 4).
+        proc.stdin.write(
+            encode_frame({
+                "jsonrpc": "2.0",
+                "id": 80,
+                "method": "textDocument/prepareCallHierarchy",
+                "params": {
+                    "textDocument": {"uri": doc_uri},
+                    "position": {"line": 12, "character": 4},
+                },
+            })
+        )
+        proc.stdin.flush()
+        prep_call = read_frame(proc.stdout)["result"]
+        assert len(prep_call) == 1 and prep_call[0]["name"] == "middle", prep_call
+        mid_item = prep_call[0]
+
+        # 2. Incoming calls to `middle` -> `main`.
+        proc.stdin.write(
+            encode_frame({
+                "jsonrpc": "2.0",
+                "id": 81,
+                "method": "callHierarchy/incomingCalls",
+                "params": {"item": mid_item},
+            })
+        )
+        proc.stdin.flush()
+        incoming = read_frame(proc.stdout)["result"]
+        assert len(incoming) == 1 and incoming[0]["from"]["name"] == "main", incoming
+
+        # 3. Outgoing calls from `middle` -> `leaf`.
+        proc.stdin.write(
+            encode_frame({
+                "jsonrpc": "2.0",
+                "id": 82,
+                "method": "callHierarchy/outgoingCalls",
+                "params": {"item": mid_item},
+            })
+        )
+        proc.stdin.flush()
+        outgoing = read_frame(proc.stdout)["result"]
+        assert len(outgoing) == 1 and outgoing[0]["to"]["name"] == "leaf", outgoing
+
+        # 4. Prepare type hierarchy on `Item` (line 3, char 12) -> supertypes = `[Show]`.
+        proc.stdin.write(
+            encode_frame({
+                "jsonrpc": "2.0",
+                "id": 83,
+                "method": "textDocument/prepareTypeHierarchy",
+                "params": {
+                    "textDocument": {"uri": doc_uri},
+                    "position": {"line": 3, "character": 12},
+                },
+            })
+        )
+        proc.stdin.flush()
+        prep_type = read_frame(proc.stdout)["result"]
+        assert len(prep_type) == 1 and prep_type[0]["name"] == "Item", prep_type
+
+        proc.stdin.write(
+            encode_frame({
+                "jsonrpc": "2.0",
+                "id": 84,
+                "method": "typeHierarchy/supertypes",
+                "params": {"item": prep_type[0]},
+            })
+        )
+        proc.stdin.flush()
+        supers = read_frame(proc.stdout)["result"]
+        assert len(supers) == 1 and supers[0]["name"] == "Show", supers
+
+        # 5. Subtypes of `Show` -> `[Item]`.
+        proc.stdin.write(
+            encode_frame({
+                "jsonrpc": "2.0",
+                "id": 85,
+                "method": "typeHierarchy/subtypes",
+                "params": {"item": supers[0]},
+            })
+        )
+        proc.stdin.flush()
+        subs = read_frame(proc.stdout)["result"]
+        assert len(subs) == 1 and subs[0]["name"] == "Item", subs
+
+        proc.stdin.write(encode_frame({"jsonrpc": "2.0", "id": 99, "method": "shutdown"}))
+        proc.stdin.flush()
+        _ = read_frame(proc.stdout)
+        proc.stdin.write(encode_frame({"jsonrpc": "2.0", "method": "exit"}))
+        proc.stdin.flush()
+        assert proc.wait(timeout=5) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
 def main() -> int:
     prebuilt = None
     if len(sys.argv) == 3 and sys.argv[1] == "--bin":
@@ -4113,6 +5182,30 @@ def main() -> int:
 
         print("Running didSave resync, $/cancelRequest, and multi-line diagnostic clamp tests ...")
         test_save_resync_cancel_and_multiline_clamp(lsp_bin, tmp_dir)
+
+        print("Running declaration tests (claimed/unclaimed concept methods, call sites, fallback) ...")
+        test_declaration(lsp_bin, tmp_dir)
+
+        print("Running documentLink tests (use imports + comment URLs) ...")
+        test_document_links(lsp_bin, tmp_dir)
+
+        print("Running rich & pull diagnostics tests (code, href, tags, textDocument/diagnostic) ...")
+        test_rich_and_pull_diagnostics(lsp_bin, tmp_dir)
+
+        print("Running rangeFormatting & onTypeFormatting tests ...")
+        test_range_and_on_type_formatting(lsp_bin, tmp_dir)
+
+        print("Running postfix completion & completionItem/resolve tests ...")
+        test_postfix_and_completion_resolve(lsp_bin, tmp_dir)
+
+        print("Running rich codeAction tests (organizeImports, invert if/else, extract local) ...")
+        test_rich_code_actions(lsp_bin, tmp_dir)
+
+        print("Running parameter inlay hints tests ...")
+        test_parameter_inlay_hints(lsp_bin, tmp_dir)
+
+        print("Running callHierarchy & typeHierarchy tests ...")
+        test_call_and_type_hierarchy(lsp_bin, tmp_dir)
 
     print("ALL LSP PIPE TESTS PASSED")
     return 0

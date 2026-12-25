@@ -11,31 +11,6 @@ struct CheckEnd {
     character: int
 }
 
-// Byte offset where each line of `text` starts.
-fn line_starts(text: []u8) -> [..]int {
-    mut starts := [..]int{}
-    starts.push(0)
-    for i in 0..text.len {
-        if text[i] == '\n' {
-            starts.push(i + 1)
-        }
-    }
-    return starts
-}
-
-fn utf16_width(bs: []u8) -> int {
-    mut n := 0
-    for b in bs {
-        // Continuation bytes add nothing; a 4-byte sequence is a surrogate pair.
-        if b >= 0xF0 {
-            n += 2
-        } else if b < 0x80 || b >= 0xC0 {
-            n += 1
-        }
-    }
-    return n
-}
-
 fn is_open_tok(k: TokKind) -> bool {
     return k == .LParen || k == .LBracket || k == .LBrace
 }
@@ -194,18 +169,18 @@ fn proved_earlier(checks: []LspCheck, idx: int) -> bool {
 
 // A type's `assert` checked when a method returns is reported over the whole
 // method, so it is told apart by the source it starts at.
-fn is_method_invariant(text: []u8, c: LspCheck) -> bool {
+fn is_method_invariant(text: []u8, starts: []int, c: LspCheck) -> bool {
     if !bytes_eq(c.kind, "assert") {
         return false
     }
-    line := line_bytes(text, line_starts(text), c.line)
+    line := line_bytes(text, starts, c.line)
     src := trim_leading_ascii_ws(line)
     return bytes_starts_with(src, "fn ") || bytes_starts_with(src, "pub fn ")
 }
 
 // Appends the hover of the innermost check at the cursor. A check whose end is
 // unknown keeps the older rule: the nearest one to the left on the same line.
-fn append_hover_check_at(mut md: [..]u8, text: []u8, checks: []LspCheck, line: int, character: int) {
+fn append_hover_check_at(mut md: [..]u8, text: []u8, starts: []int, checks: []LspCheck, line: int, character: int) {
     mut best := -1
     for i in 0..checks.len {
         c := checks[i]
@@ -213,7 +188,7 @@ fn append_hover_check_at(mut md: [..]u8, text: []u8, checks: []LspCheck, line: i
             continue
         }
         // A proved invariant says nothing about a line in the method body.
-        if c.proved && line != c.line && is_method_invariant(text, c) {
+        if c.proved && line != c.line && is_method_invariant(text, starts, c) {
             continue
         }
         if best < 0 || best >= checks.len {
@@ -247,7 +222,7 @@ fn append_hover_check_at(mut md: [..]u8, text: []u8, checks: []LspCheck, line: i
     for i in 0..checks.len {
         c := checks[i]
         if same_check_range(c, b) && !(c.proved && proved_earlier(checks, i)) {
-            append_check_hover(mut md, text, c)
+            append_check_hover(mut md, text, starts, c)
         }
     }
     append_stale_note(mut md, b)
@@ -257,11 +232,11 @@ fn append_hover_check_at(mut md: [..]u8, text: []u8, checks: []LspCheck, line: i
 const HOVER_EXPR_BYTES: int = 40
 
 // The source a hover is about, or nothing when it spans lines.
-fn hovered_source(text: []u8, info: HoverInfo) -> []u8 {
+fn hovered_source(text: []u8, starts: []int, info: HoverInfo) -> []u8 {
     if !info.has_range || info.line_1 != info.end_line_1 {
         return text[0..0]
     }
-    line := line_bytes(text, line_starts(text), info.line_1 - 1)
+    line := line_bytes(text, starts, info.line_1 - 1)
     lo := info.col_1 - 1
     hi := info.end_col_1 - 1
     if lo < 0 || hi < lo || hi > line.len {
@@ -368,15 +343,6 @@ fn guarded_check_near(checks: []LspCheck, line: int, character: int) -> Option[i
     return found
 }
 
-fn binding_at(bindings: []BindingType, line_1: int, col_1: int) -> Option[int] {
-    for i in 0..bindings.len {
-        if bindings[i].line_1 == line_1 && bindings[i].col_1 == col_1 {
-            return i
-        }
-    }
-    return None
-}
-
 // `: T`, or nothing for a type too long to show inline.
 fn binding_label(ty: []u8) -> [..]u8 {
     mut label := [..]u8{}
@@ -388,9 +354,9 @@ fn binding_label(ty: []u8) -> [..]u8 {
 }
 
 // Why the check is not proved, where the missing facts do not say it.
-fn append_check_history(mut md: [..]u8, text: []u8, chk: LspCheck) {
+fn append_check_history(mut md: [..]u8, text: []u8, starts: []int, chk: LspCheck) {
     if chk.held_until >= 0 {
-        whole := line_bytes(text, line_starts(text), chk.held_until)
+        whole := line_bytes(text, starts, chk.held_until)
         mut end := whole.len
         for end > 0 && end <= whole.len && (whole[end - 1] == '\n' || whole[end - 1] == '\r') {
             end -= 1
@@ -411,11 +377,11 @@ fn append_check_history(mut md: [..]u8, text: []u8, chk: LspCheck) {
     }
 }
 
-fn append_check_hover(mut md: [..]u8, text: []u8, chk: LspCheck) {
+fn append_check_hover(mut md: [..]u8, text: []u8, starts: []int, chk: LspCheck) {
     if md.len > 0 {
         buf_push_bytes(mut md, "\n\n")
     }
-    invariant := is_method_invariant(text, chk)
+    invariant := is_method_invariant(text, starts, chk)
     if invariant && chk.cond.len > 0 {
         if chk.proved {
             buf_push_bytes(mut md, "✓ Keeps `")
@@ -446,7 +412,7 @@ fn append_check_hover(mut md: [..]u8, text: []u8, chk: LspCheck) {
         buf_push_bytes(mut md, needs)
         md.push('`')
     }
-    append_check_history(mut md, text, chk)
+    append_check_history(mut md, text, starts, chk)
     mut listed := 0
     for i in 0..chk.known.len {
         if is_trivial_fact(chk.known[i]) {
@@ -482,7 +448,7 @@ fn has_unproved_before(checks: []LspCheck, idx: int) -> bool {
 
 // `· bounds, overflow` and one tooltip for the unproved checks on the line of
 // `checks[first]`.
-fn append_line_hint_text(mut label: [..]u8, mut tip: [..]u8, text: []u8, checks: []LspCheck, first: int) {
+fn append_line_hint_text(mut label: [..]u8, mut tip: [..]u8, text: []u8, starts: []int, checks: []LspCheck, first: int) {
     buf_push_bytes(mut label, "· ")
     prefix_len := label.len
     for i in 0..checks.len {
@@ -490,7 +456,7 @@ fn append_line_hint_text(mut label: [..]u8, mut tip: [..]u8, text: []u8, checks:
         if i < first || first < 0 || first >= checks.len || c.proved || c.line != checks[first].line {
             continue
         }
-        append_check_hover(mut tip, text, c)
+        append_check_hover(mut tip, text, starts, c)
         mut seen := false
         for j in 0..i {
             if j >= first && !checks[j].proved && checks[j].line == c.line && bytes_eq(checks[j].kind, c.kind) {
@@ -504,7 +470,7 @@ fn append_line_hint_text(mut label: [..]u8, mut tip: [..]u8, text: []u8, checks:
         if label.len > prefix_len {
             buf_push_bytes(mut label, ", ")
         }
-        if is_method_invariant(text, c) {
+        if is_method_invariant(text, starts, c) {
             buf_push_bytes(mut label, "invariant")
         } else {
             buf_push_bytes(mut label, c.kind)

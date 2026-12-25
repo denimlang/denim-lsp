@@ -68,7 +68,7 @@ async function main() {
     assert.strictEqual(caps.hoverProvider, true);
     assert.strictEqual(caps.documentFormattingProvider, true);
     assert.strictEqual(caps.documentSymbolProvider, true);
-    assert.deepStrictEqual(caps.completionProvider, { triggerCharacters: ["."] });
+    assert.deepStrictEqual(caps.completionProvider, { triggerCharacters: ["."], resolveProvider: true });
 
     // 1. Open document with an unproved bounds check and a quick-fixable mutability error.
     const srcWithErr = [
@@ -236,6 +236,21 @@ async function main() {
     });
     const showSym = conceptSyms.find((s) => s.name === "Show");
     assert(showSym && showSym.kind === 11, `expected concept SymbolKind 11: ${JSON.stringify(conceptSyms)}`);
+    const declLoc = await client.request("textDocument/declaration", {
+      textDocument: { uri },
+      position: { line: 2, character: 9 },
+    });
+    assert(
+      declLoc && declLoc.uri === uri && declLoc.range.start.line === 7,
+      `expected declaration on Secret.format to resolve to Show.format (line 7): ${JSON.stringify(declLoc)}`
+    );
+    const docLinks = await client.request("textDocument/documentLink", {
+      textDocument: { uri },
+    });
+    assert(
+      Array.isArray(docLinks) && docLinks.some((l) => l.range.start.line === 0 && l.target.endsWith(".den")),
+      `expected documentLink for use std.fmt: ${JSON.stringify(docLinks)}`
+    );
     const diagP6 = nextDiagnostics();
     client.notify("textDocument/didChange", {
       textDocument: { uri, version: 6 },

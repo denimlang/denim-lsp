@@ -107,16 +107,46 @@ struct CodeLensItem {
 }
 
 struct CompilerMeta {
-    keywords: [..][..]u8
-    builtin_types: [..][..]u8
-    builtin_fns: [..][..]u8
+    keywords: Set[string]
+    builtin_types: Set[string]
+    builtin_fns: Set[string]
 }
 
-fn empty_compiler_meta() -> CompilerMeta {
+fn add_all_strings(mut dst: Set[string], items: []string) {
+    for i in 0..items.len {
+        _ := dst.add(items[i].clone())
+    }
+}
+
+fn default_compiler_meta() -> CompilerMeta {
+    mut kw := Set[string].new()
+    add_all_strings(mut kw, [..]string{
+        "fn", "struct", "enum", "concept", "const", "type", "use", "pub",
+        "mut", "own", "if", "then", "else", "for", "in", "switch",
+        "case", "default", "or", "return", "break", "continue", "with", "defer",
+        "test", "true", "false", "unsafe", "distinct", "as", "extern", "void",
+    })
+    mut bt := Set[string].new()
+    add_all_strings(mut bt, [..]string{
+        "int", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64",
+        "w8", "w16", "w32", "w64", "f32", "f64", "bool", "string", "void", "never",
+        "c_char", "c_int", "c_uint", "c_long", "c_ulong", "c_size", "c_ssize",
+        "Option", "Result", "Ptr", "MutPtr", "RawPtr", "RawMutPtr",
+        "ref", "weak", "Atomic", "Lock", "Slot", "Alloc", "AllocError",
+        "Fs", "Net", "Proc", "Vars", "Clock", "Random", "Key", "Ordered", "Int",
+        "SplitOnce", "Split", "Lines", "Chars", "Handle", "Pool", "Id", "AddPool",
+        "Map", "MapEntry", "MapIter", "Set", "SetIter", "Hasher",
+    })
+    mut bf := Set[string].new()
+    add_all_strings(mut bf, [..]string{
+        "print", "eprint", "panic", "assert", "size_of", "align_of",
+        "binary_search", "lower_bound", "sort_unstable_by", "sort_unstable",
+        "sort_by", "try_sort_by", "sort", "try_sort",
+    })
     return CompilerMeta{
-        keywords: [..][..]u8{},
-        builtin_types: [..][..]u8{},
-        builtin_fns: [..][..]u8{},
+        keywords: own kw,
+        builtin_types: own bt,
+        builtin_fns: own bf,
     }
 }
 
@@ -159,7 +189,12 @@ fn is_denim_keyword(bs: []u8) -> bool {
     return false
 }
 
-fn is_valid_denim_ident(bs: []u8) -> bool {
+fn is_keyword_with_meta(bs: []u8, meta: CompilerMeta) -> bool {
+    s := bs.utf8() or _ { return false }
+    return meta.keywords.contains(s)
+}
+
+fn is_valid_ident_with_meta(bs: []u8, meta: CompilerMeta) -> bool {
     if bs.len == 0 || !is_ident_start_byte(bs[0]) {
         return false
     }
@@ -168,26 +203,17 @@ fn is_valid_denim_ident(bs: []u8) -> bool {
             return false
         }
     }
-    return !is_denim_keyword(bs)
-}
-
-fn is_keyword_with_meta(bs: []u8, meta: CompilerMeta) -> bool {
-    return is_denim_keyword(bs) || name_in_list(meta.keywords, bs)
-}
-
-fn is_valid_ident_with_meta(bs: []u8, meta: CompilerMeta) -> bool {
-    if !is_valid_denim_ident(bs) {
-        return false
-    }
-    return !name_in_list(meta.keywords, bs)
+    return !is_keyword_with_meta(bs, meta)
 }
 
 fn is_builtin_type_with_meta(bs: []u8, meta: CompilerMeta) -> bool {
-    return is_builtin_type(bs) || name_in_list(meta.builtin_types, bs)
+    s := bs.utf8() or _ { return false }
+    return meta.builtin_types.contains(s)
 }
 
 fn is_builtin_fn_with_meta(bs: []u8, meta: CompilerMeta) -> bool {
-    return is_builtin_fn_name(bs) || name_in_list(meta.builtin_fns, bs)
+    s := bs.utf8() or _ { return false }
+    return meta.builtin_fns.contains(s)
 }
 
 fn is_comment_tok(k: TokKind) -> bool {
@@ -360,8 +386,7 @@ fn scan_tokens(text: []u8) -> [..]Token {
 // Folding Ranges
 // ---------------------------------------------------------------------------
 
-fn collect_folding_ranges(text: []u8) -> [..]FoldingRangeItem {
-    tokens := scan_tokens(text)
+fn collect_folding_ranges(text: []u8, tokens: []Token) -> [..]FoldingRangeItem {
     mut out := [..]FoldingRangeItem{}
 
     // 1. Brace blocks `{ ... }` and multi-line block comments.
@@ -492,9 +517,8 @@ fn next_code_token_idx(tokens: []Token, idx: int) -> int {
     return -1
 }
 
-fn collect_document_highlights(text: []u8, cursor_off: int) -> [..]DocHighlightItem {
+fn collect_document_highlights(text: []u8, tokens: []Token, cursor_off: int) -> [..]DocHighlightItem {
     mut out := [..]DocHighlightItem{}
-    tokens := scan_tokens(text)
     target_idx := find_ident_at_offset(text, tokens, cursor_off) or {
         return out
     }
@@ -558,9 +582,8 @@ fn push_range_if_strictly_larger(mut ranges: [..]ByteRange, s: int, e: int) {
     ranges.push(r)
 }
 
-fn collect_selection_chain(text: []u8, cursor_off: int) -> [..]ByteRange {
+fn collect_selection_chain(text: []u8, tokens: []Token, cursor_off: int) -> [..]ByteRange {
     mut out := [..]ByteRange{}
-    tokens := scan_tokens(text)
 
     // 1. Token under cursor.
     mut tok_idx := -1
@@ -694,8 +717,7 @@ fn collect_selection_chain(text: []u8, cursor_off: int) -> [..]ByteRange {
 // Signature Help
 // ---------------------------------------------------------------------------
 
-fn find_call_context(text: []u8, cursor_off: int) -> Option[CallContext] {
-    tokens := scan_tokens(text)
+fn find_call_context(text: []u8, tokens: []Token, cursor_off: int) -> Option[CallContext] {
     // Walk backwards from the last token starting before cursor_off.
     mut i := tokens.len - 1
     for i >= 0 && tokens[i].start >= cursor_off {
@@ -1059,6 +1081,7 @@ fn extract_type_name_from_hover(code: []u8) -> Option[[..]u8] {
 fn scan_type_locations(text: []u8, target_name: []u8) -> [..]TypeMatch {
     mut out := [..]TypeMatch{}
     tokens := scan_tokens(text)
+    starts := line_starts(text)
     mut brace_depth := 0
     for i in 0..tokens.len {
         t := tokens[i]
@@ -1076,8 +1099,8 @@ fn scan_type_locations(text: []u8, target_name: []u8) -> [..]TypeMatch {
         }
         nt := tokens[nxt]
         if bytes_eq(text[nt.start..nt.end], target_name) {
-            sp := byte_offset_to_lsp_pos(text, nt.start)
-            ep := byte_offset_to_lsp_pos(text, nt.end)
+            sp := offset_to_lsp_pos(text, starts, nt.start)
+            ep := offset_to_lsp_pos(text, starts, nt.end)
             m := TypeMatch{
                 start_line: sp.line,
                 start_char: sp.character,
@@ -1095,6 +1118,232 @@ fn is_type_decl_word(name: []u8) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Concept Method & Extern Declaration Scanners (for textDocument/declaration)
+// ---------------------------------------------------------------------------
+
+struct MethodImplContext {
+    method_name: [..]u8
+    claims: [..][..]u8
+}
+
+struct ConceptMethodMatch {
+    concept_name: [..]u8
+    start_line: int
+    start_char: int
+    end_line: int
+    end_char: int
+}
+
+fn find_method_impl_context_at_offset(text: []u8, cursor_off: int) -> Option[MethodImplContext] {
+    tokens := scan_tokens(text)
+    mut brace_depth := 0
+    mut in_type_body := false
+    mut current_claims := [..][..]u8{}
+    mut i := 0
+    for i < tokens.len {
+        t := tokens[i]
+        if t.kind == .LBrace {
+            brace_depth += 1
+            i += 1
+            continue
+        }
+        if t.kind == .RBrace {
+            if brace_depth > 0 {
+                brace_depth -= 1
+            }
+            if brace_depth == 0 {
+                in_type_body = false
+                current_claims.clear()
+            }
+            i += 1
+            continue
+        }
+        if t.kind == .Ident {
+            kw := text[t.start..t.end]
+            if brace_depth == 0 && is_type_decl_word(kw) {
+                in_type_body = true
+                current_claims.clear()
+                // Scan header up to `{` for claimed concepts after `:`.
+                mut j := next_code_token_idx(tokens, i)
+                mut saw_colon := false
+                mut bracket_depth := 0
+                mut last_ident := [..]u8{}
+                for j >= 0 && j < tokens.len {
+                    jt := tokens[j]
+                    if jt.kind == .LBrace {
+                        break
+                    }
+                    if jt.kind == .LBracket {
+                        bracket_depth += 1
+                    } else if jt.kind == .RBracket && bracket_depth > 0 {
+                        bracket_depth -= 1
+                    } else if bracket_depth == 0 {
+                        if jt.kind == .Other && text[jt.start] == ':' && jt.end - jt.start == 1 {
+                            saw_colon = true
+                            last_ident.clear()
+                        } else if saw_colon {
+                            if jt.kind == .Ident {
+                                last_ident = bytes_clone(text[jt.start..jt.end])
+                            } else if jt.kind == .Comma {
+                                if last_ident.len > 0 {
+                                    current_claims.push(own last_ident)
+                                    last_ident = [..]u8{}
+                                }
+                            }
+                        }
+                    }
+                    j = next_code_token_idx(tokens, j)
+                }
+                if saw_colon && last_ident.len > 0 {
+                    current_claims.push(own last_ident)
+                }
+            } else if brace_depth == 1 && in_type_body && bytes_eq(kw, "fn") {
+                nxt := next_code_token_idx(tokens, i)
+                if nxt >= 0 && tokens[nxt].kind == .Ident {
+                    nt := tokens[nxt]
+                    if cursor_off >= nt.start && cursor_off <= nt.end {
+                        mut claims_copy := [..][..]u8{}
+                        for ci in 0..current_claims.len {
+                            claims_copy.push(bytes_clone(current_claims[ci]))
+                        }
+                        return MethodImplContext{
+                            method_name: bytes_clone(text[nt.start..nt.end]),
+                            claims: own claims_copy,
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    return None
+}
+
+fn scan_concept_method_declarations(text: []u8, method_name: []u8) -> [..]ConceptMethodMatch {
+    mut out := [..]ConceptMethodMatch{}
+    tokens := scan_tokens(text)
+    starts := line_starts(text)
+    mut brace_depth := 0
+    mut current_concept := [..]u8{}
+    mut i := 0
+    for i < tokens.len {
+        t := tokens[i]
+        if t.kind == .LBrace {
+            brace_depth += 1
+            i += 1
+            continue
+        }
+        if t.kind == .RBrace {
+            if brace_depth > 0 {
+                brace_depth -= 1
+            }
+            if brace_depth == 0 {
+                current_concept.clear()
+            }
+            i += 1
+            continue
+        }
+        if t.kind == .Ident {
+            kw := text[t.start..t.end]
+            if brace_depth == 0 && bytes_eq(kw, "concept") {
+                nxt := next_code_token_idx(tokens, i)
+                if nxt >= 0 && tokens[nxt].kind == .Ident {
+                    nt := tokens[nxt]
+                    current_concept = bytes_clone(text[nt.start..nt.end])
+                }
+            } else if brace_depth == 1 && current_concept.len > 0 && bytes_eq(kw, "fn") {
+                nxt := next_code_token_idx(tokens, i)
+                if nxt >= 0 && tokens[nxt].kind == .Ident {
+                    nt := tokens[nxt]
+                    if bytes_eq(text[nt.start..nt.end], method_name) {
+                        sp := offset_to_lsp_pos(text, starts, nt.start)
+                        ep := offset_to_lsp_pos(text, starts, nt.end)
+                        m := ConceptMethodMatch{
+                            concept_name: bytes_clone(current_concept),
+                            start_line: sp.line,
+                            start_char: sp.character,
+                            end_line: ep.line,
+                            end_char: ep.character,
+                        }
+                        out.push(own m)
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    return out
+}
+
+fn scan_extern_fn_declarations(text: []u8, fn_name: []u8) -> [..]TypeMatch {
+    mut out := [..]TypeMatch{}
+    tokens := scan_tokens(text)
+    starts := line_starts(text)
+    mut brace_depth := 0
+    mut in_extern_block := false
+    mut i := 0
+    for i < tokens.len {
+        t := tokens[i]
+        if t.kind == .LBrace {
+            brace_depth += 1
+            i += 1
+            continue
+        }
+        if t.kind == .RBrace {
+            if brace_depth > 0 {
+                brace_depth -= 1
+            }
+            if brace_depth == 0 {
+                in_extern_block = false
+            }
+            i += 1
+            continue
+        }
+        if t.kind == .Ident {
+            kw := text[t.start..t.end]
+            if brace_depth == 0 && bytes_eq(kw, "extern") {
+                mut j := next_code_token_idx(tokens, i)
+                // Optional ABI string like `extern "C"`.
+                if j >= 0 && tokens[j].kind == .Str {
+                    j = next_code_token_idx(tokens, j)
+                }
+                if j >= 0 && tokens[j].kind == .LBrace {
+                    in_extern_block = true
+                } else if j >= 0 && tokens[j].kind == .Ident && bytes_eq(text[tokens[j].start..tokens[j].end], "fn") {
+                    nxt := next_code_token_idx(tokens, j)
+                    if nxt >= 0 && tokens[nxt].kind == .Ident && bytes_eq(text[tokens[nxt].start..tokens[nxt].end], fn_name) {
+                        nt := tokens[nxt]
+                        sp := offset_to_lsp_pos(text, starts, nt.start)
+                        ep := offset_to_lsp_pos(text, starts, nt.end)
+                        out.push(TypeMatch{
+                            start_line: sp.line,
+                            start_char: sp.character,
+                            end_line: ep.line,
+                            end_char: ep.character,
+                        })
+                    }
+                }
+            } else if brace_depth == 1 && in_extern_block && bytes_eq(kw, "fn") {
+                nxt := next_code_token_idx(tokens, i)
+                if nxt >= 0 && tokens[nxt].kind == .Ident && bytes_eq(text[tokens[nxt].start..tokens[nxt].end], fn_name) {
+                    nt := tokens[nxt]
+                    sp := offset_to_lsp_pos(text, starts, nt.start)
+                    ep := offset_to_lsp_pos(text, starts, nt.end)
+                    out.push(TypeMatch{
+                        start_line: sp.line,
+                        start_char: sp.character,
+                        end_line: ep.line,
+                        end_char: ep.character,
+                    })
+                }
+            }
+        }
+        i += 1
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
 // Semantic Tokens (`textDocument/semanticTokens/full`)
 // Legend tokenTypes:
 //   0: namespace, 1: type, 2: struct, 3: enum, 4: interface, 5: enumMember,
@@ -1102,22 +1351,6 @@ fn is_type_decl_word(name: []u8) -> bool {
 // Legend tokenModifiers (bitmask):
 //   1: declaration, 2: readonly, 4: modification, 8: defaultLibrary, 16: static
 // ---------------------------------------------------------------------------
-
-fn is_builtin_fn_name(bs: []u8) -> bool {
-    if bytes_eq(bs, "print") || bytes_eq(bs, "eprint") || bytes_eq(bs, "panic") || bytes_eq(bs, "assert") {
-        return true
-    }
-    if bytes_eq(bs, "size_of") || bytes_eq(bs, "align_of") || bytes_eq(bs, "binary_search") || bytes_eq(bs, "lower_bound") {
-        return true
-    }
-    if bytes_eq(bs, "sort_unstable_by") || bytes_eq(bs, "sort_unstable") || bytes_eq(bs, "sort_by") || bytes_eq(bs, "try_sort_by") {
-        return true
-    }
-    if bytes_eq(bs, "sort") || bytes_eq(bs, "try_sort") {
-        return true
-    }
-    return false
-}
 
 fn is_all_caps_ident(bs: []u8) -> bool {
     if bs.len < 2 {
@@ -1135,54 +1368,65 @@ fn is_all_caps_ident(bs: []u8) -> bool {
     return has_upper
 }
 
-fn name_in_list(items: [..][..]u8, name: []u8) -> bool {
-    for i in 0..items.len {
-        if bytes_eq(items[i], name) {
-            return true
-        }
-    }
-    return false
+fn sym_kind_to_semantic_type(kind: int) -> int {
+    if kind == 23 { return 2 } // struct
+    if kind == 10 { return 3 } // enum
+    if kind == 11 { return 4 } // interface (concept)
+    if kind == 26 { return 1 } // type
+    return -1
 }
 
-fn lookup_type_kind_in_symbols(
-    name: []u8
-    doc_symbols: []LspSymbol
-    pkg_symbols: []PkgSymbol
-) -> int {
-    for i in 0..doc_symbols.len {
-        if bytes_eq(doc_symbols[i].name, name) {
-            if doc_symbols[i].kind == 23 { return 2 } // struct
-            if doc_symbols[i].kind == 10 { return 3 } // enum
-            if doc_symbols[i].kind == 11 { return 4 } // interface (concept)
-            if doc_symbols[i].kind == 26 { return 1 } // type
-        }
+fn set_add_bytes(mut s: Set[string], bs: []u8) {
+    if key := bytes_owned_string(bs) {
+        _ := s.add(own key)
     }
-    for i in 0..pkg_symbols.len {
-        if bytes_eq(pkg_symbols[i].name, name) {
-            if pkg_symbols[i].kind == 23 { return 2 }
-            if pkg_symbols[i].kind == 10 { return 3 }
-            if pkg_symbols[i].kind == 11 { return 4 }
-            if pkg_symbols[i].kind == 26 { return 1 }
-        }
+}
+
+fn set_contains_bytes(s: Set[string], bs: []u8) -> bool {
+    key := bytes_utf8(bs) or { return false }
+    return s.contains(key)
+}
+
+fn map_set_bytes_int(mut m: Map[string, int], bs: []u8, val: int) {
+    if key := bytes_owned_string(bs) {
+        m.set(own key, val)
     }
-    return -1
+}
+
+fn map_get_bytes_int(m: Map[string, int], bs: []u8) -> Option[int] {
+    key := bytes_utf8(bs) or { return None }
+    if p := m.get(key) {
+        return p
+    }
+    return None
 }
 
 fn collect_semantic_tokens(
     text: []u8
+    starts: []int
+    tokens: []Token
     doc_symbols: []LspSymbol
     pkg_symbols: []PkgSymbol
     meta: CompilerMeta
 ) -> [..]int {
-    tokens := scan_tokens(text)
-
     // Pass 1: collect imported module namespaces (`use std.fs` -> `fs`, `use a.b as c` -> `c`),
-    // plus local struct/enum/concept names declared in this file.
-    mut namespaces := [..][..]u8{}
-    mut local_structs := [..][..]u8{}
-    mut local_enums := [..][..]u8{}
-    mut local_concepts := [..][..]u8{}
-    mut local_consts := [..][..]u8{}
+    // plus type kinds from package/doc symbols and local declarations in O(T + S + P).
+    mut namespaces := Set[string].new()
+    mut local_consts := Set[string].new()
+    mut type_kinds := Map[string, int].new()
+
+    for i in 0..pkg_symbols.len {
+        k := sym_kind_to_semantic_type(pkg_symbols[i].kind)
+        if k >= 0 {
+            map_set_bytes_int(mut type_kinds, pkg_symbols[i].name, k)
+        }
+    }
+    for i in 0..doc_symbols.len {
+        k := sym_kind_to_semantic_type(doc_symbols[i].kind)
+        if k >= 0 {
+            map_set_bytes_int(mut type_kinds, doc_symbols[i].name, k)
+        }
+    }
 
     mut p1 := 0
     for p1 < tokens.len {
@@ -1192,19 +1436,21 @@ fn collect_semantic_tokens(
             if bytes_eq(kw, "use") {
                 // Capture last identifier on the same line (handles `use std.fs` and `use std.fs as myfs`).
                 use_line := t.line
-                mut last_ns := [..]u8{}
+                mut last_start := -1
+                mut last_end := -1
                 mut j := p1 + 1
                 for j < tokens.len && tokens[j].line == use_line {
                     if tokens[j].kind == .Ident {
                         id := text[tokens[j].start..tokens[j].end]
                         if !bytes_eq(id, "as") {
-                            last_ns = bytes_clone(id)
+                            last_start = tokens[j].start
+                            last_end = tokens[j].end
                         }
                     }
                     j += 1
                 }
-                if last_ns.len > 0 && !name_in_list(namespaces, last_ns) {
-                    namespaces.push(own last_ns)
+                if last_start >= 0 && last_end > last_start && last_end <= text.len {
+                    set_add_bytes(mut namespaces, text[last_start..last_end])
                 }
                 p1 = j
                 continue
@@ -1214,13 +1460,13 @@ fn collect_semantic_tokens(
                 if nxt >= 0 && tokens[nxt].kind == .Ident {
                     nm := text[tokens[nxt].start..tokens[nxt].end]
                     if bytes_eq(kw, "struct") {
-                        local_structs.push(bytes_clone(nm))
+                        map_set_bytes_int(mut type_kinds, nm, 2)
                     } else if bytes_eq(kw, "enum") {
-                        local_enums.push(bytes_clone(nm))
+                        map_set_bytes_int(mut type_kinds, nm, 3)
                     } else if bytes_eq(kw, "concept") {
-                        local_concepts.push(bytes_clone(nm))
+                        map_set_bytes_int(mut type_kinds, nm, 4)
                     } else {
-                        local_consts.push(bytes_clone(nm))
+                        set_add_bytes(mut local_consts, nm)
                     }
                 }
             }
@@ -1230,6 +1476,7 @@ fn collect_semantic_tokens(
 
     // Pass 2: emit semantic tokens in strictly ascending document order.
     mut data := [..]int{}
+    data.reserve(tokens.len * 3)
     mut prev_line := 0
     mut prev_col := 0
 
@@ -1241,8 +1488,8 @@ fn collect_semantic_tokens(
     mut in_fn_params := false
     mut fn_param_paren_depth := 0
     mut fn_body_depth := -1
-    mut fn_params := [..][..]u8{}
-    mut fn_mut_vars := [..][..]u8{}
+    mut fn_params := Set[string].new()
+    mut fn_mut_vars := Set[string].new()
     mut use_stmt_line := -1
 
     for i in 0..tokens.len {
@@ -1354,9 +1601,9 @@ fn collect_semantic_tokens(
         } else if in_fn_params && fn_param_paren_depth == 1 && (next_is_colon || bytes_eq(name, "self")) {
             tok_type = 9 // parameter
             tok_mod = 1 + (if prev_is_mut then 4 else 2)
-            fn_params.push(bytes_clone(name))
+            set_add_bytes(mut fn_params, name)
             if prev_is_mut {
-                fn_mut_vars.push(bytes_clone(name))
+                set_add_bytes(mut fn_mut_vars, name)
             }
         } else if in_struct_body && brace_depth == struct_depth && next_is_colon {
             tok_type = 8 // property
@@ -1374,7 +1621,7 @@ fn collect_semantic_tokens(
             }
         } else if bytes_eq(name, "self") {
             tok_type = 9 // parameter
-            tok_mod = if name_in_list(fn_mut_vars, name) then 4 else 2
+            tok_mod = if set_contains_bytes(fn_mut_vars, name) then 4 else 2
         } else if bytes_eq(name, "None") || bytes_eq(name, "Some") || bytes_eq(name, "Ok") || bytes_eq(name, "Err") {
             tok_type = 5 // enumMember
             tok_mod = 8 // defaultLibrary
@@ -1386,57 +1633,51 @@ fn collect_semantic_tokens(
             tok_mod = 8 // defaultLibrary
         } else if next_is_lparen {
             tok_type = 6 // function call
-        } else if name_in_list(namespaces, name) {
+        } else if set_contains_bytes(namespaces, name) {
             tok_type = 0 // namespace
-        } else if name_in_list(local_consts, name) || is_all_caps_ident(name) {
+        } else if set_contains_bytes(local_consts, name) || is_all_caps_ident(name) {
             // Leave ALL_CAPS constants to TextMate `constant.other.caps.denim`.
             tok_type = -1
         } else if name.len > 0 && name[0] >= 'A' && name[0] <= 'Z' {
-            if name_in_list(local_structs, name) {
-                tok_type = 2
-            } else if name_in_list(local_enums, name) {
-                tok_type = 3
-            } else if name_in_list(local_concepts, name) {
-                tok_type = 4
-            } else {
-                k := lookup_type_kind_in_symbols(name, doc_symbols, pkg_symbols)
-                tok_type = if k >= 0 then k else 1
-            }
+            tok_type = map_get_bytes_int(type_kinds, name) or 1
         } else if next_is_colon {
             // Struct literal field key (`val: 1`).
             tok_type = 8 // property
-        } else if name_in_list(fn_params, name) {
+        } else if set_contains_bytes(fn_params, name) {
             tok_type = 9 // parameter
-            if name_in_list(fn_mut_vars, name) {
+            if set_contains_bytes(fn_mut_vars, name) {
                 tok_mod = 4
             }
         } else {
             if next_is_coloneq && prev_is_mut {
-                fn_mut_vars.push(bytes_clone(name))
+                set_add_bytes(mut fn_mut_vars, name)
             }
             tok_type = 10 // variable
             if next_is_coloneq {
                 tok_mod = 1 + (if prev_is_mut then 4 else 2)
-            } else if name_in_list(fn_mut_vars, name) {
+            } else if set_contains_bytes(fn_mut_vars, name) {
                 tok_mod = 4 // modification/mutable
             } else {
                 tok_mod = 2 // readonly
             }
         }
 
-        if tok_type >= 0 {
-            sp := byte_offset_to_lsp_pos(text, t.start)
-            ep := byte_offset_to_lsp_pos(text, t.end)
-            if sp.line == ep.line && ep.character > sp.character {
-                dl := sp.line - prev_line
-                dc := if dl == 0 then sp.character - prev_col else sp.character
-                data.push(dl)
-                data.push(dc)
-                data.push(ep.character - sp.character)
-                data.push(tok_type)
-                data.push(tok_mod)
-                prev_line = sp.line
-                prev_col = sp.character
+        if tok_type >= 0 && t.line == t.end_line && t.line >= 0 && t.line < starts.len {
+            ls := starts[t.line]
+            if ls >= 0 && ls <= t.start && t.end >= t.start && t.end <= text.len {
+                sp_char := utf16_width(text[ls..t.start])
+                tok_len := utf16_width(text[t.start..t.end])
+                if tok_len > 0 {
+                    dl := t.line - prev_line
+                    dc := if dl == 0 then sp_char - prev_col else sp_char
+                    data.push(dl)
+                    data.push(dc)
+                    data.push(tok_len)
+                    data.push(tok_type)
+                    data.push(tok_mod)
+                    prev_line = t.line
+                    prev_col = sp_char
+                }
             }
         }
     }
@@ -1479,9 +1720,8 @@ fn is_obvious_rhs(text: []u8, tokens: []Token, rhs_idx: int) -> bool {
     return false
 }
 
-fn scan_binding_sites(text: []u8, start_line: int, end_line: int, max_sites: int) -> [..]BindingSite {
+fn scan_binding_sites(text: []u8, starts: []int, tokens: []Token, start_line: int, end_line: int, max_sites: int) -> [..]BindingSite {
     mut out := [..]BindingSite{}
-    tokens := scan_tokens(text)
     for i in 0..tokens.len {
         if out.len >= max_sites {
             break
@@ -1509,15 +1749,18 @@ fn scan_binding_sites(text: []u8, start_line: int, end_line: int, max_sites: int
         if is_obvious_rhs(text, tokens, rhs) {
             continue
         }
-        ep := byte_offset_to_lsp_pos(text, lt.end)
-        lc := byte_offset_to_line_col_1based(text, lt.start)
-        site := BindingSite{
-            line: ep.line,
-            col_utf16: ep.character,
-            line_1: lc.line,
-            col_1: lc.character,
+        if lt.line >= 0 && lt.line < starts.len {
+            ls := starts[lt.line]
+            if ls >= 0 && ls <= lt.start && lt.end >= lt.start && lt.end <= text.len {
+                site := BindingSite{
+                    line: lt.line,
+                    col_utf16: utf16_width(text[ls..lt.end]),
+                    line_1: lt.line + 1,
+                    col_1: lt.start - ls + 1,
+                }
+                out.push(site)
+            }
         }
-        out.push(site)
     }
     return out
 }
@@ -1559,9 +1802,8 @@ fn extract_inlay_type_from_hover(code: []u8) -> Option[[..]u8] {
     return label
 }
 
-fn scan_code_lenses(text: []u8) -> [..]CodeLensItem {
+fn scan_code_lenses(text: []u8, starts: []int, tokens: []Token) -> [..]CodeLensItem {
     mut out := [..]CodeLensItem{}
-    tokens := scan_tokens(text)
     mut brace_depth := 0
     for i in 0..tokens.len {
         t := tokens[i]
@@ -1582,8 +1824,8 @@ fn scan_code_lenses(text: []u8) -> [..]CodeLensItem {
         if bytes_eq(kw, "fn") {
             nxt := next_code_token_idx(tokens, i)
             if nxt >= 0 && tokens[nxt].kind == .Ident && bytes_eq(text[tokens[nxt].start..tokens[nxt].end], "main") {
-                sp := byte_offset_to_lsp_pos(text, t.start)
-                ep := byte_offset_to_lsp_pos(text, tokens[nxt].end)
+                sp := offset_to_lsp_pos(text, starts, t.start)
+                ep := offset_to_lsp_pos(text, starts, tokens[nxt].end)
                 item := CodeLensItem{
                     line: sp.line,
                     start_char: sp.character,
@@ -1597,8 +1839,8 @@ fn scan_code_lenses(text: []u8) -> [..]CodeLensItem {
             nxt := next_code_token_idx(tokens, i)
             if nxt >= 0 && tokens[nxt].kind == .Str {
                 nt := tokens[nxt]
-                sp := byte_offset_to_lsp_pos(text, t.start)
-                ep := byte_offset_to_lsp_pos(text, nt.end)
+                sp := offset_to_lsp_pos(text, starts, t.start)
+                ep := offset_to_lsp_pos(text, starts, nt.end)
                 mut tname := [..]u8{}
                 if nt.end - nt.start >= 2 {
                     tname = bytes_clone(text[(nt.start + 1)..(nt.end - 1)])
@@ -1680,6 +1922,7 @@ fn collect_workspace_den_files(roots: [..][..]u8, max_files: int) -> [..][..]u8 
 fn scan_file_top_symbols(file_path: []u8, text: []u8) -> [..]WorkspaceSym {
     mut out := [..]WorkspaceSym{}
     tokens := scan_tokens(text)
+    starts := line_starts(text)
     mut brace_depth := 0
     mut current_type := [..]u8{}
     mut i := 0
@@ -1707,8 +1950,8 @@ fn scan_file_top_symbols(file_path: []u8, text: []u8) -> [..]WorkspaceSym {
                 if nxt >= 0 && tokens[nxt].kind == .Ident {
                     nt := tokens[nxt]
                     kind := if bytes_eq(kw, "fn") then 12 else if bytes_eq(kw, "struct") then 23 else if bytes_eq(kw, "enum") then 10 else if bytes_eq(kw, "concept") then 11 else if bytes_eq(kw, "const") then 14 else 26
-                    sp := byte_offset_to_lsp_pos(text, nt.start)
-                    ep := byte_offset_to_lsp_pos(text, nt.end)
+                    sp := offset_to_lsp_pos(text, starts, nt.start)
+                    ep := offset_to_lsp_pos(text, starts, nt.end)
                     ws := WorkspaceSym{
                         name: bytes_clone(text[nt.start..nt.end]),
                         container: [..]u8{},
@@ -1728,8 +1971,8 @@ fn scan_file_top_symbols(file_path: []u8, text: []u8) -> [..]WorkspaceSym {
                 nxt := next_code_token_idx(tokens, i)
                 if nxt >= 0 && tokens[nxt].kind == .Ident {
                     nt := tokens[nxt]
-                    sp := byte_offset_to_lsp_pos(text, nt.start)
-                    ep := byte_offset_to_lsp_pos(text, nt.end)
+                    sp := offset_to_lsp_pos(text, starts, nt.start)
+                    ep := offset_to_lsp_pos(text, starts, nt.end)
                     ws := WorkspaceSym{
                         name: bytes_clone(text[nt.start..nt.end]),
                         container: bytes_clone(current_type),
@@ -1937,6 +2180,1158 @@ fn find_use_import_at_offset(text: []u8, cursor_off: int) -> Option[UseImportTar
 
 fn is_existing_file(p: string) -> bool {
     return fs.exists(p) && !fs.is_dir(p)
+}
+
+// ---------------------------------------------------------------------------
+// Document Links (`textDocument/documentLink`): `use` imports & comment URLs
+// ---------------------------------------------------------------------------
+
+struct UseImportSpan {
+    is_std: bool
+    name: [..]u8
+    start_line: int
+    start_char: int
+    end_line: int
+    end_char: int
+}
+
+struct CommentUrlLink {
+    url: [..]u8
+    start_line: int
+    start_char: int
+    end_line: int
+    end_char: int
+}
+
+fn scan_use_imports(text: []u8) -> [..]UseImportSpan {
+    mut out := [..]UseImportSpan{}
+    tokens := scan_tokens(text)
+    starts := line_starts(text)
+    mut brace_depth := 0
+    for i in 0..tokens.len {
+        t := tokens[i]
+        if t.kind == .LBrace {
+            brace_depth += 1
+            continue
+        }
+        if t.kind == .RBrace {
+            if brace_depth > 0 {
+                brace_depth -= 1
+            }
+            continue
+        }
+        if brace_depth != 0 || t.kind != .Ident || !bytes_eq(text[t.start..t.end], "use") {
+            continue
+        }
+        n1 := next_code_token_idx(tokens, i)
+        if n1 < 0 || tokens[n1].kind != .Ident {
+            continue
+        }
+        t1 := tokens[n1]
+        name1 := text[t1.start..t1.end]
+        n2 := next_code_token_idx(tokens, n1)
+        if bytes_eq(name1, "std") && n2 >= 0 && tokens[n2].kind == .Dot {
+            n3 := next_code_token_idx(tokens, n2)
+            if n3 >= 0 && tokens[n3].kind == .Ident {
+                t3 := tokens[n3]
+                sp := offset_to_lsp_pos(text, starts, t1.start)
+                ep := offset_to_lsp_pos(text, starts, t3.end)
+                out.push(UseImportSpan{
+                    is_std: true,
+                    name: bytes_clone(text[t3.start..t3.end]),
+                    start_line: sp.line,
+                    start_char: sp.character,
+                    end_line: ep.line,
+                    end_char: ep.character,
+                })
+            }
+        } else {
+            sp := offset_to_lsp_pos(text, starts, t1.start)
+            ep := offset_to_lsp_pos(text, starts, t1.end)
+            out.push(UseImportSpan{
+                is_std: false,
+                name: bytes_clone(name1),
+                start_line: sp.line,
+                start_char: sp.character,
+                end_line: ep.line,
+                end_char: ep.character,
+            })
+        }
+    }
+    return out
+}
+
+fn is_url_stop_byte(b: u8) -> bool {
+    return b <= ' ' || b == '"' || b == '\'' || b == '`' || b == '<' || b == '>' || b == '{' || b == '}'
+}
+
+fn is_url_trailing_punct(b: u8) -> bool {
+    return b == '.' || b == ',' || b == ';' || b == ':' || b == '!' || b == '?' || b == ')' || b == ']'
+}
+
+// ---------------------------------------------------------------------------
+// Postfix Completion Target Scanner (`expr.if`, `expr.switch`, `expr.return`, ...)
+// ---------------------------------------------------------------------------
+
+struct PostfixTarget {
+    expr: [..]u8
+    suffix: [..]u8
+    replace_start_col_1: int
+}
+
+fn find_postfix_target_at_offset(text: []u8, pos_line: int, cursor_off: int) -> Option[PostfixTarget] {
+    starts := line_starts(text)
+    if pos_line < 0 || pos_line >= starts.len {
+        return None
+    }
+    line_start := starts[pos_line]
+    if cursor_off <= line_start || cursor_off > text.len {
+        return None
+    }
+    // Skip `use ...` lines and comment lines.
+    mut ls := line_start
+    for ls < cursor_off && (text[ls] == ' ' || text[ls] == '\t') {
+        ls += 1
+    }
+    if ls + 4 <= cursor_off && bytes_eq(text[ls..ls + 4], "use ") {
+        return None
+    }
+    if ls + 2 <= cursor_off && bytes_eq(text[ls..ls + 2], "//") {
+        return None
+    }
+
+    // Walk backward over suffix identifier chars.
+    mut dot_pos := cursor_off
+    for dot_pos > line_start && is_ident_cont_byte(text[dot_pos - 1]) {
+        dot_pos -= 1
+    }
+    if dot_pos <= line_start || text[dot_pos - 1] != '.' {
+        return None
+    }
+    dot_pos -= 1
+    // Ignore `..` range operator.
+    if dot_pos > line_start && text[dot_pos - 1] == '.' {
+        return None
+    }
+
+    // Walk backward over the receiver expression (ident, dotted chain, call, indexing).
+    mut expr_start := dot_pos
+    mut paren_depth := 0
+    mut bracket_depth := 0
+    for expr_start > line_start {
+        b := text[expr_start - 1]
+        if b == ')' {
+            paren_depth += 1
+            expr_start -= 1
+        } else if b == '(' {
+            if paren_depth > 0 {
+                paren_depth -= 1
+                expr_start -= 1
+            } else {
+                break
+            }
+        } else if b == ']' {
+            bracket_depth += 1
+            expr_start -= 1
+        } else if b == '[' {
+            if bracket_depth > 0 {
+                bracket_depth -= 1
+                expr_start -= 1
+            } else {
+                break
+            }
+        } else if paren_depth > 0 || bracket_depth > 0 {
+            expr_start -= 1
+        } else if is_ident_cont_byte(b) || b == '.' {
+            expr_start -= 1
+        } else {
+            break
+        }
+    }
+    if paren_depth != 0 || bracket_depth != 0 || expr_start >= dot_pos {
+        return None
+    }
+    expr := text[expr_start..dot_pos]
+    // Must start with an identifier char (avoid numeric literals like `3.14` or empty).
+    if !is_ident_start_byte(expr[0]) {
+        return None
+    }
+    // Skip `std.` and keywords.
+    if bytes_eq(expr, "std") || is_denim_keyword(expr) {
+        return None
+    }
+    // Skip Type / Enum receivers whose last segment is PascalCase (e.g. `mem.Arena.`).
+    mut last_seg_start := 0
+    for ei in 0..expr.len {
+        if expr[ei] == '.' && ei + 1 < expr.len {
+            last_seg_start = ei + 1
+        }
+    }
+    if expr[last_seg_start] >= 'A' && expr[last_seg_start] <= 'Z' {
+        return None
+    }
+    // Skip imported package qualifiers (`use std.os` -> `os.`, `use mylib` -> `mylib.`).
+    imports := scan_use_imports(text)
+    for ii in 0..imports.len {
+        if bytes_eq(imports[ii].name, expr) {
+            return None
+        }
+    }
+    return PostfixTarget{
+        expr: bytes_clone(expr),
+        suffix: bytes_clone(text[dot_pos + 1..cursor_off]),
+        replace_start_col_1: (expr_start - line_start) + 1,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Code Action Helpers (`source.organizeImports`, `refactor.rewrite`, `refactor.extract`)
+// ---------------------------------------------------------------------------
+
+struct SimpleTextEdit {
+    start_line: int
+    start_char: int
+    end_line: int
+    end_char: int
+    new_text: [..]u8
+}
+
+fn bytes_lex_lt(a: []u8, b: []u8) -> bool {
+    min_len := if a.len < b.len then a.len else b.len
+    for i in 0..min_len {
+        if a[i] != b[i] {
+            return a[i] < b[i]
+        }
+    }
+    return a.len < b.len
+}
+
+// Organizes top-level `use ...` imports: deduplicates and sorts `use std.*` before local `use <pkg>`.
+fn compute_organize_imports_edit(text: []u8) -> Option[SimpleTextEdit] {
+    starts := line_starts(text)
+    if starts.len == 0 {
+        return None
+    }
+    mut first_use := -1
+    mut last_use := -1
+    mut std_lines := [..][..]u8{}
+    mut other_lines := [..][..]u8{}
+
+    for ln in 0..starts.len {
+        ls := starts[ln]
+        mut le := if ln + 1 < starts.len then starts[ln + 1] else text.len
+        for le > ls && (text[le - 1] == '\n' || text[le - 1] == '\r') {
+            le -= 1
+        }
+        raw := trim_trailing_ascii_ws(text[ls..le])
+        trimmed := trim_leading_ascii_ws(raw)
+        if trimmed.len == 0 {
+            continue
+        }
+        if bytes_starts_with(trimmed, "use ") {
+            if first_use < 0 {
+                first_use = ln
+            }
+            last_use = ln
+            if bytes_starts_with(trimmed, "use std.") {
+                std_lines.push(bytes_clone(trimmed))
+            } else {
+                other_lines.push(bytes_clone(trimmed))
+            }
+        } else if first_use >= 0 {
+            // Stop at first non-`use` code line after the import block.
+            break
+        }
+    }
+    if first_use < 0 || last_use < first_use {
+        return None
+    }
+
+    // Insertion-sort std_lines and other_lines.
+    for i in 1..std_lines.len {
+        mut j := i
+        for j > 0 && bytes_lex_lt(std_lines[j], std_lines[j - 1]) {
+            tmp := bytes_clone(std_lines[j])
+            std_lines[j] = bytes_clone(std_lines[j - 1])
+            std_lines[j - 1] = own tmp
+            j -= 1
+        }
+    }
+    for i in 1..other_lines.len {
+        mut j := i
+        for j > 0 && bytes_lex_lt(other_lines[j], other_lines[j - 1]) {
+            tmp := bytes_clone(other_lines[j])
+            other_lines[j] = bytes_clone(other_lines[j - 1])
+            other_lines[j - 1] = own tmp
+            j -= 1
+        }
+    }
+
+    // Build deduplicated block.
+    mut new_block := [..]u8{}
+    mut last_emitted := [..]u8{}
+    for i in 0..std_lines.len {
+        if last_emitted.len > 0 && bytes_eq(last_emitted, std_lines[i]) {
+            continue
+        }
+        buf_push_bytes(mut new_block, std_lines[i])
+        new_block.push('\n')
+        last_emitted = bytes_clone(std_lines[i])
+    }
+    last_emitted.clear()
+    for i in 0..other_lines.len {
+        if last_emitted.len > 0 && bytes_eq(last_emitted, other_lines[i]) {
+            continue
+        }
+        buf_push_bytes(mut new_block, other_lines[i])
+        new_block.push('\n')
+        last_emitted = bytes_clone(other_lines[i])
+    }
+
+    orig_start := starts[first_use]
+    orig_end := if last_use + 1 < starts.len then starts[last_use + 1] else text.len
+    if bytes_eq(text[orig_start..orig_end], new_block) {
+        return None
+    }
+    end_pos := offset_to_lsp_pos(text, starts, orig_end)
+    return SimpleTextEdit{
+        start_line: first_use,
+        start_char: 0,
+        end_line: end_pos.line,
+        end_char: end_pos.character,
+        new_text: own new_block,
+    }
+}
+
+fn negate_condition(cond: []u8) -> [..]u8 {
+    trimmed := trim_trailing_ascii_ws(trim_leading_ascii_ws(cond))
+    // `!x` -> `x` (when `!` applies to a simple identifier or parenthesized expr).
+    if trimmed.len > 1 && trimmed[0] == '!' {
+        rest := trim_leading_ascii_ws(trimmed[1..trimmed.len])
+        if rest.len >= 2 && rest[0] == '(' && rest[rest.len - 1] == ')' {
+            return bytes_clone(rest[1..rest.len - 1])
+        }
+        mut simple := true
+        for b in rest {
+            if !is_ident_cont_byte(b) && b != '.' {
+                simple = false
+                break
+            }
+        }
+        if simple && rest.len > 0 {
+            return bytes_clone(rest)
+        }
+    }
+    // Single top-level comparison operator: `==` <-> `!=`, `<` <-> `>=`, `<=` <-> `>`.
+    mut depth := 0
+    mut op_pos := -1
+    mut op_len := 0
+    mut inv_op := ""
+    mut has_logical := false
+    mut i := 0
+    for i < trimmed.len {
+        b := trimmed[i]
+        if b == '(' || b == '[' || b == '{' {
+            depth += 1
+        } else if (b == ')' || b == ']' || b == '}') && depth > 0 {
+            depth -= 1
+        } else if depth == 0 {
+            if i + 1 < trimmed.len && ((b == '&' && trimmed[i + 1] == '&') || (b == '|' && trimmed[i + 1] == '|')) {
+                has_logical = true
+                break
+            }
+            if op_pos < 0 {
+                if i + 1 < trimmed.len && b == '=' && trimmed[i + 1] == '=' {
+                    op_pos = i
+                    op_len = 2
+                    inv_op = "!="
+                } else if i + 1 < trimmed.len && b == '!' && trimmed[i + 1] == '=' {
+                    op_pos = i
+                    op_len = 2
+                    inv_op = "=="
+                } else if i + 1 < trimmed.len && b == '<' && trimmed[i + 1] == '=' {
+                    op_pos = i
+                    op_len = 2
+                    inv_op = ">"
+                } else if i + 1 < trimmed.len && b == '>' && trimmed[i + 1] == '=' {
+                    op_pos = i
+                    op_len = 2
+                    inv_op = "<"
+                } else if b == '<' {
+                    op_pos = i
+                    op_len = 1
+                    inv_op = ">="
+                } else if b == '>' {
+                    op_pos = i
+                    op_len = 1
+                    inv_op = "<="
+                }
+            }
+        }
+        i += 1
+    }
+    if !has_logical && op_pos > 0 {
+        mut out := [..]u8{}
+        buf_push_bytes(mut out, trimmed[0..op_pos])
+        buf_push_bytes(mut out, inv_op)
+        buf_push_bytes(mut out, trimmed[op_pos + op_len..trimmed.len])
+        return out
+    }
+    mut out := [..]u8{}
+    buf_push_bytes(mut out, "!(")
+    buf_push_bytes(mut out, trimmed)
+    out.push(')')
+    return out
+}
+
+// Inverts `if <cond> { <then> } else { <else> }` when cursor is on the `if` line.
+fn compute_invert_if_else_edit(text: []u8, cursor_line: int) -> Option[SimpleTextEdit] {
+    starts := line_starts(text)
+    if cursor_line < 0 || cursor_line >= starts.len {
+        return None
+    }
+    tokens := scan_tokens(text)
+    line_s := starts[cursor_line]
+    line_e := if cursor_line + 1 < starts.len then starts[cursor_line + 1] else text.len
+
+    // Find `if` token on cursor_line.
+    mut if_idx := -1
+    for i in 0..tokens.len {
+        t := tokens[i]
+        if t.start >= line_e {
+            break
+        }
+        if t.start >= line_s && t.kind == .Ident && bytes_eq(text[t.start..t.end], "if") {
+            if_idx = i
+            break
+        }
+    }
+    if if_idx < 0 {
+        return None
+    }
+    // Find `{` starting the `then` block (skipping `if x := ...` bindings).
+    mut then_lbrace := -1
+    mut j := if_idx + 1
+    for j < tokens.len {
+        if tokens[j].kind == .ColonEq {
+            return None
+        }
+        if tokens[j].kind == .LBrace {
+            then_lbrace = j
+            break
+        }
+        j += 1
+    }
+    if then_lbrace < 0 {
+        return None
+    }
+    // Find matching `}` of `then` block.
+    mut depth := 0
+    mut then_rbrace := -1
+    for k in then_lbrace..tokens.len {
+        if tokens[k].kind == .LBrace {
+            depth += 1
+        } else if tokens[k].kind == .RBrace {
+            depth -= 1
+            if depth == 0 {
+                then_rbrace = k
+                break
+            }
+        }
+    }
+    if then_rbrace < 0 {
+        return None
+    }
+    else_idx := next_code_token_idx(tokens, then_rbrace)
+    if else_idx < 0 || tokens[else_idx].kind != .Ident || !bytes_eq(text[tokens[else_idx].start..tokens[else_idx].end], "else") {
+        return None
+    }
+    else_lbrace := next_code_token_idx(tokens, else_idx)
+    if else_lbrace < 0 || tokens[else_lbrace].kind != .LBrace {
+        return None
+    }
+    depth = 0
+    mut else_rbrace := -1
+    for k in else_lbrace..tokens.len {
+        if tokens[k].kind == .LBrace {
+            depth += 1
+        } else if tokens[k].kind == .RBrace {
+            depth -= 1
+            if depth == 0 {
+                else_rbrace = k
+                break
+            }
+        }
+    }
+    if else_rbrace < 0 {
+        return None
+    }
+
+    cond_bytes := trim_trailing_ascii_ws(trim_leading_ascii_ws(text[tokens[if_idx].end..tokens[then_lbrace].start]))
+    if cond_bytes.len == 0 {
+        return None
+    }
+    neg_cond := negate_condition(cond_bytes)
+    then_body := text[tokens[then_lbrace].start..tokens[then_rbrace].end]
+    else_body := text[tokens[else_lbrace].start..tokens[else_rbrace].end]
+
+    mut new_text := [..]u8{}
+    buf_push_bytes(mut new_text, "if ")
+    buf_push_bytes(mut new_text, neg_cond)
+    new_text.push(' ')
+    buf_push_bytes(mut new_text, else_body)
+    buf_push_bytes(mut new_text, " else ")
+    buf_push_bytes(mut new_text, then_body)
+
+    sp := offset_to_lsp_pos(text, starts, tokens[if_idx].start)
+    ep := offset_to_lsp_pos(text, starts, tokens[else_rbrace].end)
+    return SimpleTextEdit{
+        start_line: sp.line,
+        start_char: sp.character,
+        end_line: ep.line,
+        end_char: ep.character,
+        new_text: own new_text,
+    }
+}
+
+// Extracts a non-empty single-line expression selection into `extracted := <expr>`.
+fn compute_extract_local_edit(text: []u8, rsl: int, rsc: int, rel: int, rec: int) -> Option[SimpleTextEdit] {
+    if rsl != rel || rec <= rsc {
+        return None
+    }
+    starts := line_starts(text)
+    if rsl < 0 || rsl >= starts.len {
+        return None
+    }
+    line_s := starts[rsl]
+    line_e := if rsl + 1 < starts.len then starts[rsl + 1] else text.len
+    mut ws_end := line_s
+    for ws_end < line_e && (text[ws_end] == ' ' || text[ws_end] == '\t') {
+        ws_end += 1
+    }
+    // Only offer inside indented function bodies.
+    if ws_end == line_s {
+        return None
+    }
+    sel_s := line_utf16_to_byte_offset(text, rsl, rsc)
+    sel_e := line_utf16_to_byte_offset(text, rel, rec)
+    if sel_s < ws_end || sel_e <= sel_s || sel_e > line_e {
+        return None
+    }
+    sel := trim_trailing_ascii_ws(trim_leading_ascii_ws(text[sel_s..sel_e]))
+    if sel.len == 0 {
+        return None
+    }
+    // Skip statements containing `:=` or newlines or braces, and skip bare single identifiers.
+    mut has_non_ident := false
+    for i in 0..sel.len {
+        if sel[i] == '\n' || sel[i] == '{' || sel[i] == '}' {
+            return None
+        }
+        if i + 1 < sel.len && sel[i] == ':' && sel[i + 1] == '=' {
+            return None
+        }
+        if !is_ident_cont_byte(sel[i]) {
+            has_non_ident = true
+        }
+    }
+    if !has_non_ident {
+        return None
+    }
+    // Skip LHS of assignment (`<sel> = ...` or `<sel> := ...`).
+    mut after := sel_e
+    for after < line_e && (text[after] == ' ' || text[after] == '\t') {
+        after += 1
+    }
+    if after < line_e && (text[after] == '=' || (after + 1 < line_e && text[after] == ':' && text[after + 1] == '=')) {
+        return None
+    }
+    indent := text[line_s..ws_end]
+    mut new_line := [..]u8{}
+    buf_push_bytes(mut new_line, indent)
+    buf_push_bytes(mut new_line, "extracted := ")
+    buf_push_bytes(mut new_line, sel)
+    new_line.push('\n')
+    buf_push_bytes(mut new_line, text[line_s..sel_s])
+    buf_push_bytes(mut new_line, "extracted")
+    buf_push_bytes(mut new_line, text[sel_e..line_e])
+
+    end_pos := offset_to_lsp_pos(text, starts, line_e)
+    return SimpleTextEdit{
+        start_line: rsl,
+        start_char: 0,
+        end_line: end_pos.line,
+        end_char: end_pos.character,
+        new_text: own new_line,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Parameter Name Inlay Hints (`textDocument/inlayHint`)
+// ---------------------------------------------------------------------------
+
+struct CallArgSite {
+    callee: [..]u8
+    is_method: bool
+    arg_index: int
+    line: int
+    col_utf16: int
+    arg_ident: [..]u8
+}
+
+// Extracts parameter names from a function signature like `fn add(mut a: int, b: int) -> int`.
+// Skips leading `self`/`mut self`/`own self`.
+fn parse_param_names_from_sig(sig: []u8) -> [..][..]u8 {
+    mut out := [..][..]u8{}
+    mut lp := -1
+    for i in 0..sig.len {
+        if sig[i] == '(' {
+            lp = i
+            break
+        }
+    }
+    if lp < 0 {
+        return out
+    }
+    mut rp := -1
+    mut depth := 0
+    for i in lp..sig.len {
+        if sig[i] == '(' {
+            depth += 1
+        } else if sig[i] == ')' {
+            depth -= 1
+            if depth == 0 {
+                rp = i
+                break
+            }
+        }
+    }
+    if rp <= lp + 1 {
+        return out
+    }
+    inner := sig[lp + 1..rp]
+    mut seg_start := 0
+    mut nested := 0
+    for i in 0..inner.len + 1 {
+        mut at_sep := false
+        if i == inner.len {
+            at_sep = true
+        } else {
+            b := inner[i]
+            if b == '(' || b == '[' || b == '{' {
+                nested += 1
+            } else if (b == ')' || b == ']' || b == '}') && nested > 0 {
+                nested -= 1
+            } else if b == ',' && nested == 0 {
+                at_sep = true
+            }
+        }
+        if !at_sep {
+            continue
+        }
+        part := trim_trailing_ascii_ws(trim_leading_ascii_ws(inner[seg_start..i]))
+        seg_start = i + 1
+        if part.len == 0 {
+            continue
+        }
+        // Strip leading `mut ` or `own `.
+        mut p := 0
+        if bytes_starts_with(part, "mut ") {
+            p = 4
+        } else if bytes_starts_with(part, "own ") {
+            p = 4
+        }
+        for p < part.len && (part[p] == ' ' || part[p] == '\t') {
+            p += 1
+        }
+        mut name_end := p
+        for name_end < part.len && is_ident_cont_byte(part[name_end]) {
+            name_end += 1
+        }
+        if name_end > p {
+            pname := part[p..name_end]
+            if bytes_eq(pname, "self") && out.len == 0 {
+                continue
+            }
+            out.push(bytes_clone(pname))
+        }
+    }
+    return out
+}
+
+fn scan_call_arg_sites_in_range(
+    text: []u8
+    starts: []int
+    tokens: []Token
+    start_line: int
+    end_line: int
+) -> [..]CallArgSite {
+    mut out := [..]CallArgSite{}
+    if start_line < 0 || start_line >= starts.len {
+        return out
+    }
+    range_start_off := starts[start_line]
+    range_end_off := if end_line + 1 < starts.len then starts[end_line + 1] else text.len
+
+    for i in 0..tokens.len {
+        t := tokens[i]
+        if t.start >= range_end_off {
+            break
+        }
+        if t.end < range_start_off || t.kind != .Ident {
+            continue
+        }
+        callee := text[t.start..t.end]
+        if is_denim_keyword(callee) {
+            continue
+        }
+        // Skip function declarations (`fn foo(...)`).
+        prev := prev_code_token_idx(tokens, i)
+        if prev >= 0 && tokens[prev].kind == .Ident && bytes_eq(text[tokens[prev].start..tokens[prev].end], "fn") {
+            continue
+        }
+        is_method := prev >= 0 && tokens[prev].kind == .Dot
+        nxt := next_code_token_idx(tokens, i)
+        if nxt < 0 || tokens[nxt].kind != .LParen {
+            continue
+        }
+
+        // Walk arguments inside `(...)`.
+        mut depth := 0
+        mut arg_idx := 0
+        mut arg_first := -1
+        mut j := nxt
+        for j < tokens.len {
+            jt := tokens[j]
+            if jt.kind == .LineComment || jt.kind == .BlockComment {
+                j += 1
+                continue
+            }
+            if jt.kind == .LParen || jt.kind == .LBracket || jt.kind == .LBrace {
+                if depth == 1 && arg_first < 0 {
+                    arg_first = j
+                }
+                depth += 1
+            } else if jt.kind == .RParen || jt.kind == .RBracket || jt.kind == .RBrace {
+                depth -= 1
+                if depth == 0 {
+                    if arg_first >= 0 {
+                        af := tokens[arg_first]
+                        if af.start >= range_start_off && af.start < range_end_off {
+                            ap := offset_to_lsp_pos(text, starts, af.start)
+                            mut ident := [..]u8{}
+                            // Extract simple argument identifier (skipping `mut`/`own` prefix).
+                            mut id_tok := arg_first
+                            if af.kind == .Ident && (bytes_eq(text[af.start..af.end], "mut") || bytes_eq(text[af.start..af.end], "own")) {
+                                n_id := next_code_token_idx(tokens, id_tok)
+                                if n_id >= 0 && n_id < j {
+                                    id_tok = n_id
+                                }
+                            }
+                            if tokens[id_tok].kind == .Ident {
+                                // Check if single ident or `a.ident`.
+                                mut cur_id := id_tok
+                                mut after_id := next_code_token_idx(tokens, cur_id)
+                                for after_id >= 0 && after_id < j && tokens[after_id].kind == .Dot {
+                                    next_seg := next_code_token_idx(tokens, after_id)
+                                    if next_seg >= 0 && next_seg < j && tokens[next_seg].kind == .Ident {
+                                        cur_id = next_seg
+                                        after_id = next_code_token_idx(tokens, cur_id)
+                                    } else {
+                                        break
+                                    }
+                                }
+                                if after_id == j {
+                                    ident = bytes_clone(text[tokens[cur_id].start..tokens[cur_id].end])
+                                }
+                            }
+                            out.push(CallArgSite{
+                                callee: bytes_clone(callee),
+                                is_method: is_method,
+                                arg_index: arg_idx,
+                                line: ap.line,
+                                col_utf16: ap.character,
+                                arg_ident: own ident,
+                            })
+                        }
+                    }
+                    break
+                }
+            } else if jt.kind == .Comma && depth == 1 {
+                if arg_first >= 0 {
+                    af := tokens[arg_first]
+                    if af.start >= range_start_off && af.start < range_end_off {
+                        ap := offset_to_lsp_pos(text, starts, af.start)
+                        mut ident := [..]u8{}
+                        mut id_tok := arg_first
+                        if af.kind == .Ident && (bytes_eq(text[af.start..af.end], "mut") || bytes_eq(text[af.start..af.end], "own")) {
+                            n_id := next_code_token_idx(tokens, id_tok)
+                            if n_id >= 0 && n_id < j {
+                                id_tok = n_id
+                            }
+                        }
+                        if tokens[id_tok].kind == .Ident {
+                            mut cur_id := id_tok
+                            mut after_id := next_code_token_idx(tokens, cur_id)
+                            for after_id >= 0 && after_id < j && tokens[after_id].kind == .Dot {
+                                next_seg := next_code_token_idx(tokens, after_id)
+                                if next_seg >= 0 && next_seg < j && tokens[next_seg].kind == .Ident {
+                                    cur_id = next_seg
+                                    after_id = next_code_token_idx(tokens, cur_id)
+                                } else {
+                                    break
+                                }
+                            }
+                            if after_id == j {
+                                ident = bytes_clone(text[tokens[cur_id].start..tokens[cur_id].end])
+                            }
+                        }
+                        out.push(CallArgSite{
+                            callee: bytes_clone(callee),
+                            is_method: is_method,
+                            arg_index: arg_idx,
+                            line: ap.line,
+                            col_utf16: ap.character,
+                            arg_ident: own ident,
+                        })
+                    }
+                }
+                arg_idx += 1
+                arg_first = -1
+            } else if depth == 1 && arg_first < 0 {
+                arg_first = j
+            }
+            j += 1
+        }
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Call Hierarchy & Type Hierarchy Scanners
+// ---------------------------------------------------------------------------
+
+struct FnDeclRange {
+    name: [..]u8
+    kind: int
+    start_line: int
+    start_char: int
+    end_line: int
+    end_char: int
+    sel_start_line: int
+    sel_start_char: int
+    sel_end_line: int
+    sel_end_char: int
+    body_start_off: int
+    body_end_off: int
+}
+
+fn scan_fn_declarations(text: []u8) -> [..]FnDeclRange {
+    mut out := [..]FnDeclRange{}
+    tokens := scan_tokens(text)
+    starts := line_starts(text)
+    mut brace_depth := 0
+    mut in_type := false
+    mut i := 0
+    for i < tokens.len {
+        t := tokens[i]
+        if t.kind == .LBrace {
+            brace_depth += 1
+            i += 1
+            continue
+        }
+        if t.kind == .RBrace {
+            if brace_depth > 0 {
+                brace_depth -= 1
+            }
+            if brace_depth == 0 {
+                in_type = false
+            }
+            i += 1
+            continue
+        }
+        if t.kind == .Ident {
+            kw := text[t.start..t.end]
+            if brace_depth == 0 && is_type_decl_word(kw) {
+                in_type = true
+            } else if bytes_eq(kw, "fn") && (brace_depth == 0 || (brace_depth == 1 && in_type)) {
+                nxt := next_code_token_idx(tokens, i)
+                if nxt >= 0 && tokens[nxt].kind == .Ident {
+                    nt := tokens[nxt]
+                    mut lb := -1
+                    mut j := nxt + 1
+                    for j < tokens.len {
+                        if tokens[j].kind == .LBrace {
+                            lb = j
+                            break
+                        }
+                        if tokens[j].kind == .RBrace {
+                            break
+                        }
+                        j += 1
+                    }
+                    if lb >= 0 {
+                        mut d := 0
+                        mut rb := -1
+                        for k in lb..tokens.len {
+                            if tokens[k].kind == .LBrace {
+                                d += 1
+                            } else if tokens[k].kind == .RBrace {
+                                d -= 1
+                                if d == 0 {
+                                    rb = k
+                                    break
+                                }
+                            }
+                        }
+                        if rb >= 0 {
+                            sp := offset_to_lsp_pos(text, starts, t.start)
+                            ep := offset_to_lsp_pos(text, starts, tokens[rb].end)
+                            ssp := offset_to_lsp_pos(text, starts, nt.start)
+                            sep := offset_to_lsp_pos(text, starts, nt.end)
+                            out.push(FnDeclRange{
+                                name: bytes_clone(text[nt.start..nt.end]),
+                                kind: if brace_depth == 0 then 12 else 6,
+                                start_line: sp.line,
+                                start_char: sp.character,
+                                end_line: ep.line,
+                                end_char: ep.character,
+                                sel_start_line: ssp.line,
+                                sel_start_char: ssp.character,
+                                sel_end_line: sep.line,
+                                sel_end_char: sep.character,
+                                body_start_off: tokens[lb].start,
+                                body_end_off: tokens[rb].end,
+                            })
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    return out
+}
+
+struct CallRefRange {
+    callee: [..]u8
+    start_line: int
+    start_char: int
+    end_line: int
+    end_char: int
+}
+
+fn scan_calls_in_byte_range(text: []u8, body_start: int, body_end: int) -> [..]CallRefRange {
+    mut out := [..]CallRefRange{}
+    tokens := scan_tokens(text)
+    starts := line_starts(text)
+    for i in 0..tokens.len {
+        t := tokens[i]
+        if t.start >= body_end {
+            break
+        }
+        if t.start < body_start || t.kind != .Ident {
+            continue
+        }
+        name := text[t.start..t.end]
+        if is_denim_keyword(name) {
+            continue
+        }
+        prev := prev_code_token_idx(tokens, i)
+        if prev >= 0 && tokens[prev].kind == .Ident && bytes_eq(text[tokens[prev].start..tokens[prev].end], "fn") {
+            continue
+        }
+        nxt := next_code_token_idx(tokens, i)
+        if nxt >= 0 && tokens[nxt].kind == .LParen {
+            sp := offset_to_lsp_pos(text, starts, t.start)
+            ep := offset_to_lsp_pos(text, starts, t.end)
+            out.push(CallRefRange{
+                callee: bytes_clone(name),
+                start_line: sp.line,
+                start_char: sp.character,
+                end_line: ep.line,
+                end_char: ep.character,
+            })
+        }
+    }
+    return out
+}
+
+struct TypeHierarchyDecl {
+    name: [..]u8
+    kind: int
+    claims: [..][..]u8
+    start_line: int
+    start_char: int
+    end_line: int
+    end_char: int
+    sel_start_line: int
+    sel_start_char: int
+    sel_end_line: int
+    sel_end_char: int
+}
+
+fn scan_type_hierarchy_decls(text: []u8) -> [..]TypeHierarchyDecl {
+    mut out := [..]TypeHierarchyDecl{}
+    tokens := scan_tokens(text)
+    starts := line_starts(text)
+    mut brace_depth := 0
+    mut i := 0
+    for i < tokens.len {
+        t := tokens[i]
+        if t.kind == .LBrace {
+            brace_depth += 1
+            i += 1
+            continue
+        }
+        if t.kind == .RBrace {
+            if brace_depth > 0 {
+                brace_depth -= 1
+            }
+            i += 1
+            continue
+        }
+        if brace_depth == 0 && t.kind == .Ident {
+            kw := text[t.start..t.end]
+            if bytes_eq(kw, "struct") || bytes_eq(kw, "enum") || bytes_eq(kw, "concept") || bytes_eq(kw, "type") {
+                nxt := next_code_token_idx(tokens, i)
+                if nxt >= 0 && tokens[nxt].kind == .Ident {
+                    nt := tokens[nxt]
+                    kind := if bytes_eq(kw, "struct") then 23 else if bytes_eq(kw, "enum") then 10 else if bytes_eq(kw, "concept") then 11 else 26
+                    mut claims := [..][..]u8{}
+                    mut j := next_code_token_idx(tokens, nxt)
+                    mut saw_colon := false
+                    mut bracket_depth := 0
+                    mut last_ident := [..]u8{}
+                    mut lb := -1
+                    for j >= 0 && j < tokens.len {
+                        jt := tokens[j]
+                        if jt.kind == .LBrace {
+                            lb = j
+                            break
+                        }
+                        if jt.kind == .LBracket {
+                            bracket_depth += 1
+                        } else if jt.kind == .RBracket && bracket_depth > 0 {
+                            bracket_depth -= 1
+                        } else if bracket_depth == 0 {
+                            if jt.kind == .Other && text[jt.start] == ':' && jt.end - jt.start == 1 {
+                                saw_colon = true
+                                last_ident.clear()
+                            } else if saw_colon {
+                                if jt.kind == .Ident {
+                                    last_ident = bytes_clone(text[jt.start..jt.end])
+                                } else if jt.kind == .Comma {
+                                    if last_ident.len > 0 {
+                                        claims.push(own last_ident)
+                                        last_ident = [..]u8{}
+                                    }
+                                }
+                            }
+                        }
+                        j = next_code_token_idx(tokens, j)
+                    }
+                    if saw_colon && last_ident.len > 0 {
+                        claims.push(own last_ident)
+                    }
+                    mut end_off := nt.end
+                    if lb >= 0 {
+                        mut d := 0
+                        for k in lb..tokens.len {
+                            if tokens[k].kind == .LBrace {
+                                d += 1
+                            } else if tokens[k].kind == .RBrace {
+                                d -= 1
+                                if d == 0 {
+                                    end_off = tokens[k].end
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    sp := offset_to_lsp_pos(text, starts, t.start)
+                    ep := offset_to_lsp_pos(text, starts, end_off)
+                    ssp := offset_to_lsp_pos(text, starts, nt.start)
+                    sep := offset_to_lsp_pos(text, starts, nt.end)
+                    out.push(TypeHierarchyDecl{
+                        name: bytes_clone(text[nt.start..nt.end]),
+                        kind: kind,
+                        claims: own claims,
+                        start_line: sp.line,
+                        start_char: sp.character,
+                        end_line: ep.line,
+                        end_char: ep.character,
+                        sel_start_line: ssp.line,
+                        sel_start_char: ssp.character,
+                        sel_end_line: sep.line,
+                        sel_end_char: sep.character,
+                    })
+                }
+            }
+        }
+        i += 1
+    }
+    return out
+}
+
+fn scan_comment_urls(text: []u8) -> [..]CommentUrlLink {
+    mut out := [..]CommentUrlLink{}
+    tokens := scan_tokens(text)
+    starts := line_starts(text)
+    for ti in 0..tokens.len {
+        t := tokens[ti]
+        if t.kind != .LineComment && t.kind != .BlockComment {
+            continue
+        }
+        mut p := t.start
+        for p + 7 < t.end {
+            mut is_http := false
+            mut prefix_len := 0
+            if p + 8 <= t.end && bytes_eq(text[p..p + 8], "https://") {
+                is_http = true
+                prefix_len = 8
+            } else if p + 7 <= t.end && bytes_eq(text[p..p + 7], "http://") {
+                is_http = true
+                prefix_len = 7
+            }
+            if !is_http {
+                p += 1
+                continue
+            }
+            mut end := p + prefix_len
+            for end < t.end && !is_url_stop_byte(text[end]) {
+                end += 1
+            }
+            for end > p + prefix_len && is_url_trailing_punct(text[end - 1]) {
+                // Keep closing ')' if URL contains an earlier '(' (e.g. Wikipedia links).
+                if text[end - 1] == ')' {
+                    mut opens := 0
+                    mut closes := 0
+                    for k in p..end {
+                        if text[k] == '(' { opens += 1 }
+                        if text[k] == ')' { closes += 1 }
+                    }
+                    if opens >= closes {
+                        break
+                    }
+                }
+                end -= 1
+            }
+            if end > p + prefix_len {
+                sp := offset_to_lsp_pos(text, starts, p)
+                ep := offset_to_lsp_pos(text, starts, end)
+                out.push(CommentUrlLink{
+                    url: bytes_clone(text[p..end]),
+                    start_line: sp.line,
+                    start_char: sp.character,
+                    end_line: ep.line,
+                    end_char: ep.character,
+                })
+            }
+            p = end
+        }
+    }
+    return out
 }
 
 fn strip_toml_comment_and_trim(line: []u8) -> []u8 {

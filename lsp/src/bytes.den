@@ -543,6 +543,57 @@ fn byte_offset_to_line_col_1based(text: []u8, pos: int) -> TextPos {
     return TextPos{line: line, character: col}
 }
 
+fn bytes_utf8(bs: []u8) -> Option[string] {
+    s := bs.utf8() or _ { return None }
+    return s
+}
+
+fn bytes_owned_string(bs: []u8) -> Option[string] {
+    s := bs.utf8() or _ { return None }
+    return s.clone()
+}
+
+// Byte offset where each line of `text` starts.
+fn line_starts(text: []u8) -> [..]int {
+    mut starts := [..]int{}
+    starts.push(0)
+    for i in 0..text.len {
+        if text[i] == '\n' {
+            starts.push(i + 1)
+        }
+    }
+    return starts
+}
+
+fn utf16_width(bs: []u8) -> int {
+    mut n := 0
+    for b in bs {
+        // Continuation bytes add nothing; a 4-byte sequence is a surrogate pair.
+        if b >= 0xF0 {
+            n += 2
+        } else if b < 0x80 || b >= 0xC0 {
+            n += 1
+        }
+    }
+    return n
+}
+
+// Convert a 0-based byte offset in `text` to a 0-based LSP Position (line, UTF-16 char)
+// in O(log L + line_len) using precomputed `line_starts` and M8 `lower_bound`.
+fn offset_to_lsp_pos(text: []u8, starts: []int, pos: int) -> TextPos {
+    limit := if pos < 0 then 0 else if pos > text.len then text.len else pos
+    if starts.len == 0 {
+        return TextPos{line: 0, character: 0}
+    }
+    ub := lower_bound(starts, limit + 1)
+    line := if ub > 0 then ub - 1 else 0
+    ls := starts[line]
+    if ls < 0 || ls > limit || limit > text.len {
+        return TextPos{line: line, character: 0}
+    }
+    return TextPos{line: line, character: utf16_width(text[ls..limit])}
+}
+
 // Convert a 0-based byte offset in `text` to a 0-based LSP Position (line, UTF-16 char).
 fn byte_offset_to_lsp_pos(text: []u8, pos: int) -> TextPos {
     limit := if pos < 0 then 0 else if pos > text.len then text.len else pos

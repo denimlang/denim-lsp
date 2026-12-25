@@ -17,20 +17,30 @@ struct CachedTypeHint {
     label: [..]u8
 }
 
+fn pos_key(line: int, col: int) -> int {
+    return line * 1048576 + col
+}
+
 struct OpenDoc {
     uri: [..]u8
     path: [..]u8
     text: [..]u8
+    line_starts: [..]int
+    tokens: [..]Token
+    tokens_valid: bool
     version: int
     has_version: bool
     needs_check: bool
     has_bindings_field: bool
     has_errors: bool
+    diags: [..]LspDiag
     fixes: [..]LspFix
     symbols: [..]LspSymbol
     checks: [..]LspCheck
     bindings: [..]BindingType
+    binding_index: Map[int, int]
     type_hints: [..]CachedTypeHint
+    type_hint_index: Map[int, int]
 }
 
 enum DispatchAction {
@@ -44,6 +54,8 @@ struct Server {
     denim_bin: [..]u8
     out: io.Output
     docs: [..]OpenDoc
+    uri_index: Map[string, int]
+    path_index: Map[string, int]
     workspace_roots: [..][..]u8
     pkg_symbols: [..]PkgSymbol
     meta: CompilerMeta
@@ -55,37 +67,61 @@ struct Server {
             denim_bin: bytes_clone("denim"),
             out: own out,
             docs: [..]OpenDoc{},
+            uri_index: Map[string, int].new(),
+            path_index: Map[string, int].new(),
             workspace_roots: [..][..]u8{},
             pkg_symbols: [..]PkgSymbol{},
-            meta: empty_compiler_meta(),
+            meta: default_compiler_meta(),
         }
     }
 
     fn find_doc(self, uri: []u8) -> Option[int] {
-        for i in 0..self.docs.len {
-            if bytes_eq(self.docs[i].uri, uri) {
-                return i
+        key := uri.utf8() or _ { return None }
+        if idx := self.uri_index.get(key) {
+            if idx >= 0 && idx < self.docs.len {
+                return idx
             }
         }
         return None
     }
 
     fn find_doc_by_path(self, path: []u8) -> Option[int] {
-        for i in 0..self.docs.len {
-            if bytes_eq(self.docs[i].path, path) {
-                return i
+        key := path.utf8() or _ { return None }
+        if idx := self.path_index.get(key) {
+            if idx >= 0 && idx < self.docs.len {
+                return idx
             }
         }
         return None
     }
 
+    fn ensure_tokens(mut self, idx: int) {
+        if idx < 0 || idx >= self.docs.len || self.docs[idx].tokens_valid {
+            return
+        }
+        self.docs[idx].tokens = scan_tokens(self.docs[idx].text)
+        self.docs[idx].tokens_valid = true
+    }
+
     fn upsert_doc(mut self, own uri: [..]u8, own path: [..]u8, own text: [..]u8, has_version: bool, version: int) {
+        starts := line_starts(text)
         switch self.find_doc(uri) {
             case Some(idx):
                 // Follow the edit, so these still line up if the new text does not compile.
                 self.docs[idx].checks = move_checks(self.docs[idx].checks, self.docs[idx].text, text)
+                if !bytes_eq(self.docs[idx].path, path) {
+                    if old_p := bytes_utf8(self.docs[idx].path) {
+                        _ := self.path_index.remove(old_p)
+                    }
+                    if new_p := bytes_owned_string(path) {
+                        self.path_index.set(own new_p, idx)
+                    }
+                }
                 self.docs[idx].path = own path
                 self.docs[idx].text = own text
+                self.docs[idx].line_starts = own starts
+                self.docs[idx].tokens.clear()
+                self.docs[idx].tokens_valid = false
                 if has_version {
                     self.docs[idx].version = version
                     self.docs[idx].has_version = true
@@ -94,22 +130,37 @@ struct Server {
                 self.docs[idx].fixes.clear()
                 self.docs[idx].symbols.clear()
                 self.docs[idx].bindings.clear()
+                self.docs[idx].binding_index.clear()
                 self.docs[idx].type_hints.clear()
+                self.docs[idx].type_hint_index.clear()
             case None:
+                idx := self.docs.len
+                if u := bytes_owned_string(uri) {
+                    self.uri_index.set(own u, idx)
+                }
+                if p := bytes_owned_string(path) {
+                    self.path_index.set(own p, idx)
+                }
                 doc := OpenDoc{
                     uri: own uri,
                     path: own path,
                     text: own text,
+                    line_starts: own starts,
+                    tokens: [..]Token{},
+                    tokens_valid: false,
                     version: version,
                     has_version: has_version,
                     needs_check: true,
                     has_bindings_field: false,
                     has_errors: false,
+                    diags: [..]LspDiag{},
                     fixes: [..]LspFix{},
                     symbols: [..]LspSymbol{},
                     checks: [..]LspCheck{},
                     bindings: [..]BindingType{},
+                    binding_index: Map[int, int].new(),
                     type_hints: [..]CachedTypeHint{},
+                    type_hint_index: Map[int, int].new(),
                 }
                 self.docs.push(own doc)
         }
@@ -117,8 +168,20 @@ struct Server {
 
     fn remove_doc(mut self, uri: []u8) {
         if idx := self.find_doc(uri) {
+            if u := bytes_utf8(self.docs[idx].uri) {
+                _ := self.uri_index.remove(u)
+            }
+            if p := bytes_utf8(self.docs[idx].path) {
+                _ := self.path_index.remove(p)
+            }
             if last_doc := self.docs.pop() {
                 if idx < self.docs.len {
+                    if lu := bytes_owned_string(last_doc.uri) {
+                        self.uri_index.set(own lu, idx)
+                    }
+                    if lp := bytes_owned_string(last_doc.path) {
+                        self.path_index.set(own lp, idx)
+                    }
                     self.docs[idx] = own last_doc
                 }
             }
@@ -127,6 +190,7 @@ struct Server {
 
     fn send_result(self, id_raw: []u8, result_json: []u8) {
         mut body := [..]u8{}
+        body.reserve(32 + id_raw.len + result_json.len)
         buf_push_bytes(mut body, `{"jsonrpc":"2.0","id":`)
         buf_push_bytes(mut body, id_raw)
         buf_push_bytes(mut body, `,"result":`)
@@ -147,15 +211,8 @@ struct Server {
         _ := write_message(self.out, body)
     }
 
-    fn publish_diagnostics(self, uri: []u8, has_version: bool, version: int, diags: []LspDiag) {
-        mut body := [..]u8{}
-        buf_push_bytes(mut body, `{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":`)
-        json_push_str(mut body, uri)
-        if has_version {
-            buf_push_bytes(mut body, `,"version":`)
-            buf_push_int(mut body, version)
-        }
-        buf_push_bytes(mut body, `,"diagnostics":[`)
+    fn append_diagnostics_json(mut body: [..]u8, diags: []LspDiag) {
+        body.push('[')
         for i in 0..diags.len {
             if i > 0 {
                 body.push(',')
@@ -171,8 +228,32 @@ struct Server {
             buf_push_int(mut body, d.end_char)
             buf_push_bytes(mut body, `}},"severity":`)
             buf_push_int(mut body, d.severity)
+            if d.code.len > 0 {
+                buf_push_bytes(mut body, `,"code":`)
+                json_push_str(mut body, d.code)
+            }
+            if d.code_href.len > 0 {
+                buf_push_bytes(mut body, `,"codeDescription":{"href":`)
+                json_push_str(mut body, d.code_href)
+                body.push('}')
+            }
             buf_push_bytes(mut body, `,"source":"denim","message":`)
             json_push_str(mut body, d.message)
+            if d.unnecessary || d.deprecated {
+                buf_push_bytes(mut body, `,"tags":[`)
+                mut tag_count := 0
+                if d.unnecessary {
+                    body.push('1')
+                    tag_count += 1
+                }
+                if d.deprecated {
+                    if tag_count > 0 {
+                        body.push(',')
+                    }
+                    body.push('2')
+                }
+                body.push(']')
+            }
             if d.related.len > 0 {
                 buf_push_bytes(mut body, `,"relatedInformation":[`)
                 for j in 0..d.related.len {
@@ -198,11 +279,24 @@ struct Server {
             }
             body.push('}')
         }
-        buf_push_bytes(mut body, `]}}`)
+        body.push(']')
+    }
+
+    fn publish_diagnostics(self, uri: []u8, has_version: bool, version: int, diags: []LspDiag) {
+        mut body := [..]u8{}
+        buf_push_bytes(mut body, `{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":`)
+        json_push_str(mut body, uri)
+        if has_version {
+            buf_push_bytes(mut body, `,"version":`)
+            buf_push_int(mut body, version)
+        }
+        buf_push_bytes(mut body, `,"diagnostics":`)
+        Server.append_diagnostics_json(mut body, diags)
+        buf_push_bytes(mut body, `}}`)
         _ := write_message(self.out, body)
     }
 
-    fn publish_line1_error(self, idx: int, message: []u8) {
+    fn publish_line1_error(mut self, idx: int, message: []u8) {
         mut diags := [..]LspDiag{}
         end_char := line_utf16_len(self.docs[idx].text, 1)
         d := LspDiag{
@@ -211,11 +305,40 @@ struct Server {
             end_line: 0,
             end_char: end_char,
             severity: 1,
+            code: [..]u8{},
+            code_href: [..]u8{},
+            unnecessary: false,
+            deprecated: false,
             message: bytes_clone(message),
             related: [..]LspRelated{},
         }
         diags.push(own d)
-        self.publish_diagnostics(self.docs[idx].uri, self.docs[idx].has_version, self.docs[idx].version, diags)
+        self.docs[idx].diags = own diags
+        self.publish_diagnostics(self.docs[idx].uri, self.docs[idx].has_version, self.docs[idx].version, self.docs[idx].diags)
+    }
+
+    fn handle_document_diagnostic(mut self, doc: JsonDoc, src: []u8, id_raw: []u8, params_idx: int) {
+        td := doc.obj_get(src, params_idx, "textDocument") or {
+            self.send_result(id_raw, `{"kind":"full","items":[]}`)
+            return
+        }
+        uri_idx := doc.obj_get(src, td, "uri") or {
+            self.send_result(id_raw, `{"kind":"full","items":[]}`)
+            return
+        }
+        uri := doc.node_string_bytes(src, uri_idx) or {
+            self.send_result(id_raw, `{"kind":"full","items":[]}`)
+            return
+        }
+        idx := self.ensure_doc_checked(uri) or {
+            self.send_result(id_raw, `{"kind":"full","items":[]}`)
+            return
+        }
+        mut out := [..]u8{}
+        buf_push_bytes(mut out, `{"kind":"full","items":`)
+        Server.append_diagnostics_json(mut out, self.docs[idx].diags)
+        out.push('}')
+        self.send_result(id_raw, out)
     }
 
     fn run_check_for_index(mut self, idx: int) {
@@ -230,6 +353,11 @@ struct Server {
                 self.docs[idx].fixes = own res.fixes
                 self.docs[idx].symbols = own res.symbols
                 self.docs[idx].bindings = own res.bindings
+                self.docs[idx].binding_index.clear()
+                for bi in 0..self.docs[idx].bindings.len {
+                    b := self.docs[idx].bindings[bi]
+                    self.docs[idx].binding_index.set(pos_key(b.line_1, b.col_1), bi)
+                }
                 self.docs[idx].has_bindings_field = res.has_bindings_field
                 self.docs[idx].has_errors = res.has_errors
                 // With errors the compiler reports no checks at all; keep the last ones.
@@ -239,7 +367,8 @@ struct Server {
                 if res.pkg_symbols.len > 0 {
                     self.pkg_symbols = own res.pkg_symbols
                 }
-                self.publish_diagnostics(self.docs[idx].uri, self.docs[idx].has_version, self.docs[idx].version, res.diags)
+                self.docs[idx].diags = own res.diags
+                self.publish_diagnostics(self.docs[idx].uri, self.docs[idx].has_version, self.docs[idx].version, self.docs[idx].diags)
             case Err(.BytesToString):
                 self.docs[idx].has_errors = true
                 eprint("denim-lsp: invalid UTF-8; skipping check")
@@ -533,6 +662,246 @@ struct Server {
         }
     }
 
+    fn handle_range_formatting(self, doc: JsonDoc, src: []u8, id_raw: []u8, params_idx: int) {
+        td := doc.obj_get(src, params_idx, "textDocument") or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        uri_idx := doc.obj_get(src, td, "uri") or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        uri := doc.node_string_bytes(src, uri_idx) or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        range_idx := doc.obj_get(src, params_idx, "range") or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        start_idx := doc.obj_get(src, range_idx, "start") or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        end_idx := doc.obj_get(src, range_idx, "end") or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        mut req_start_line := switch doc.obj_get(src, start_idx, "line") {
+            case Some(i): doc.node_int(src, i) or -1
+            case None: -1
+        }
+        mut req_end_line := switch doc.obj_get(src, end_idx, "line") {
+            case Some(i): doc.node_int(src, i) or -1
+            case None: -1
+        }
+        req_end_char := switch doc.obj_get(src, end_idx, "character") {
+            case Some(i): doc.node_int(src, i) or 0
+            case None: 0
+        }
+        if req_start_line < 0 || req_end_line < req_start_line {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        if req_end_char == 0 && req_end_line > req_start_line {
+            req_end_line -= 1
+        }
+        idx := self.find_doc(uri) or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        orig_text := self.docs[idx].text
+        orig_starts := line_starts(orig_text)
+        if orig_starts.len == 0 {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        if req_start_line >= orig_starts.len {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        if req_end_line >= orig_starts.len {
+            req_end_line = orig_starts.len - 1
+        }
+
+        formatted_opt := format_document(self.denim_bin, orig_text) or _ {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        formatted := formatted_opt or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        fmt_starts := line_starts(formatted)
+        if fmt_starts.len == 0 {
+            self.send_result(id_raw, "[]")
+            return
+        }
+
+        // Map [req_start_line..=req_end_line] onto formatted lines while keeping lines outside unchanged.
+        mut fmt_start_line := req_start_line
+        mut fmt_end_line := req_end_line
+        if fmt_starts.len != orig_starts.len {
+            // Match suffix lines after req_end_line so edits stay bounded to the selection.
+            suffix_lines := orig_starts.len - 1 - req_end_line
+            if fmt_starts.len > suffix_lines {
+                fmt_end_line = fmt_starts.len - 1 - suffix_lines
+            } else {
+                self.send_result(id_raw, "[]")
+                return
+            }
+            if fmt_start_line > fmt_end_line || fmt_start_line >= fmt_starts.len {
+                self.send_result(id_raw, "[]")
+                return
+            }
+        }
+
+        orig_seg_start := orig_starts[req_start_line]
+        orig_seg_end := if req_end_line + 1 < orig_starts.len then orig_starts[req_end_line + 1] else orig_text.len
+        fmt_seg_start := fmt_starts[fmt_start_line]
+        fmt_seg_end := if fmt_end_line + 1 < fmt_starts.len then fmt_starts[fmt_end_line + 1] else formatted.len
+
+        orig_slice := orig_text[orig_seg_start..orig_seg_end]
+        fmt_slice := formatted[fmt_seg_start..fmt_seg_end]
+        if bytes_eq(orig_slice, fmt_slice) {
+            self.send_result(id_raw, "[]")
+            return
+        }
+
+        end_pos := offset_to_lsp_pos(orig_text, orig_starts, orig_seg_end)
+        mut out := [..]u8{}
+        buf_push_bytes(mut out, `[{"range":{"start":{"line":`)
+        buf_push_int(mut out, req_start_line)
+        buf_push_bytes(mut out, `,"character":0},"end":{"line":`)
+        buf_push_int(mut out, end_pos.line)
+        buf_push_bytes(mut out, `,"character":`)
+        buf_push_int(mut out, end_pos.character)
+        buf_push_bytes(mut out, `}},"newText":`)
+        json_push_str(mut out, fmt_slice)
+        buf_push_bytes(mut out, `}]`)
+        self.send_result(id_raw, out)
+    }
+
+    fn handle_on_type_formatting(self, doc: JsonDoc, src: []u8, id_raw: []u8, params_idx: int) {
+        td := doc.obj_get(src, params_idx, "textDocument") or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        uri_idx := doc.obj_get(src, td, "uri") or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        uri := doc.node_string_bytes(src, uri_idx) or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        pos_idx := doc.obj_get(src, params_idx, "position") or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        pos_line := switch doc.obj_get(src, pos_idx, "line") {
+            case Some(i): doc.node_int(src, i) or -1
+            case None: -1
+        }
+        pos_char := switch doc.obj_get(src, pos_idx, "character") {
+            case Some(i): doc.node_int(src, i) or -1
+            case None: -1
+        }
+        ch_idx := doc.obj_get(src, params_idx, "ch") or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        ch := doc.node_string_bytes(src, ch_idx) or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        if pos_line < 0 || pos_char < 0 {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        idx := self.find_doc(uri) or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        text := self.docs[idx].text
+        starts := line_starts(text)
+
+        // 1. Continue `///` doc comments on Enter.
+        if bytes_eq(ch, "\n") && pos_line > 0 && pos_line < starts.len {
+            prev_s := starts[pos_line - 1]
+            prev_e := starts[pos_line]
+            mut ws_end := prev_s
+            for ws_end < prev_e && (text[ws_end] == ' ' || text[ws_end] == '\t') {
+                ws_end += 1
+            }
+            if ws_end + 3 <= prev_e && bytes_eq(text[ws_end..ws_end + 3], "///") {
+                cur_s := starts[pos_line]
+                cur_e := if pos_line + 1 < starts.len then starts[pos_line + 1] else text.len
+                mut cur_ws := cur_s
+                for cur_ws < cur_e && (text[cur_ws] == ' ' || text[cur_ws] == '\t') {
+                    cur_ws += 1
+                }
+                // Don't double-insert if the line already starts with `///`.
+                if cur_ws + 3 <= cur_e && bytes_eq(text[cur_ws..cur_ws + 3], "///") {
+                    self.send_result(id_raw, "[]")
+                    return
+                }
+                mut insert_text := [..]u8{}
+                buf_push_bytes(mut insert_text, text[prev_s..ws_end])
+                buf_push_bytes(mut insert_text, "/// ")
+                mut out := [..]u8{}
+                buf_push_bytes(mut out, `[{"range":{"start":{"line":`)
+                buf_push_int(mut out, pos_line)
+                buf_push_bytes(mut out, `,"character":0},"end":{"line":`)
+                buf_push_int(mut out, pos_line)
+                buf_push_bytes(mut out, `,"character":`)
+                buf_push_int(mut out, pos_char)
+                buf_push_bytes(mut out, `}},"newText":`)
+                json_push_str(mut out, insert_text)
+                buf_push_bytes(mut out, `}]`)
+                self.send_result(id_raw, out)
+                return
+            }
+            self.send_result(id_raw, "[]")
+            return
+        }
+
+        // 2. Re-indent closing `}` line via `denim fmt --stdin`.
+        if bytes_eq(ch, `}`) && pos_line < starts.len {
+            formatted_opt := format_document(self.denim_bin, text) or _ {
+                self.send_result(id_raw, "[]")
+                return
+            }
+            formatted := formatted_opt or {
+                self.send_result(id_raw, "[]")
+                return
+            }
+            fmt_starts := line_starts(formatted)
+            if fmt_starts.len == starts.len && pos_line < fmt_starts.len {
+                os := starts[pos_line]
+                oe := if pos_line + 1 < starts.len then starts[pos_line + 1] else text.len
+                fs_off := fmt_starts[pos_line]
+                fe_off := if pos_line + 1 < fmt_starts.len then fmt_starts[pos_line + 1] else formatted.len
+                if !bytes_eq(text[os..oe], formatted[fs_off..fe_off]) {
+                    end_pos := offset_to_lsp_pos(text, starts, oe)
+                    mut out := [..]u8{}
+                    buf_push_bytes(mut out, `[{"range":{"start":{"line":`)
+                    buf_push_int(mut out, pos_line)
+                    buf_push_bytes(mut out, `,"character":0},"end":{"line":`)
+                    buf_push_int(mut out, end_pos.line)
+                    buf_push_bytes(mut out, `,"character":`)
+                    buf_push_int(mut out, end_pos.character)
+                    buf_push_bytes(mut out, `}},"newText":`)
+                    json_push_str(mut out, formatted[fs_off..fe_off])
+                    buf_push_bytes(mut out, `}]`)
+                    self.send_result(id_raw, out)
+                    return
+                }
+            }
+        }
+        self.send_result(id_raw, "[]")
+    }
+
     fn handle_document_symbol(mut self, doc: JsonDoc, src: []u8, id_raw: []u8, params_idx: int) {
         td := doc.obj_get(src, params_idx, "textDocument") or {
             self.send_result(id_raw, "[]")
@@ -627,7 +996,11 @@ struct Server {
     }
 
     fn handle_code_action(mut self, doc: JsonDoc, src: []u8, id_raw: []u8, params_idx: int) {
-        if !code_action_wants_quickfix(doc, src, params_idx) {
+        wants_quickfix := code_action_wants_kind(doc, src, params_idx, "quickfix")
+        wants_rewrite := code_action_wants_kind(doc, src, params_idx, "refactor.rewrite")
+        wants_extract := code_action_wants_kind(doc, src, params_idx, "refactor.extract")
+        wants_organize := code_action_wants_kind(doc, src, params_idx, "source.organizeImports")
+        if !wants_quickfix && !wants_rewrite && !wants_extract && !wants_organize {
             self.send_result(id_raw, "[]")
             return
         }
@@ -679,84 +1052,148 @@ struct Server {
         mut out := [..]u8{}
         out.push('[')
         mut emitted := 0
-        for i in 0..self.docs[idx].fixes.len {
-            fx := self.docs[idx].fixes[i]
-            if ranges_overlap(
-                fx.diag_start_line,
-                fx.diag_start_char,
-                fx.diag_end_line,
-                fx.diag_end_char,
-                rsl,
-                rsc,
-                rel,
-                rec,
-            ) {
-                if emitted > 0 {
-                    out.push(',')
-                }
-                emitted += 1
-                buf_push_bytes(mut out, `{"title":`)
-                json_push_str(mut out, fx.title)
-                buf_push_bytes(mut out, `,"kind":"quickfix","edit":{"changes":{`)
-                json_push_str(mut out, fx.target_uri)
-                buf_push_bytes(mut out, `:[{"range":{"start":{"line":`)
-                buf_push_int(mut out, fx.edit_start_line)
-                buf_push_bytes(mut out, `,"character":`)
-                buf_push_int(mut out, fx.edit_start_char)
-                buf_push_bytes(mut out, `},"end":{"line":`)
-                buf_push_int(mut out, fx.edit_end_line)
-                buf_push_bytes(mut out, `,"character":`)
-                buf_push_int(mut out, fx.edit_end_char)
-                buf_push_bytes(mut out, `}},"newText":`)
-                json_push_str(mut out, fx.new_text)
-                buf_push_bytes(mut out, `}]}}}`)
-            }
-        }
-
-        // "claim `Show` here" and "guard with `if ...`" come from `denim check --json --actions`.
-        // Only a line that declares a type or a method, or has a check with a known guard, can be
-        // offered one, so the others cost no query.
-        mut query_char := rsc
-        mut wants_query := line_declares_type_or_fn(self.docs[idx].text, rsl)
-        if !wants_query {
-            if ci := guarded_check_near(self.docs[idx].checks, rsl, rsc) {
-                query_char = self.docs[idx].checks[ci].character
-                wants_query = true
-            }
-        }
-        query_col_1 := utf16_char_to_utf8_col(self.docs[idx].text, rsl, query_char)
-        if !wants_query {
-            out.push(']')
-            self.send_result(id_raw, out)
-            return
-        }
-        switch actions_document(self.denim_bin, self.docs[idx].path, self.docs[idx].text, rsl + 1, query_col_1) {
-            case Ok(actions):
-                for i in 0..actions.len {
-                    a := actions[i]
+        if wants_quickfix {
+            for i in 0..self.docs[idx].fixes.len {
+                fx := self.docs[idx].fixes[i]
+                if ranges_overlap(
+                    fx.diag_start_line,
+                    fx.diag_start_char,
+                    fx.diag_end_line,
+                    fx.diag_end_char,
+                    rsl,
+                    rsc,
+                    rel,
+                    rec,
+                ) {
                     if emitted > 0 {
                         out.push(',')
                     }
                     emitted += 1
-                    edit_char := utf8_col_to_utf16(self.docs[idx].text, a.line_1, a.col_1)
                     buf_push_bytes(mut out, `{"title":`)
-                    json_push_str(mut out, a.title)
+                    json_push_str(mut out, fx.title)
                     buf_push_bytes(mut out, `,"kind":"quickfix","edit":{"changes":{`)
-                    json_push_str(mut out, uri)
+                    json_push_str(mut out, fx.target_uri)
                     buf_push_bytes(mut out, `:[{"range":{"start":{"line":`)
-                    buf_push_int(mut out, a.line_1 - 1)
+                    buf_push_int(mut out, fx.edit_start_line)
                     buf_push_bytes(mut out, `,"character":`)
-                    buf_push_int(mut out, edit_char)
+                    buf_push_int(mut out, fx.edit_start_char)
                     buf_push_bytes(mut out, `},"end":{"line":`)
-                    buf_push_int(mut out, a.end_line_1 - 1)
+                    buf_push_int(mut out, fx.edit_end_line)
                     buf_push_bytes(mut out, `,"character":`)
-                    buf_push_int(mut out, utf8_col_to_utf16(self.docs[idx].text, a.end_line_1, a.end_col_1))
+                    buf_push_int(mut out, fx.edit_end_char)
                     buf_push_bytes(mut out, `}},"newText":`)
-                    json_push_str(mut out, a.new_text)
+                    json_push_str(mut out, fx.new_text)
                     buf_push_bytes(mut out, `}]}}}`)
                 }
-            case Err(_):
+            }
+
+            // "claim `Show` here" and "guard with `if ...`" come from `denim check --json --actions`.
+            mut query_char := rsc
+            mut wants_query := line_declares_type_or_fn(self.docs[idx].text, rsl)
+            if !wants_query {
+                if ci := guarded_check_near(self.docs[idx].checks, rsl, rsc) {
+                    query_char = self.docs[idx].checks[ci].character
+                    wants_query = true
+                }
+            }
+            if wants_query {
+                query_col_1 := utf16_char_to_utf8_col(self.docs[idx].text, rsl, query_char)
+                switch actions_document(self.denim_bin, self.docs[idx].path, self.docs[idx].text, rsl + 1, query_col_1) {
+                    case Ok(actions):
+                        for i in 0..actions.len {
+                            a := actions[i]
+                            if emitted > 0 {
+                                out.push(',')
+                            }
+                            emitted += 1
+                            edit_char := utf8_col_to_utf16(self.docs[idx].text, a.line_1, a.col_1)
+                            buf_push_bytes(mut out, `{"title":`)
+                            json_push_str(mut out, a.title)
+                            buf_push_bytes(mut out, `,"kind":"quickfix","edit":{"changes":{`)
+                            json_push_str(mut out, uri)
+                            buf_push_bytes(mut out, `:[{"range":{"start":{"line":`)
+                            buf_push_int(mut out, a.line_1 - 1)
+                            buf_push_bytes(mut out, `,"character":`)
+                            buf_push_int(mut out, edit_char)
+                            buf_push_bytes(mut out, `},"end":{"line":`)
+                            buf_push_int(mut out, a.end_line_1 - 1)
+                            buf_push_bytes(mut out, `,"character":`)
+                            buf_push_int(mut out, utf8_col_to_utf16(self.docs[idx].text, a.end_line_1, a.end_col_1))
+                            buf_push_bytes(mut out, `}},"newText":`)
+                            json_push_str(mut out, a.new_text)
+                            buf_push_bytes(mut out, `}]}}}`)
+                        }
+                    case Err(_):
+                }
+            }
         }
+
+        if wants_rewrite {
+            if inv := compute_invert_if_else_edit(self.docs[idx].text, rsl) {
+                if emitted > 0 {
+                    out.push(',')
+                }
+                emitted += 1
+                buf_push_bytes(mut out, `{"title":"Invert if/else","kind":"refactor.rewrite","edit":{"changes":{`)
+                json_push_str(mut out, uri)
+                buf_push_bytes(mut out, `:[{"range":{"start":{"line":`)
+                buf_push_int(mut out, inv.start_line)
+                buf_push_bytes(mut out, `,"character":`)
+                buf_push_int(mut out, inv.start_char)
+                buf_push_bytes(mut out, `},"end":{"line":`)
+                buf_push_int(mut out, inv.end_line)
+                buf_push_bytes(mut out, `,"character":`)
+                buf_push_int(mut out, inv.end_char)
+                buf_push_bytes(mut out, `}},"newText":`)
+                json_push_str(mut out, inv.new_text)
+                buf_push_bytes(mut out, `}]}}}`)
+            }
+        }
+
+        if wants_extract {
+            if ext := compute_extract_local_edit(self.docs[idx].text, rsl, rsc, rel, rec) {
+                if emitted > 0 {
+                    out.push(',')
+                }
+                emitted += 1
+                buf_push_bytes(mut out, `{"title":"Extract into local variable","kind":"refactor.extract","edit":{"changes":{`)
+                json_push_str(mut out, uri)
+                buf_push_bytes(mut out, `:[{"range":{"start":{"line":`)
+                buf_push_int(mut out, ext.start_line)
+                buf_push_bytes(mut out, `,"character":`)
+                buf_push_int(mut out, ext.start_char)
+                buf_push_bytes(mut out, `},"end":{"line":`)
+                buf_push_int(mut out, ext.end_line)
+                buf_push_bytes(mut out, `,"character":`)
+                buf_push_int(mut out, ext.end_char)
+                buf_push_bytes(mut out, `}},"newText":`)
+                json_push_str(mut out, ext.new_text)
+                buf_push_bytes(mut out, `}]}}}`)
+            }
+        }
+
+        if wants_organize {
+            if org := compute_organize_imports_edit(self.docs[idx].text) {
+                if emitted > 0 {
+                    out.push(',')
+                }
+                emitted += 1
+                buf_push_bytes(mut out, `{"title":"Organize imports","kind":"source.organizeImports","edit":{"changes":{`)
+                json_push_str(mut out, uri)
+                buf_push_bytes(mut out, `:[{"range":{"start":{"line":`)
+                buf_push_int(mut out, org.start_line)
+                buf_push_bytes(mut out, `,"character":`)
+                buf_push_int(mut out, org.start_char)
+                buf_push_bytes(mut out, `},"end":{"line":`)
+                buf_push_int(mut out, org.end_line)
+                buf_push_bytes(mut out, `,"character":`)
+                buf_push_int(mut out, org.end_char)
+                buf_push_bytes(mut out, `}},"newText":`)
+                json_push_str(mut out, org.new_text)
+                buf_push_bytes(mut out, `}]}}}`)
+            }
+        }
+
         out.push(']')
         self.send_result(id_raw, out)
     }
@@ -804,14 +1241,14 @@ struct Server {
 
         // The check at the cursor, shown under the sema hover.
         mut chk_md := [..]u8{}
-        append_hover_check_at(mut chk_md, self.docs[idx].text, self.docs[idx].checks, pos_line, pos_char)
+        append_hover_check_at(mut chk_md, self.docs[idx].text, self.docs[idx].line_starts, self.docs[idx].checks, pos_line, pos_char)
 
         // 1. Sema/prover hover from `denim check --json --hover`.
         line_1 := pos_line + 1
         col_1 := utf16_char_to_utf8_col(self.docs[idx].text, pos_line, pos_char)
         switch hover_or_recover(self.denim_bin, self.docs[idx].path, self.docs[idx].text, line_1, col_1, self.docs[idx].has_errors) {
             case Ok(Some(info)):
-                hovered := hovered_source(self.docs[idx].text, info)
+                hovered := hovered_source(self.docs[idx].text, self.docs[idx].line_starts, info)
                 // Above a check, the type of a literal index says nothing about the check.
                 if chk_md.len == 0 || !is_literal_source(hovered) {
                     append_sema_hover(mut md, info, expression_label(hovered, info.code))
@@ -864,6 +1301,93 @@ struct Server {
         self.send_result(id_raw, out)
     }
 
+    fn append_postfix_completions(
+        mut out: [..]u8
+        initial_emitted: int
+        text: []u8
+        pos_line: int
+        pos_char: int
+        existing: []LspCompItem
+    ) {
+        mut emitted := initial_emitted
+        cursor_off := line_utf16_to_byte_offset(text, pos_line, pos_char)
+        pf := find_postfix_target_at_offset(text, pos_line, cursor_off) or {
+            return
+        }
+        labels := ["if", "switch", "return", "own", "mut", "for", "dbg"]
+        details := [
+            `if <expr> { ... }`,
+            `switch <expr> { ... }`,
+            `return <expr>`,
+            `own <expr>`,
+            `mut <expr>`,
+            `for _ in <expr> { ... }`,
+            `eprint("{<expr>}")`,
+        ]
+        for pi in 0..labels.len {
+            lbl := labels[pi]
+            if pf.suffix.len > 0 && !bytes_starts_with(lbl, pf.suffix) {
+                continue
+            }
+            // Don't duplicate a label already returned by the compiler.
+            mut dup := false
+            for ei in 0..existing.len {
+                if bytes_eq(existing[ei].label, lbl) {
+                    dup = true
+                    break
+                }
+            }
+            if dup {
+                continue
+            }
+            mut snip := [..]u8{}
+            if pi == 0 {
+                buf_push_bytes(mut snip, "if ")
+                buf_push_bytes(mut snip, pf.expr)
+                buf_push_bytes(mut snip, " \{\n    $0\n\}")
+            } else if pi == 1 {
+                buf_push_bytes(mut snip, "switch ")
+                buf_push_bytes(mut snip, pf.expr)
+                buf_push_bytes(mut snip, " \{\n    case $1: $0\n\}")
+            } else if pi == 2 {
+                buf_push_bytes(mut snip, "return ")
+                buf_push_bytes(mut snip, pf.expr)
+                buf_push_bytes(mut snip, "$0")
+            } else if pi == 3 {
+                buf_push_bytes(mut snip, "own ")
+                buf_push_bytes(mut snip, pf.expr)
+                buf_push_bytes(mut snip, "$0")
+            } else if pi == 4 {
+                buf_push_bytes(mut snip, "mut ")
+                buf_push_bytes(mut snip, pf.expr)
+                buf_push_bytes(mut snip, "$0")
+            } else if pi == 5 {
+                buf_push_bytes(mut snip, "for $1 in ")
+                buf_push_bytes(mut snip, pf.expr)
+                buf_push_bytes(mut snip, " \{\n    $0\n\}")
+            } else {
+                buf_push_bytes(mut snip, `eprint("{`)
+                buf_push_bytes(mut snip, pf.expr)
+                buf_push_bytes(mut snip, `}")$0`)
+            }
+            mut sort_key := [..]u8{}
+            buf_push_bytes(mut sort_key, "zz_postfix_")
+            buf_push_bytes(mut sort_key, lbl)
+            comp := LspCompItem{
+                label: bytes_clone(lbl),
+                kind: 15,
+                detail: bytes_clone(details[pi]),
+                doc: [..]u8{},
+                sort_text: own sort_key,
+                snippet: own snip,
+                replace_start: pf.replace_start_col_1,
+                import_path: [..]u8{},
+            }
+            push_completion_item(mut out, emitted, text, pos_line, pos_char, comp)
+            emitted += 1
+        }
+    }
+
     fn handle_completion(mut self, doc: JsonDoc, src: []u8, id_raw: []u8, params_idx: int) {
         td := doc.obj_get(src, params_idx, "textDocument") or {
             self.send_result(id_raw, "[]")
@@ -903,11 +1427,89 @@ struct Server {
                     item := items[i]
                     push_completion_item(mut out, i, self.docs[idx].text, pos_line, pos_char, item)
                 }
+                Server.append_postfix_completions(mut out, items.len, self.docs[idx].text, pos_line, pos_char, items)
                 out.push(']')
                 self.send_result(id_raw, out)
             case Err(_):
-                self.send_result(id_raw, "[]")
+                mut out := [..]u8{}
+                out.push('[')
+                empty := [..]LspCompItem{}
+                Server.append_postfix_completions(mut out, 0, self.docs[idx].text, pos_line, pos_char, empty)
+                out.push(']')
+                self.send_result(id_raw, out)
         }
+    }
+
+    fn handle_completion_resolve(self, doc: JsonDoc, src: []u8, id_raw: []u8, params_idx: int) {
+        // If documentation is already present, return the item unchanged.
+        if doc.obj_get(src, params_idx, "documentation") != None {
+            self.send_result(id_raw, doc.node_json_token(src, params_idx))
+            return
+        }
+        lbl_idx := doc.obj_get(src, params_idx, "label") or {
+            self.send_result(id_raw, doc.node_json_token(src, params_idx))
+            return
+        }
+        label := doc.node_string_bytes(src, lbl_idx) or {
+            self.send_result(id_raw, doc.node_json_token(src, params_idx))
+            return
+        }
+        // Look up matching package symbol to attach signature + doc comment if available.
+        mut found_doc := [..]u8{}
+        mut found_detail := [..]u8{}
+        for i in 0..self.pkg_symbols.len {
+            ps := self.pkg_symbols[i]
+            if bytes_eq(ps.name, label) {
+                found_detail = bytes_clone(ps.detail)
+                if ftext := self.read_doc_or_disk(ps.file) {
+                    starts := line_starts(ftext)
+                    if ps.start_line > 0 && ps.start_line < starts.len {
+                        // Collect contiguous leading `//` or `///` comment lines above the symbol.
+                        mut first_doc_line := ps.start_line
+                        for first_doc_line > 0 {
+                            ls := starts[first_doc_line - 1]
+                            le := starts[first_doc_line]
+                            trimmed := trim_leading_ascii_ws(ftext[ls..le])
+                            if bytes_starts_with(trimmed, "//") {
+                                first_doc_line -= 1
+                            } else {
+                                break
+                            }
+                        }
+                        for ln in first_doc_line..ps.start_line {
+                            ls := starts[ln]
+                            le := starts[ln + 1]
+                            raw_trim := trim_trailing_ascii_ws(trim_leading_ascii_ws(ftext[ls..le]))
+                            doc_line := if bytes_starts_with(raw_trim, "///") then trim_leading_ascii_ws(raw_trim[3..raw_trim.len]) else if bytes_starts_with(raw_trim, "//") then trim_leading_ascii_ws(raw_trim[2..raw_trim.len]) else raw_trim
+                            if found_doc.len > 0 {
+                                found_doc.push('\n')
+                            }
+                            buf_push_bytes(mut found_doc, doc_line)
+                        }
+                    }
+                }
+                break
+            }
+        }
+        raw := doc.node_json_token(src, params_idx)
+        if (found_doc.len == 0 && found_detail.len == 0) || raw.len < 2 || raw[raw.len - 1] != '}' {
+            self.send_result(id_raw, raw)
+            return
+        }
+        has_detail := doc.obj_get(src, params_idx, "detail") != None
+        mut out := [..]u8{}
+        buf_push_bytes(mut out, raw[0..raw.len - 1])
+        if !has_detail && found_detail.len > 0 {
+            buf_push_bytes(mut out, `,"detail":`)
+            json_push_str(mut out, found_detail)
+        }
+        if found_doc.len > 0 {
+            buf_push_bytes(mut out, `,"documentation":{"kind":"markdown","value":`)
+            json_push_str(mut out, found_doc)
+            out.push('}')
+        }
+        out.push('}')
+        self.send_result(id_raw, out)
     }
 
     fn resolve_std_use_file(self, doc_path: []u8, pkg_name: []u8) -> Option[[..]u8] {
@@ -932,14 +1534,27 @@ struct Server {
                 continue
             }
             mut def_src := [..]u8{}
+            mut probe_line := 3
+            mut probe_col := col_1
             buf_push_bytes(mut def_src, "use std.")
             buf_push_bytes(mut def_src, pkg_name)
-            buf_push_bytes(mut def_src, "\nfn __denim_lsp_probe() \{\n    _ := ")
-            buf_push_bytes(mut def_src, pkg_name)
-            def_src.push('.')
-            buf_push_bytes(mut def_src, item.label)
-            buf_push_bytes(mut def_src, "\n\}\n")
-            switch definition_document(self.denim_bin, doc_path, def_src, 3, col_1) {
+            if item.kind == 22 || item.kind == 13 || item.kind == 8 {
+                // Struct / Enum / Interface: probe in type position so type-only std packages (like std.fmt) resolve.
+                buf_push_bytes(mut def_src, "\nfn __denim_lsp_probe(_: ")
+                buf_push_bytes(mut def_src, pkg_name)
+                def_src.push('.')
+                buf_push_bytes(mut def_src, item.label)
+                buf_push_bytes(mut def_src, ") \{\}\n")
+                probe_line = 2
+                probe_col = 26 + pkg_name.len
+            } else {
+                buf_push_bytes(mut def_src, "\nfn __denim_lsp_probe() \{\n    _ := ")
+                buf_push_bytes(mut def_src, pkg_name)
+                def_src.push('.')
+                buf_push_bytes(mut def_src, item.label)
+                buf_push_bytes(mut def_src, "\n\}\n")
+            }
+            switch definition_document(self.denim_bin, doc_path, def_src, probe_line, probe_col) {
                 case Ok(Some(loc)):
                     if loc.file.len > 0 && !bytes_eq(loc.file, doc_path) {
                         return loc.file
@@ -1058,6 +1673,339 @@ struct Server {
             case Err(_):
                 self.send_result(id_raw, "null")
         }
+    }
+
+    fn find_concept_declaration_json(self, primary_path: []u8, ctx: MethodImplContext) -> Option[[..]u8] {
+        cand_files := self.collect_candidate_files(primary_path)
+        mut claimed_out := [..]u8{}
+        mut claimed_count := 0
+        mut claimed_single := [..]u8{}
+
+        mut all_out := [..]u8{}
+        mut all_count := 0
+        mut all_single := [..]u8{}
+
+        claimed_out.push('[')
+        all_out.push('[')
+
+        for fi in 0..cand_files.len {
+            fpath := cand_files[fi]
+            ftext := self.read_doc_or_disk(fpath) or {
+                continue
+            }
+            matches := scan_concept_method_declarations(ftext, ctx.method_name)
+            if matches.len == 0 {
+                continue
+            }
+            furi := switch self.find_doc_by_path(fpath) {
+                case Some(oi): bytes_clone(self.docs[oi].uri)
+                case None: path_to_uri(fpath)
+            }
+            for mi in 0..matches.len {
+                m := matches[mi]
+                mut loc_json := [..]u8{}
+                buf_push_bytes(mut loc_json, `{"uri":`)
+                json_push_str(mut loc_json, furi)
+                buf_push_bytes(mut loc_json, `,"range":{"start":{"line":`)
+                buf_push_int(mut loc_json, m.start_line)
+                buf_push_bytes(mut loc_json, `,"character":`)
+                buf_push_int(mut loc_json, m.start_char)
+                buf_push_bytes(mut loc_json, `},"end":{"line":`)
+                buf_push_int(mut loc_json, m.end_line)
+                buf_push_bytes(mut loc_json, `,"character":`)
+                buf_push_int(mut loc_json, m.end_char)
+                buf_push_bytes(mut loc_json, `}}}`)
+
+                // Check if this concept is explicitly claimed by the struct/enum.
+                mut is_claimed := false
+                for ci in 0..ctx.claims.len {
+                    if bytes_eq(ctx.claims[ci], m.concept_name) {
+                        is_claimed = true
+                        break
+                    }
+                }
+                if is_claimed {
+                    if claimed_count == 0 {
+                        claimed_single = bytes_clone(loc_json)
+                    } else {
+                        claimed_out.push(',')
+                    }
+                    claimed_count += 1
+                    buf_push_bytes(mut claimed_out, loc_json)
+                }
+
+                if all_count == 0 {
+                    all_single = bytes_clone(loc_json)
+                } else {
+                    all_out.push(',')
+                }
+                all_count += 1
+                buf_push_bytes(mut all_out, loc_json)
+            }
+        }
+
+        if claimed_count == 1 {
+            return claimed_single
+        }
+        if claimed_count > 1 {
+            claimed_out.push(']')
+            return claimed_out
+        }
+        if all_count == 1 {
+            return all_single
+        }
+        if all_count > 1 {
+            all_out.push(']')
+            return all_out
+        }
+        return None
+    }
+
+    fn handle_declaration(self, doc: JsonDoc, src: []u8, id_raw: []u8, params_idx: int) {
+        td := doc.obj_get(src, params_idx, "textDocument") or {
+            self.send_result(id_raw, "null")
+            return
+        }
+        uri_idx := doc.obj_get(src, td, "uri") or {
+            self.send_result(id_raw, "null")
+            return
+        }
+        uri := doc.node_string_bytes(src, uri_idx) or {
+            self.send_result(id_raw, "null")
+            return
+        }
+        pos_idx := doc.obj_get(src, params_idx, "position") or {
+            self.send_result(id_raw, "null")
+            return
+        }
+        pos_line := switch doc.obj_get(src, pos_idx, "line") {
+            case Some(i): doc.node_int(src, i) or -1
+            case None: -1
+        }
+        pos_char := switch doc.obj_get(src, pos_idx, "character") {
+            case Some(i): doc.node_int(src, i) or -1
+            case None: -1
+        }
+        if pos_line < 0 || pos_char < 0 {
+            self.send_result(id_raw, "null")
+            return
+        }
+        idx := self.find_doc(uri) or {
+            self.send_result(id_raw, "null")
+            return
+        }
+        cursor_off := line_utf16_to_byte_offset(self.docs[idx].text, pos_line, pos_char)
+
+        // 1. If cursor is directly on a concrete method inside a struct/enum, jump to its concept declaration.
+        if mctx := find_method_impl_context_at_offset(self.docs[idx].text, cursor_off) {
+            if decl_json := self.find_concept_declaration_json(self.docs[idx].path, mctx) {
+                self.send_result(id_raw, decl_json)
+                return
+            }
+        }
+
+        // 2. If cursor is on a `use` import, resolve it like definition.
+        if use_target := find_use_import_at_offset(self.docs[idx].text, cursor_off) {
+            target_opt := if use_target.is_std then self.resolve_std_use_file(self.docs[idx].path, use_target.name) else resolve_local_dep_use_target(self.docs[idx].path, use_target.name)
+            switch target_opt {
+                case Some(target_file):
+                    target_uri := switch self.find_doc_by_path(target_file) {
+                        case Some(target_idx): bytes_clone(self.docs[target_idx].uri)
+                        case None: path_to_uri(target_file)
+                    }
+                    mut out := [..]u8{}
+                    buf_push_bytes(mut out, `{"uri":`)
+                    json_push_str(mut out, target_uri)
+                    buf_push_bytes(mut out, `,"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}}}`)
+                    self.send_result(id_raw, out)
+                case None:
+                    self.send_result(id_raw, "null")
+            }
+            return
+        }
+
+        // 3. Ask compiler for definition; if it points to a concrete struct/enum method with a concept declaration, jump to the concept declaration.
+        line_1 := pos_line + 1
+        col_1 := utf16_char_to_utf8_col(self.docs[idx].text, pos_line, pos_char)
+        switch definition_document(self.denim_bin, self.docs[idx].path, self.docs[idx].text, line_1, col_1) {
+            case Ok(Some(loc)):
+                sl := if loc.line_1 > 0 then loc.line_1 - 1 else 0
+                mut el := if loc.end_line_1 > 0 then loc.end_line_1 - 1 else sl
+                mut sc := 0
+                mut ec := 0
+                mut target_uri := [..]u8{}
+                mut target_text := [..]u8{}
+                mut has_target_text := false
+                if bytes_eq(self.docs[idx].path, loc.file) {
+                    target_uri = bytes_clone(self.docs[idx].uri)
+                    sc = utf8_col_to_utf16(self.docs[idx].text, loc.line_1, loc.col_1)
+                    ec = utf8_col_to_utf16(self.docs[idx].text, loc.end_line_1, loc.end_col_1)
+                    target_text = bytes_clone(self.docs[idx].text)
+                    has_target_text = true
+                } else {
+                    switch self.find_doc_by_path(loc.file) {
+                        case Some(target_idx):
+                            target_uri = bytes_clone(self.docs[target_idx].uri)
+                            sc = utf8_col_to_utf16(self.docs[target_idx].text, loc.line_1, loc.col_1)
+                            ec = utf8_col_to_utf16(self.docs[target_idx].text, loc.end_line_1, loc.end_col_1)
+                            target_text = bytes_clone(self.docs[target_idx].text)
+                            has_target_text = true
+                        case None:
+                            target_uri = path_to_uri(loc.file)
+                            switch read_external_file(loc.file) {
+                                case Some(ext_text):
+                                    sc = utf8_col_to_utf16(ext_text, loc.line_1, loc.col_1)
+                                    ec = utf8_col_to_utf16(ext_text, loc.end_line_1, loc.end_col_1)
+                                    target_text = bytes_clone(ext_text)
+                                    has_target_text = true
+                                case None:
+                                    sc = if loc.col_1 > 0 then loc.col_1 - 1 else 0
+                                    ec = if loc.end_col_1 > 0 then loc.end_col_1 - 1 else sc
+                            }
+                    }
+                }
+                if has_target_text {
+                    def_off := line_utf16_to_byte_offset(target_text, sl, sc)
+                    if mctx := find_method_impl_context_at_offset(target_text, def_off) {
+                        if decl_json := self.find_concept_declaration_json(loc.file, mctx) {
+                            self.send_result(id_raw, decl_json)
+                            return
+                        }
+                    }
+                }
+                if el < sl {
+                    el = sl
+                    ec = sc
+                } else if el == sl && ec < sc {
+                    ec = sc
+                }
+                mut out := [..]u8{}
+                buf_push_bytes(mut out, `{"uri":`)
+                json_push_str(mut out, target_uri)
+                buf_push_bytes(mut out, `,"range":{"start":{"line":`)
+                buf_push_int(mut out, sl)
+                buf_push_bytes(mut out, `,"character":`)
+                buf_push_int(mut out, sc)
+                buf_push_bytes(mut out, `},"end":{"line":`)
+                buf_push_int(mut out, el)
+                buf_push_bytes(mut out, `,"character":`)
+                buf_push_int(mut out, ec)
+                buf_push_bytes(mut out, `}}}`)
+                self.send_result(id_raw, out)
+                return
+            case Ok(None):
+                // Fall through to extern scan fallback.
+            case Err(_):
+                // Fall through to extern scan fallback.
+        }
+
+        // 4. Fallback: scan workspace for `extern` function declarations matching the identifier under cursor.
+        tokens := scan_tokens(self.docs[idx].text)
+        if tok_idx := find_ident_at_offset(self.docs[idx].text, tokens, cursor_off) {
+            target_name := bytes_clone(self.docs[idx].text[tokens[tok_idx].start..tokens[tok_idx].end])
+            cand_files := self.collect_candidate_files(self.docs[idx].path)
+            for fi in 0..cand_files.len {
+                fpath := cand_files[fi]
+                ftext := self.read_doc_or_disk(fpath) or {
+                    continue
+                }
+                ematches := scan_extern_fn_declarations(ftext, target_name)
+                if ematches.len > 0 {
+                    m := ematches[0]
+                    furi := switch self.find_doc_by_path(fpath) {
+                        case Some(oi): bytes_clone(self.docs[oi].uri)
+                        case None: path_to_uri(fpath)
+                    }
+                    mut out := [..]u8{}
+                    buf_push_bytes(mut out, `{"uri":`)
+                    json_push_str(mut out, furi)
+                    buf_push_bytes(mut out, `,"range":{"start":{"line":`)
+                    buf_push_int(mut out, m.start_line)
+                    buf_push_bytes(mut out, `,"character":`)
+                    buf_push_int(mut out, m.start_char)
+                    buf_push_bytes(mut out, `},"end":{"line":`)
+                    buf_push_int(mut out, m.end_line)
+                    buf_push_bytes(mut out, `,"character":`)
+                    buf_push_int(mut out, m.end_char)
+                    buf_push_bytes(mut out, `}}}`)
+                    self.send_result(id_raw, out)
+                    return
+                }
+            }
+        }
+        self.send_result(id_raw, "null")
+    }
+
+    fn handle_document_link(self, doc: JsonDoc, src: []u8, id_raw: []u8, params_idx: int) {
+        td := doc.obj_get(src, params_idx, "textDocument") or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        uri_idx := doc.obj_get(src, td, "uri") or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        uri := doc.node_string_bytes(src, uri_idx) or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        idx := self.find_doc(uri) or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        mut out := [..]u8{}
+        out.push('[')
+        mut emitted := 0
+
+        use_spans := scan_use_imports(self.docs[idx].text)
+        for i in 0..use_spans.len {
+            u := use_spans[i]
+            target_opt := if u.is_std then self.resolve_std_use_file(self.docs[idx].path, u.name) else resolve_local_dep_use_target(self.docs[idx].path, u.name)
+            if target_file := target_opt {
+                target_uri := switch self.find_doc_by_path(target_file) {
+                    case Some(target_idx): bytes_clone(self.docs[target_idx].uri)
+                    case None: path_to_uri(target_file)
+                }
+                if emitted > 0 {
+                    out.push(',')
+                }
+                emitted += 1
+                buf_push_bytes(mut out, `{"range":{"start":{"line":`)
+                buf_push_int(mut out, u.start_line)
+                buf_push_bytes(mut out, `,"character":`)
+                buf_push_int(mut out, u.start_char)
+                buf_push_bytes(mut out, `},"end":{"line":`)
+                buf_push_int(mut out, u.end_line)
+                buf_push_bytes(mut out, `,"character":`)
+                buf_push_int(mut out, u.end_char)
+                buf_push_bytes(mut out, `}},"target":`)
+                json_push_str(mut out, target_uri)
+                out.push('}')
+            }
+        }
+
+        url_links := scan_comment_urls(self.docs[idx].text)
+        for i in 0..url_links.len {
+            u := url_links[i]
+            if emitted > 0 {
+                out.push(',')
+            }
+            emitted += 1
+            buf_push_bytes(mut out, `{"range":{"start":{"line":`)
+            buf_push_int(mut out, u.start_line)
+            buf_push_bytes(mut out, `,"character":`)
+            buf_push_int(mut out, u.start_char)
+            buf_push_bytes(mut out, `},"end":{"line":`)
+            buf_push_int(mut out, u.end_line)
+            buf_push_bytes(mut out, `,"character":`)
+            buf_push_int(mut out, u.end_char)
+            buf_push_bytes(mut out, `}},"target":`)
+            json_push_str(mut out, u.url)
+            out.push('}')
+        }
+
+        out.push(']')
+        self.send_result(id_raw, out)
     }
 
     fn collect_candidate_files(self, primary_path: []u8) -> [..][..]u8 {
@@ -1224,7 +2172,7 @@ struct Server {
         return out
     }
 
-    fn handle_folding_range(self, doc: JsonDoc, src: []u8, id_raw: []u8, params_idx: int) {
+    fn handle_folding_range(mut self, doc: JsonDoc, src: []u8, id_raw: []u8, params_idx: int) {
         td := doc.obj_get(src, params_idx, "textDocument") or {
             self.send_result(id_raw, "[]")
             return
@@ -1241,7 +2189,8 @@ struct Server {
             self.send_result(id_raw, "[]")
             return
         }
-        ranges := collect_folding_ranges(self.docs[idx].text)
+        self.ensure_tokens(idx)
+        ranges := collect_folding_ranges(self.docs[idx].text, self.docs[idx].tokens)
         mut out := [..]u8{}
         out.push('[')
         for i in 0..ranges.len {
@@ -1263,7 +2212,7 @@ struct Server {
         self.send_result(id_raw, out)
     }
 
-    fn handle_document_highlight(self, doc: JsonDoc, src: []u8, id_raw: []u8, params_idx: int) {
+    fn handle_document_highlight(mut self, doc: JsonDoc, src: []u8, id_raw: []u8, params_idx: int) {
         td := doc.obj_get(src, params_idx, "textDocument") or {
             self.send_result(id_raw, "[]")
             return
@@ -1280,14 +2229,8 @@ struct Server {
             self.send_result(id_raw, "[]")
             return
         }
-        pos_line := switch doc.obj_get(src, pos_idx, "line") {
-            case Some(i): doc.node_int(src, i) or -1
-            case None: -1
-        }
-        pos_char := switch doc.obj_get(src, pos_idx, "character") {
-            case Some(i): doc.node_int(src, i) or -1
-            case None: -1
-        }
+        pos_line := obj_int(doc, src, pos_idx, "line", -1)
+        pos_char := obj_int(doc, src, pos_idx, "character", -1)
         if pos_line < 0 || pos_char < 0 {
             self.send_result(id_raw, "[]")
             return
@@ -1296,8 +2239,9 @@ struct Server {
             self.send_result(id_raw, "[]")
             return
         }
+        self.ensure_tokens(idx)
         cursor_off := line_utf16_to_byte_offset(self.docs[idx].text, pos_line, pos_char)
-        items := collect_document_highlights(self.docs[idx].text, cursor_off)
+        items := collect_document_highlights(self.docs[idx].text, self.docs[idx].tokens, cursor_off)
         mut out := [..]u8{}
         out.push('[')
         for i in 0..items.len {
@@ -1305,8 +2249,8 @@ struct Server {
                 out.push(',')
             }
             h := items[i]
-            sp := byte_offset_to_lsp_pos(self.docs[idx].text, h.start)
-            ep := byte_offset_to_lsp_pos(self.docs[idx].text, h.end)
+            sp := offset_to_lsp_pos(self.docs[idx].text, self.docs[idx].line_starts, h.start)
+            ep := offset_to_lsp_pos(self.docs[idx].text, self.docs[idx].line_starts, h.end)
             buf_push_bytes(mut out, `{"range":{"start":{"line":`)
             buf_push_int(mut out, sp.line)
             buf_push_bytes(mut out, `,"character":`)
@@ -1323,7 +2267,7 @@ struct Server {
         self.send_result(id_raw, out)
     }
 
-    fn handle_selection_range(self, doc: JsonDoc, src: []u8, id_raw: []u8, params_idx: int) {
+    fn handle_selection_range(mut self, doc: JsonDoc, src: []u8, id_raw: []u8, params_idx: int) {
         td := doc.obj_get(src, params_idx, "textDocument") or {
             self.send_result(id_raw, "[]")
             return
@@ -1348,6 +2292,7 @@ struct Server {
             self.send_result(id_raw, "[]")
             return
         }
+        self.ensure_tokens(idx)
 
         mut out := [..]u8{}
         out.push('[')
@@ -1356,16 +2301,10 @@ struct Server {
         for cur >= 0 && cur < doc.nodes.len {
             next := doc.nodes[cur].next_sibling
             if doc.nodes[cur].kind == .Object {
-                pl := switch doc.obj_get(src, cur, "line") {
-                    case Some(li): doc.node_int(src, li) or 0
-                    case None: 0
-                }
-                pc := switch doc.obj_get(src, cur, "character") {
-                    case Some(ci): doc.node_int(src, ci) or 0
-                    case None: 0
-                }
+                pl := obj_int(doc, src, cur, "line", 0)
+                pc := obj_int(doc, src, cur, "character", 0)
                 off := line_utf16_to_byte_offset(self.docs[idx].text, pl, pc)
-                chain := collect_selection_chain(self.docs[idx].text, off)
+                chain := collect_selection_chain(self.docs[idx].text, self.docs[idx].tokens, off)
                 if emitted > 0 {
                     out.push(',')
                 }
@@ -1373,8 +2312,8 @@ struct Server {
                 // Emit nested SelectionRange objects from innermost (index 0) to outermost.
                 for ci in 0..chain.len {
                     r := chain[ci]
-                    sp := byte_offset_to_lsp_pos(self.docs[idx].text, r.start)
-                    ep := byte_offset_to_lsp_pos(self.docs[idx].text, r.end)
+                    sp := offset_to_lsp_pos(self.docs[idx].text, self.docs[idx].line_starts, r.start)
+                    ep := offset_to_lsp_pos(self.docs[idx].text, self.docs[idx].line_starts, r.end)
                     buf_push_bytes(mut out, `{"range":{"start":{"line":`)
                     buf_push_int(mut out, sp.line)
                     buf_push_bytes(mut out, `,"character":`)
@@ -1398,7 +2337,7 @@ struct Server {
         self.send_result(id_raw, out)
     }
 
-    fn handle_signature_help(self, doc: JsonDoc, src: []u8, id_raw: []u8, params_idx: int) {
+    fn handle_signature_help(mut self, doc: JsonDoc, src: []u8, id_raw: []u8, params_idx: int) {
         td := doc.obj_get(src, params_idx, "textDocument") or {
             self.send_result(id_raw, "null")
             return
@@ -1415,14 +2354,8 @@ struct Server {
             self.send_result(id_raw, "null")
             return
         }
-        pos_line := switch doc.obj_get(src, pos_idx, "line") {
-            case Some(i): doc.node_int(src, i) or -1
-            case None: -1
-        }
-        pos_char := switch doc.obj_get(src, pos_idx, "character") {
-            case Some(i): doc.node_int(src, i) or -1
-            case None: -1
-        }
+        pos_line := obj_int(doc, src, pos_idx, "line", -1)
+        pos_char := obj_int(doc, src, pos_idx, "character", -1)
         if pos_line < 0 || pos_char < 0 {
             self.send_result(id_raw, "null")
             return
@@ -1431,8 +2364,9 @@ struct Server {
             self.send_result(id_raw, "null")
             return
         }
+        self.ensure_tokens(idx)
         cursor_off := line_utf16_to_byte_offset(self.docs[idx].text, pos_line, pos_char)
-        ctx := find_call_context(self.docs[idx].text, cursor_off) or {
+        ctx := find_call_context(self.docs[idx].text, self.docs[idx].tokens, cursor_off) or {
             self.send_result(id_raw, "null")
             return
         }
@@ -2088,7 +3022,7 @@ struct Server {
         self.send_result(id_raw, out)
     }
 
-    fn handle_semantic_tokens_full(self, doc: JsonDoc, src: []u8, id_raw: []u8, params_idx: int) {
+    fn handle_semantic_tokens_full(mut self, doc: JsonDoc, src: []u8, id_raw: []u8, params_idx: int) {
         td := doc.obj_get(src, params_idx, "textDocument") or {
             self.send_result(id_raw, `{"data":[]}`)
             return
@@ -2105,8 +3039,10 @@ struct Server {
             self.send_result(id_raw, `{"data":[]}`)
             return
         }
-        data := collect_semantic_tokens(self.docs[idx].text, self.docs[idx].symbols, self.pkg_symbols, self.meta)
+        self.ensure_tokens(idx)
+        data := collect_semantic_tokens(self.docs[idx].text, self.docs[idx].line_starts, self.docs[idx].tokens, self.docs[idx].symbols, self.pkg_symbols, self.meta)
         mut out := [..]u8{}
+        out.reserve(16 + data.len * 4)
         buf_push_bytes(mut out, `{"data":[`)
         for i in 0..data.len {
             if i > 0 {
@@ -2119,10 +3055,18 @@ struct Server {
     }
 
     fn lookup_cached_type_hint(self, doc_idx: int, line: int, col_utf16: int) -> Option[int] {
-        for i in 0..self.docs[doc_idx].type_hints.len {
-            h := self.docs[doc_idx].type_hints[i]
-            if h.line == line && h.col_utf16 == col_utf16 {
-                return i
+        if ci := self.docs[doc_idx].type_hint_index.get(pos_key(line, col_utf16)) {
+            if ci >= 0 && ci < self.docs[doc_idx].type_hints.len {
+                return ci
+            }
+        }
+        return None
+    }
+
+    fn lookup_binding(self, doc_idx: int, line_1: int, col_1: int) -> Option[int] {
+        if bi := self.docs[doc_idx].binding_index.get(pos_key(line_1, col_1)) {
+            if bi >= 0 && bi < self.docs[doc_idx].bindings.len {
+                return bi
             }
         }
         return None
@@ -2145,19 +3089,16 @@ struct Server {
             self.send_result(id_raw, "[]")
             return
         }
+        self.ensure_tokens(idx)
 
         mut start_line := 0
         mut end_line := 1000000
         if r_idx := doc.obj_get(src, params_idx, "range") {
             if s_idx := doc.obj_get(src, r_idx, "start") {
-                if sl_i := doc.obj_get(src, s_idx, "line") {
-                    start_line = doc.node_int(src, sl_i) or 0
-                }
+                start_line = obj_int(doc, src, s_idx, "line", 0)
             }
             if e_idx := doc.obj_get(src, r_idx, "end") {
-                if el_i := doc.obj_get(src, e_idx, "line") {
-                    end_line = doc.node_int(src, el_i) or 1000000
-                }
+                end_line = obj_int(doc, src, e_idx, "line", 1000000)
             }
         }
 
@@ -2168,7 +3109,7 @@ struct Server {
         // 1. Inferred type hints on non-obvious `:=` bindings (cached per doc edit).
         // Scan all bindings in range so scrolling never drops hints mid-viewport;
         // every already-cached hint is emitted immediately and fresh hover queries are budgeted.
-        sites := scan_binding_sites(self.docs[idx].text, start_line, end_line, 256)
+        sites := scan_binding_sites(self.docs[idx].text, self.docs[idx].line_starts, self.docs[idx].tokens, start_line, end_line, 256)
         mut fresh_queries := 0
         for i in 0..sites.len {
             s := sites[i]
@@ -2177,7 +3118,7 @@ struct Server {
                 case Some(ci):
                     label = bytes_clone(self.docs[idx].type_hints[ci].label)
                 case None:
-                    if bi := binding_at(self.docs[idx].bindings, s.line_1, s.col_1) {
+                    if bi := self.lookup_binding(idx, s.line_1, s.col_1) {
                         label = binding_label(self.docs[idx].bindings[bi].ty)
                     } else if !self.docs[idx].has_bindings_field && !self.docs[idx].has_errors {
                         // An older compiler sends no `bindings`: ask for this one's hover.
@@ -2196,7 +3137,9 @@ struct Server {
                         col_utf16: s.col_utf16,
                         label: bytes_clone(label),
                     }
+                    new_ci := self.docs[idx].type_hints.len
                     self.docs[idx].type_hints.push(own cached)
+                    self.docs[idx].type_hint_index.set(pos_key(s.line, s.col_utf16), new_ci)
             }
             if label.len > 0 {
                 if emitted > 0 {
@@ -2230,7 +3173,7 @@ struct Server {
             line_end_char := line_utf16_len(self.docs[idx].text, chk.line + 1)
             mut lbl := [..]u8{}
             mut tip := [..]u8{}
-            append_line_hint_text(mut lbl, mut tip, self.docs[idx].text, self.docs[idx].checks, i)
+            append_line_hint_text(mut lbl, mut tip, self.docs[idx].text, self.docs[idx].line_starts, self.docs[idx].checks, i)
             if emitted > 0 {
                 out.push(',')
             }
@@ -2244,6 +3187,68 @@ struct Server {
             buf_push_bytes(mut out, `,"kind":2,"paddingLeft":true,"tooltip":{"kind":"markdown","value":`)
             json_push_str(mut out, tip)
             buf_push_bytes(mut out, `},"data":"check"}`)
+        }
+
+        // 3. Parameter name inlay hints at call sites using cached outline/package signatures.
+        arg_sites := scan_call_arg_sites_in_range(
+            self.docs[idx].text,
+            self.docs[idx].line_starts,
+            self.docs[idx].tokens,
+            start_line,
+            end_line,
+        )
+        for ai in 0..arg_sites.len {
+            site := arg_sites[ai]
+            if site.is_method {
+                continue
+            }
+            // Look up matching function signature in current doc symbols or pkg_symbols.
+            mut sig := [..]u8{}
+            for si in 0..self.docs[idx].symbols.len {
+                sym := self.docs[idx].symbols[si]
+                if sym.kind == 12 && bytes_eq(sym.name, site.callee) && sym.detail.len > 0 {
+                    sig = bytes_clone(sym.detail)
+                    break
+                }
+            }
+            if sig.len == 0 {
+                for pi in 0..self.pkg_symbols.len {
+                    ps := self.pkg_symbols[pi]
+                    if ps.kind == 12 && bytes_eq(ps.name, site.callee) && ps.detail.len > 0 {
+                        sig = bytes_clone(ps.detail)
+                        break
+                    }
+                }
+            }
+            if sig.len == 0 {
+                continue
+            }
+            pnames := parse_param_names_from_sig(sig)
+            if site.arg_index < 0 || site.arg_index >= pnames.len {
+                continue
+            }
+            pname := pnames[site.arg_index]
+            if pname.len == 0 || bytes_eq(pname, "_") {
+                continue
+            }
+            // Skip redundant hint when argument identifier already matches parameter name.
+            if site.arg_ident.len > 0 && bytes_eq(site.arg_ident, pname) {
+                continue
+            }
+            mut plabel := [..]u8{}
+            buf_push_bytes(mut plabel, pname)
+            plabel.push(':')
+            if emitted > 0 {
+                out.push(',')
+            }
+            emitted += 1
+            buf_push_bytes(mut out, `{"position":{"line":`)
+            buf_push_int(mut out, site.line)
+            buf_push_bytes(mut out, `,"character":`)
+            buf_push_int(mut out, site.col_utf16)
+            buf_push_bytes(mut out, `},"label":`)
+            json_push_str(mut out, plabel)
+            buf_push_bytes(mut out, `,"kind":2,"paddingLeft":false,"paddingRight":true,"data":"param"}`)
         }
 
         out.push(']')
@@ -2448,7 +3453,522 @@ struct Server {
         self.send_result(id_raw, out)
     }
 
-    fn handle_code_lens(self, doc: JsonDoc, src: []u8, id_raw: []u8, params_idx: int) {
+    fn push_hierarchy_item_json(
+        mut out: [..]u8
+        name: []u8
+        kind: int
+        uri: []u8
+        sl: int
+        sc: int
+        el: int
+        ec: int
+        ssl: int
+        ssc: int
+        sel: int
+        sec: int
+    ) {
+        buf_push_bytes(mut out, `{"name":`)
+        json_push_str(mut out, name)
+        buf_push_bytes(mut out, `,"kind":`)
+        buf_push_int(mut out, kind)
+        buf_push_bytes(mut out, `,"uri":`)
+        json_push_str(mut out, uri)
+        buf_push_bytes(mut out, `,"range":{"start":{"line":`)
+        buf_push_int(mut out, sl)
+        buf_push_bytes(mut out, `,"character":`)
+        buf_push_int(mut out, sc)
+        buf_push_bytes(mut out, `},"end":{"line":`)
+        buf_push_int(mut out, el)
+        buf_push_bytes(mut out, `,"character":`)
+        buf_push_int(mut out, ec)
+        buf_push_bytes(mut out, `}},"selectionRange":{"start":{"line":`)
+        buf_push_int(mut out, ssl)
+        buf_push_bytes(mut out, `,"character":`)
+        buf_push_int(mut out, ssc)
+        buf_push_bytes(mut out, `},"end":{"line":`)
+        buf_push_int(mut out, sel)
+        buf_push_bytes(mut out, `,"character":`)
+        buf_push_int(mut out, sec)
+        buf_push_bytes(mut out, `}}}`)
+    }
+
+    fn handle_prepare_call_hierarchy(self, doc: JsonDoc, src: []u8, id_raw: []u8, params_idx: int) {
+        td := doc.obj_get(src, params_idx, "textDocument") or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        uri_idx := doc.obj_get(src, td, "uri") or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        uri := doc.node_string_bytes(src, uri_idx) or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        pos_idx := doc.obj_get(src, params_idx, "position") or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        pos_line := switch doc.obj_get(src, pos_idx, "line") {
+            case Some(i): doc.node_int(src, i) or -1
+            case None: -1
+        }
+        pos_char := switch doc.obj_get(src, pos_idx, "character") {
+            case Some(i): doc.node_int(src, i) or -1
+            case None: -1
+        }
+        if pos_line < 0 || pos_char < 0 {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        idx := self.find_doc(uri) or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        cursor_off := line_utf16_to_byte_offset(self.docs[idx].text, pos_line, pos_char)
+        tokens := scan_tokens(self.docs[idx].text)
+        tok_idx := find_ident_at_offset(self.docs[idx].text, tokens, cursor_off) or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        target_name := bytes_clone(self.docs[idx].text[tokens[tok_idx].start..tokens[tok_idx].end])
+        cand_files := self.collect_candidate_files(self.docs[idx].path)
+        for fi in 0..cand_files.len {
+            fpath := cand_files[fi]
+            ftext := self.read_doc_or_disk(fpath) or { continue }
+            decls := scan_fn_declarations(ftext)
+            for di in 0..decls.len {
+                d := decls[di]
+                if bytes_eq(d.name, target_name) {
+                    furi := switch self.find_doc_by_path(fpath) {
+                        case Some(oi): bytes_clone(self.docs[oi].uri)
+                        case None: path_to_uri(fpath)
+                    }
+                    mut out := [..]u8{}
+                    out.push('[')
+                    Server.push_hierarchy_item_json(
+                        mut out, d.name, d.kind, furi,
+                        d.start_line, d.start_char, d.end_line, d.end_char,
+                        d.sel_start_line, d.sel_start_char, d.sel_end_line, d.sel_end_char,
+                    )
+                    out.push(']')
+                    self.send_result(id_raw, out)
+                    return
+                }
+            }
+        }
+        self.send_result(id_raw, "[]")
+    }
+
+    fn handle_incoming_calls(self, doc: JsonDoc, src: []u8, id_raw: []u8, params_idx: int) {
+        item_idx := doc.obj_get(src, params_idx, "item") or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        name_idx := doc.obj_get(src, item_idx, "name") or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        target_name := doc.node_string_bytes(src, name_idx) or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        uri_idx := doc.obj_get(src, item_idx, "uri") or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        item_uri := doc.node_string_bytes(src, uri_idx) or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        primary_path := uri_to_path(item_uri) or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        cand_files := self.collect_candidate_files(primary_path)
+        mut out := [..]u8{}
+        out.push('[')
+        mut emitted := 0
+        for fi in 0..cand_files.len {
+            fpath := cand_files[fi]
+            ftext := self.read_doc_or_disk(fpath) or { continue }
+            furi := switch self.find_doc_by_path(fpath) {
+                case Some(oi): bytes_clone(self.docs[oi].uri)
+                case None: path_to_uri(fpath)
+            }
+            decls := scan_fn_declarations(ftext)
+            for di in 0..decls.len {
+                d := decls[di]
+                calls := scan_calls_in_byte_range(ftext, d.body_start_off, d.body_end_off)
+                mut ranges_buf := [..]u8{}
+                mut rcount := 0
+                for ci in 0..calls.len {
+                    c := calls[ci]
+                    if bytes_eq(c.callee, target_name) {
+                        if rcount > 0 {
+                            ranges_buf.push(',')
+                        }
+                        rcount += 1
+                        buf_push_bytes(mut ranges_buf, `{"start":{"line":`)
+                        buf_push_int(mut ranges_buf, c.start_line)
+                        buf_push_bytes(mut ranges_buf, `,"character":`)
+                        buf_push_int(mut ranges_buf, c.start_char)
+                        buf_push_bytes(mut ranges_buf, `},"end":{"line":`)
+                        buf_push_int(mut ranges_buf, c.end_line)
+                        buf_push_bytes(mut ranges_buf, `,"character":`)
+                        buf_push_int(mut ranges_buf, c.end_char)
+                        buf_push_bytes(mut ranges_buf, `}}`)
+                    }
+                }
+                if rcount > 0 {
+                    if emitted > 0 {
+                        out.push(',')
+                    }
+                    emitted += 1
+                    buf_push_bytes(mut out, `{"from":`)
+                    Server.push_hierarchy_item_json(
+                        mut out, d.name, d.kind, furi,
+                        d.start_line, d.start_char, d.end_line, d.end_char,
+                        d.sel_start_line, d.sel_start_char, d.sel_end_line, d.sel_end_char,
+                    )
+                    buf_push_bytes(mut out, `,"fromRanges":[`)
+                    buf_push_bytes(mut out, ranges_buf)
+                    buf_push_bytes(mut out, `]}`)
+                }
+            }
+        }
+        out.push(']')
+        self.send_result(id_raw, out)
+    }
+
+    fn handle_outgoing_calls(self, doc: JsonDoc, src: []u8, id_raw: []u8, params_idx: int) {
+        item_idx := doc.obj_get(src, params_idx, "item") or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        name_idx := doc.obj_get(src, item_idx, "name") or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        fn_name := doc.node_string_bytes(src, name_idx) or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        uri_idx := doc.obj_get(src, item_idx, "uri") or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        item_uri := doc.node_string_bytes(src, uri_idx) or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        primary_path := uri_to_path(item_uri) or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        ftext := self.read_doc_or_disk(primary_path) or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        decls := scan_fn_declarations(ftext)
+        mut body_s := -1
+        mut body_e := -1
+        for di in 0..decls.len {
+            if bytes_eq(decls[di].name, fn_name) {
+                body_s = decls[di].body_start_off
+                body_e = decls[di].body_end_off
+                break
+            }
+        }
+        if body_s < 0 {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        calls := scan_calls_in_byte_range(ftext, body_s, body_e)
+        cand_files := self.collect_candidate_files(primary_path)
+        mut seen := [..][..]u8{}
+        mut out := [..]u8{}
+        out.push('[')
+        mut emitted := 0
+        for ci in 0..calls.len {
+            callee := calls[ci].callee
+            mut already := false
+            for si in 0..seen.len {
+                if bytes_eq(seen[si], callee) {
+                    already = true
+                    break
+                }
+            }
+            if already {
+                continue
+            }
+            seen.push(bytes_clone(callee))
+            // Resolve callee declaration in candidate files.
+            mut found := false
+            for fi in 0..cand_files.len {
+                cpath := cand_files[fi]
+                ctext := self.read_doc_or_disk(cpath) or { continue }
+                cdecls := scan_fn_declarations(ctext)
+                for cdi in 0..cdecls.len {
+                    cd := cdecls[cdi]
+                    if bytes_eq(cd.name, callee) {
+                        curi := switch self.find_doc_by_path(cpath) {
+                            case Some(oi): bytes_clone(self.docs[oi].uri)
+                            case None: path_to_uri(cpath)
+                        }
+                        if emitted > 0 {
+                            out.push(',')
+                        }
+                        emitted += 1
+                        buf_push_bytes(mut out, `{"to":`)
+                        Server.push_hierarchy_item_json(
+                            mut out, cd.name, cd.kind, curi,
+                            cd.start_line, cd.start_char, cd.end_line, cd.end_char,
+                            cd.sel_start_line, cd.sel_start_char, cd.sel_end_line, cd.sel_end_char,
+                        )
+                        buf_push_bytes(mut out, `,"fromRanges":[`)
+                        mut rc := 0
+                        for k in ci..calls.len {
+                            if bytes_eq(calls[k].callee, callee) {
+                                if rc > 0 { out.push(',') }
+                                rc += 1
+                                buf_push_bytes(mut out, `{"start":{"line":`)
+                                buf_push_int(mut out, calls[k].start_line)
+                                buf_push_bytes(mut out, `,"character":`)
+                                buf_push_int(mut out, calls[k].start_char)
+                                buf_push_bytes(mut out, `},"end":{"line":`)
+                                buf_push_int(mut out, calls[k].end_line)
+                                buf_push_bytes(mut out, `,"character":`)
+                                buf_push_int(mut out, calls[k].end_char)
+                                buf_push_bytes(mut out, `}}`)
+                            }
+                        }
+                        buf_push_bytes(mut out, `]}`)
+                        found = true
+                        break
+                    }
+                }
+                if found {
+                    break
+                }
+            }
+        }
+        out.push(']')
+        self.send_result(id_raw, out)
+    }
+
+    fn handle_prepare_type_hierarchy(self, doc: JsonDoc, src: []u8, id_raw: []u8, params_idx: int) {
+        td := doc.obj_get(src, params_idx, "textDocument") or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        uri_idx := doc.obj_get(src, td, "uri") or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        uri := doc.node_string_bytes(src, uri_idx) or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        pos_idx := doc.obj_get(src, params_idx, "position") or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        pos_line := switch doc.obj_get(src, pos_idx, "line") {
+            case Some(i): doc.node_int(src, i) or -1
+            case None: -1
+        }
+        pos_char := switch doc.obj_get(src, pos_idx, "character") {
+            case Some(i): doc.node_int(src, i) or -1
+            case None: -1
+        }
+        if pos_line < 0 || pos_char < 0 {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        idx := self.find_doc(uri) or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        cursor_off := line_utf16_to_byte_offset(self.docs[idx].text, pos_line, pos_char)
+        tokens := scan_tokens(self.docs[idx].text)
+        tok_idx := find_ident_at_offset(self.docs[idx].text, tokens, cursor_off) or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        target_name := bytes_clone(self.docs[idx].text[tokens[tok_idx].start..tokens[tok_idx].end])
+        cand_files := self.collect_candidate_files(self.docs[idx].path)
+        for fi in 0..cand_files.len {
+            fpath := cand_files[fi]
+            ftext := self.read_doc_or_disk(fpath) or { continue }
+            tdecls := scan_type_hierarchy_decls(ftext)
+            for ti in 0..tdecls.len {
+                td_item := tdecls[ti]
+                if bytes_eq(td_item.name, target_name) {
+                    furi := switch self.find_doc_by_path(fpath) {
+                        case Some(oi): bytes_clone(self.docs[oi].uri)
+                        case None: path_to_uri(fpath)
+                    }
+                    mut out := [..]u8{}
+                    out.push('[')
+                    Server.push_hierarchy_item_json(
+                        mut out, td_item.name, td_item.kind, furi,
+                        td_item.start_line, td_item.start_char, td_item.end_line, td_item.end_char,
+                        td_item.sel_start_line, td_item.sel_start_char, td_item.sel_end_line, td_item.sel_end_char,
+                    )
+                    out.push(']')
+                    self.send_result(id_raw, out)
+                    return
+                }
+            }
+        }
+        self.send_result(id_raw, "[]")
+    }
+
+    fn handle_type_supertypes(self, doc: JsonDoc, src: []u8, id_raw: []u8, params_idx: int) {
+        item_idx := doc.obj_get(src, params_idx, "item") or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        name_idx := doc.obj_get(src, item_idx, "name") or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        type_name := doc.node_string_bytes(src, name_idx) or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        uri_idx := doc.obj_get(src, item_idx, "uri") or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        item_uri := doc.node_string_bytes(src, uri_idx) or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        primary_path := uri_to_path(item_uri) or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        ftext := self.read_doc_or_disk(primary_path) or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        tdecls := scan_type_hierarchy_decls(ftext)
+        mut claims := [..][..]u8{}
+        for ti in 0..tdecls.len {
+            if bytes_eq(tdecls[ti].name, type_name) {
+                for ci in 0..tdecls[ti].claims.len {
+                    claims.push(bytes_clone(tdecls[ti].claims[ci]))
+                }
+                break
+            }
+        }
+        if claims.len == 0 {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        cand_files := self.collect_candidate_files(primary_path)
+        mut out := [..]u8{}
+        out.push('[')
+        mut emitted := 0
+        for ci in 0..claims.len {
+            cname := claims[ci]
+            mut found := false
+            for fi in 0..cand_files.len {
+                fpath := cand_files[fi]
+                ctext := self.read_doc_or_disk(fpath) or { continue }
+                cdecls := scan_type_hierarchy_decls(ctext)
+                for di in 0..cdecls.len {
+                    cd := cdecls[di]
+                    if cd.kind == 11 && bytes_eq(cd.name, cname) {
+                        furi := switch self.find_doc_by_path(fpath) {
+                            case Some(oi): bytes_clone(self.docs[oi].uri)
+                            case None: path_to_uri(fpath)
+                        }
+                        if emitted > 0 { out.push(',') }
+                        emitted += 1
+                        Server.push_hierarchy_item_json(
+                            mut out, cd.name, cd.kind, furi,
+                            cd.start_line, cd.start_char, cd.end_line, cd.end_char,
+                            cd.sel_start_line, cd.sel_start_char, cd.sel_end_line, cd.sel_end_char,
+                        )
+                        found = true
+                        break
+                    }
+                }
+                if found { break }
+            }
+        }
+        out.push(']')
+        self.send_result(id_raw, out)
+    }
+
+    fn handle_type_subtypes(self, doc: JsonDoc, src: []u8, id_raw: []u8, params_idx: int) {
+        item_idx := doc.obj_get(src, params_idx, "item") or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        name_idx := doc.obj_get(src, item_idx, "name") or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        concept_name := doc.node_string_bytes(src, name_idx) or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        uri_idx := doc.obj_get(src, item_idx, "uri") or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        item_uri := doc.node_string_bytes(src, uri_idx) or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        primary_path := uri_to_path(item_uri) or {
+            self.send_result(id_raw, "[]")
+            return
+        }
+        cand_files := self.collect_candidate_files(primary_path)
+        mut out := [..]u8{}
+        out.push('[')
+        mut emitted := 0
+        for fi in 0..cand_files.len {
+            fpath := cand_files[fi]
+            ctext := self.read_doc_or_disk(fpath) or { continue }
+            cdecls := scan_type_hierarchy_decls(ctext)
+            furi := switch self.find_doc_by_path(fpath) {
+                case Some(oi): bytes_clone(self.docs[oi].uri)
+                case None: path_to_uri(fpath)
+            }
+            for di in 0..cdecls.len {
+                cd := cdecls[di]
+                if cd.kind == 11 {
+                    continue
+                }
+                mut matches := false
+                for ci in 0..cd.claims.len {
+                    if bytes_eq(cd.claims[ci], concept_name) {
+                        matches = true
+                        break
+                    }
+                }
+                if matches {
+                    if emitted > 0 { out.push(',') }
+                    emitted += 1
+                    Server.push_hierarchy_item_json(
+                        mut out, cd.name, cd.kind, furi,
+                        cd.start_line, cd.start_char, cd.end_line, cd.end_char,
+                        cd.sel_start_line, cd.sel_start_char, cd.sel_end_line, cd.sel_end_char,
+                    )
+                }
+            }
+        }
+        out.push(']')
+        self.send_result(id_raw, out)
+    }
+
+    fn handle_code_lens(mut self, doc: JsonDoc, src: []u8, id_raw: []u8, params_idx: int) {
         td := doc.obj_get(src, params_idx, "textDocument") or {
             self.send_result(id_raw, "[]")
             return
@@ -2465,7 +3985,8 @@ struct Server {
             self.send_result(id_raw, "[]")
             return
         }
-        lenses := scan_code_lenses(self.docs[idx].text)
+        self.ensure_tokens(idx)
+        lenses := scan_code_lenses(self.docs[idx].text, self.docs[idx].line_starts, self.docs[idx].tokens)
         mut out := [..]u8{}
         out.push('[')
         for i in 0..lenses.len {
@@ -2497,11 +4018,7 @@ struct Server {
         self.send_result(id_raw, out)
     }
 
-    fn dispatch(mut self, src: []u8) -> DispatchAction {
-        doc := json_parse(src) or _ {
-            self.send_error("null", -32700, "parse error")
-            return .Continue
-        }
+    fn dispatch_parsed(mut self, src: []u8, doc: JsonDoc) -> DispatchAction {
         if doc.nodes.len == 0 || doc.nodes[0].kind != .Object {
             self.send_error("null", -32600, "invalid request")
             return .Continue
@@ -2570,7 +4087,7 @@ struct Server {
                 if id_i := id_opt {
                     self.send_result(
                         doc.node_json_token(src, id_i),
-                        `{"capabilities":{"textDocumentSync":{"openClose":true,"change":2,"save":{"includeText":true}},"documentFormattingProvider":true,"documentSymbolProvider":true,"codeActionProvider":{"codeActionKinds":["quickfix"]},"hoverProvider":true,"definitionProvider":true,"typeDefinitionProvider":true,"implementationProvider":true,"referencesProvider":true,"renameProvider":{"prepareProvider":true},"documentHighlightProvider":true,"foldingRangeProvider":true,"selectionRangeProvider":true,"signatureHelpProvider":{"triggerCharacters":["(",","]},"workspaceSymbolProvider":true,"inlayHintProvider":{"resolveProvider":true},"codeLensProvider":{"resolveProvider":false},"semanticTokensProvider":{"legend":{"tokenTypes":["namespace","type","struct","enum","interface","enumMember","function","method","property","parameter","variable"],"tokenModifiers":["declaration","readonly","modification","defaultLibrary","static"]},"full":true},"completionProvider":{"triggerCharacters":["."]}},"serverInfo":{"name":"denim-lsp","version":"0.3.8"}}`,
+                        `{"capabilities":{"textDocumentSync":{"openClose":true,"change":2,"save":{"includeText":true}},"documentFormattingProvider":true,"documentRangeFormattingProvider":true,"documentOnTypeFormattingProvider":{"firstTriggerCharacter":"\n","moreTriggerCharacter":["}"]},"documentSymbolProvider":true,"codeActionProvider":{"codeActionKinds":["quickfix","refactor.rewrite","refactor.extract","source.organizeImports"]},"hoverProvider":true,"declarationProvider":true,"definitionProvider":true,"typeDefinitionProvider":true,"implementationProvider":true,"referencesProvider":true,"renameProvider":{"prepareProvider":true},"documentHighlightProvider":true,"foldingRangeProvider":true,"documentLinkProvider":{"resolveProvider":false},"selectionRangeProvider":true,"signatureHelpProvider":{"triggerCharacters":["(",","]},"workspaceSymbolProvider":true,"callHierarchyProvider":true,"typeHierarchyProvider":true,"inlayHintProvider":{"resolveProvider":true},"codeLensProvider":{"resolveProvider":false},"diagnosticProvider":{"interFileDependencies":true,"workspaceDiagnostics":false},"semanticTokensProvider":{"legend":{"tokenTypes":["namespace","type","struct","enum","interface","enumMember","function","method","property","parameter","variable"],"tokenModifiers":["declaration","readonly","modification","defaultLibrary","static"]},"full":true},"completionProvider":{"triggerCharacters":["."],"resolveProvider":true}},"serverInfo":{"name":"denim-lsp","version":"0.3.8"}}`,
                     )
                 }
                 return .Continue
@@ -2638,6 +4155,28 @@ struct Server {
             return .Continue
         }
 
+        if doc.node_string_eq(src, method_idx, "textDocument/rangeFormatting") {
+            if id_i := id_opt {
+                id_raw := doc.node_json_token(src, id_i)
+                switch doc.obj_get(src, 0, "params") {
+                    case Some(p_idx): self.handle_range_formatting(doc, src, id_raw, p_idx)
+                    case None: self.send_result(id_raw, "[]")
+                }
+            }
+            return .Continue
+        }
+
+        if doc.node_string_eq(src, method_idx, "textDocument/onTypeFormatting") {
+            if id_i := id_opt {
+                id_raw := doc.node_json_token(src, id_i)
+                switch doc.obj_get(src, 0, "params") {
+                    case Some(p_idx): self.handle_on_type_formatting(doc, src, id_raw, p_idx)
+                    case None: self.send_result(id_raw, "[]")
+                }
+            }
+            return .Continue
+        }
+
         if doc.node_string_eq(src, method_idx, "textDocument/formatting") {
             if id_i := id_opt {
                 id_raw := doc.node_json_token(src, id_i)
@@ -2682,12 +4221,34 @@ struct Server {
             return .Continue
         }
 
+        if doc.node_string_eq(src, method_idx, "completionItem/resolve") {
+            if id_i := id_opt {
+                id_raw := doc.node_json_token(src, id_i)
+                switch doc.obj_get(src, 0, "params") {
+                    case Some(p_idx): self.handle_completion_resolve(doc, src, id_raw, p_idx)
+                    case None: self.send_result(id_raw, "null")
+                }
+            }
+            return .Continue
+        }
+
         if doc.node_string_eq(src, method_idx, "textDocument/completion") {
             if id_i := id_opt {
                 id_raw := doc.node_json_token(src, id_i)
                 switch doc.obj_get(src, 0, "params") {
                     case Some(p_idx): self.handle_completion(doc, src, id_raw, p_idx)
                     case None: self.send_result(id_raw, "[]")
+                }
+            }
+            return .Continue
+        }
+
+        if doc.node_string_eq(src, method_idx, "textDocument/declaration") {
+            if id_i := id_opt {
+                id_raw := doc.node_json_token(src, id_i)
+                switch doc.obj_get(src, 0, "params") {
+                    case Some(p_idx): self.handle_declaration(doc, src, id_raw, p_idx)
+                    case None: self.send_result(id_raw, "null")
                 }
             }
             return .Continue
@@ -2770,6 +4331,28 @@ struct Server {
             return .Continue
         }
 
+        if doc.node_string_eq(src, method_idx, "textDocument/diagnostic") {
+            if id_i := id_opt {
+                id_raw := doc.node_json_token(src, id_i)
+                switch doc.obj_get(src, 0, "params") {
+                    case Some(p_idx): self.handle_document_diagnostic(doc, src, id_raw, p_idx)
+                    case None: self.send_result(id_raw, `{"kind":"full","items":[]}`)
+                }
+            }
+            return .Continue
+        }
+
+        if doc.node_string_eq(src, method_idx, "textDocument/documentLink") {
+            if id_i := id_opt {
+                id_raw := doc.node_json_token(src, id_i)
+                switch doc.obj_get(src, 0, "params") {
+                    case Some(p_idx): self.handle_document_link(doc, src, id_raw, p_idx)
+                    case None: self.send_result(id_raw, "[]")
+                }
+            }
+            return .Continue
+        }
+
         if doc.node_string_eq(src, method_idx, "textDocument/foldingRange") {
             if id_i := id_opt {
                 id_raw := doc.node_json_token(src, id_i)
@@ -2842,6 +4425,72 @@ struct Server {
                 switch doc.obj_get(src, 0, "params") {
                     case Some(p_idx): self.handle_inlay_hint_resolve(doc, src, id_raw, p_idx)
                     case None: self.send_result(id_raw, `{}`)
+                }
+            }
+            return .Continue
+        }
+
+        if doc.node_string_eq(src, method_idx, "textDocument/prepareCallHierarchy") {
+            if id_i := id_opt {
+                id_raw := doc.node_json_token(src, id_i)
+                switch doc.obj_get(src, 0, "params") {
+                    case Some(p_idx): self.handle_prepare_call_hierarchy(doc, src, id_raw, p_idx)
+                    case None: self.send_result(id_raw, "[]")
+                }
+            }
+            return .Continue
+        }
+
+        if doc.node_string_eq(src, method_idx, "callHierarchy/incomingCalls") {
+            if id_i := id_opt {
+                id_raw := doc.node_json_token(src, id_i)
+                switch doc.obj_get(src, 0, "params") {
+                    case Some(p_idx): self.handle_incoming_calls(doc, src, id_raw, p_idx)
+                    case None: self.send_result(id_raw, "[]")
+                }
+            }
+            return .Continue
+        }
+
+        if doc.node_string_eq(src, method_idx, "callHierarchy/outgoingCalls") {
+            if id_i := id_opt {
+                id_raw := doc.node_json_token(src, id_i)
+                switch doc.obj_get(src, 0, "params") {
+                    case Some(p_idx): self.handle_outgoing_calls(doc, src, id_raw, p_idx)
+                    case None: self.send_result(id_raw, "[]")
+                }
+            }
+            return .Continue
+        }
+
+        if doc.node_string_eq(src, method_idx, "textDocument/prepareTypeHierarchy") {
+            if id_i := id_opt {
+                id_raw := doc.node_json_token(src, id_i)
+                switch doc.obj_get(src, 0, "params") {
+                    case Some(p_idx): self.handle_prepare_type_hierarchy(doc, src, id_raw, p_idx)
+                    case None: self.send_result(id_raw, "[]")
+                }
+            }
+            return .Continue
+        }
+
+        if doc.node_string_eq(src, method_idx, "typeHierarchy/supertypes") {
+            if id_i := id_opt {
+                id_raw := doc.node_json_token(src, id_i)
+                switch doc.obj_get(src, 0, "params") {
+                    case Some(p_idx): self.handle_type_supertypes(doc, src, id_raw, p_idx)
+                    case None: self.send_result(id_raw, "[]")
+                }
+            }
+            return .Continue
+        }
+
+        if doc.node_string_eq(src, method_idx, "typeHierarchy/subtypes") {
+            if id_i := id_opt {
+                id_raw := doc.node_json_token(src, id_i)
+                switch doc.obj_get(src, 0, "params") {
+                    case Some(p_idx): self.handle_type_subtypes(doc, src, id_raw, p_idx)
+                    case None: self.send_result(id_raw, "[]")
                 }
             }
             return .Continue
@@ -3114,7 +4763,7 @@ fn line_declares_type_or_fn(text: []u8, line_0based: int) -> bool {
     return bytes_starts_with(rest, "struct ") || bytes_starts_with(rest, "enum ") || bytes_starts_with(rest, "type ") || bytes_starts_with(rest, "fn ")
 }
 
-fn code_action_wants_quickfix(doc: JsonDoc, src: []u8, params_idx: int) -> bool {
+fn code_action_wants_kind(doc: JsonDoc, src: []u8, params_idx: int, action_kind: []u8) -> bool {
     ctx_idx := doc.obj_get(src, params_idx, "context") or { return true }
     only_idx := doc.obj_get(src, ctx_idx, "only") or { return true }
     if doc.nodes[only_idx].kind != .Array {
@@ -3126,11 +4775,16 @@ fn code_action_wants_quickfix(doc: JsonDoc, src: []u8, params_idx: int) -> bool 
     }
     for cur >= 0 && cur < doc.nodes.len {
         next := doc.nodes[cur].next_sibling
-        if doc.node_string_eq(src, cur, "quickfix") || doc.node_string_eq(src, cur, "") {
-            return true
-        }
         if kind_str := doc.node_string_bytes(src, cur) {
-            if bytes_starts_with(kind_str, "quickfix.") {
+            if kind_str.len == 0 || bytes_eq(kind_str, action_kind) {
+                return true
+            }
+            // e.g. `only: ["refactor"]` matches `action_kind: "refactor.rewrite"`.
+            if bytes_starts_with(action_kind, kind_str) && action_kind.len > kind_str.len && action_kind[kind_str.len] == '.' {
+                return true
+            }
+            // e.g. `only: ["quickfix.foo"]` matches `action_kind: "quickfix"`.
+            if bytes_starts_with(kind_str, action_kind) && kind_str.len > action_kind.len && kind_str[action_kind.len] == '.' {
                 return true
             }
         }
@@ -3139,36 +4793,41 @@ fn code_action_wants_quickfix(doc: JsonDoc, src: []u8, params_idx: int) -> bool 
     return false
 }
 
-fn extract_cancel_id(src: []u8) -> Option[[..]u8] {
-    doc := json_parse(src) or _ { return None }
-    if doc.nodes.len == 0 || doc.nodes[0].kind != .Object {
-        return None
-    }
-    method_idx := doc.obj_get(src, 0, "method") or { return None }
-    if !doc.node_string_eq(src, method_idx, "$/cancelRequest") {
-        return None
-    }
-    p_idx := doc.obj_get(src, 0, "params") or { return None }
-    id_idx := doc.obj_get(src, p_idx, "id") or { return None }
-    return bytes_clone(doc.node_json_token(src, id_idx))
+struct ParsedFrame {
+    src: [..]u8
+    parsed_ok: bool
+    doc: JsonDoc
 }
 
-fn extract_request_id(src: []u8) -> Option[[..]u8] {
-    doc := json_parse(src) or _ { return None }
-    if doc.nodes.len == 0 || doc.nodes[0].kind != .Object {
-        return None
+fn parse_batch_frame(own body: [..]u8) -> ParsedFrame {
+    switch json_parse(body) {
+        case Ok(doc):
+            return ParsedFrame{src: own body, parsed_ok: true, doc: own doc}
+        case Err(_):
+            return ParsedFrame{src: own body, parsed_ok: false, doc: JsonDoc{nodes: [..]JsonNode{}}}
     }
-    id_idx := doc.obj_get(src, 0, "id") or { return None }
-    return bytes_clone(doc.node_json_token(src, id_idx))
 }
 
-fn id_in_list(ids: [..][..]u8, needle: []u8) -> bool {
-    for i in 0..ids.len {
-        if bytes_eq(ids[i], needle) {
-            return true
-        }
+fn frame_cancel_id(frame: ParsedFrame) -> Option[string] {
+    if !frame.parsed_ok || frame.doc.nodes.len == 0 || frame.doc.nodes[0].kind != .Object {
+        return None
     }
-    return false
+    method_idx := frame.doc.obj_get(frame.src, 0, "method") or { return None }
+    if !frame.doc.node_string_eq(frame.src, method_idx, "$/cancelRequest") {
+        return None
+    }
+    p_idx := frame.doc.obj_get(frame.src, 0, "params") or { return None }
+    id_idx := frame.doc.obj_get(frame.src, p_idx, "id") or { return None }
+    tok := frame.doc.node_json_token(frame.src, id_idx)
+    return bytes_owned_string(tok)
+}
+
+fn frame_request_id(frame: ParsedFrame) -> Option[[]u8] {
+    if !frame.parsed_ok || frame.doc.nodes.len == 0 || frame.doc.nodes[0].kind != .Object {
+        return None
+    }
+    id_idx := frame.doc.obj_get(frame.src, 0, "id") or { return None }
+    return frame.doc.node_json_token(frame.src, id_idx)
 }
 
 fn main() -> int {
@@ -3179,12 +4838,12 @@ fn main() -> int {
         msg_opt := reader.read_message() or _ {
             return if server.shutdown_requested then 0 else 1
         }
-        mut batch := [..][..]u8{}
+        mut batch := [..]ParsedFrame{}
         switch msg_opt {
             case None:
                 return if server.shutdown_requested then 0 else 1
             case Some(body):
-                batch.push(bytes_clone(body))
+                batch.push(parse_batch_frame(body.clone()))
         }
 
         // Drain any additional complete messages already buffered in FrameReader
@@ -3198,27 +4857,33 @@ fn main() -> int {
                 case None:
                     break
                 case Some(next_body):
-                    batch.push(bytes_clone(next_body))
+                    batch.push(parse_batch_frame(next_body.clone()))
             }
         }
 
-        mut cancelled := [..][..]u8{}
+        mut cancelled := Set[string].new()
         for i in 0..batch.len {
-            if cid := extract_cancel_id(batch[i]) {
-                cancelled.push(own cid)
+            if cid := frame_cancel_id(batch[i]) {
+                _ := cancelled.add(own cid)
             }
         }
 
         for i in 0..batch.len {
-            if cancelled.len > 0 {
-                if req_id := extract_request_id(batch[i]) {
-                    if id_in_list(cancelled, req_id) {
-                        server.send_error(req_id, -32800, "request cancelled")
-                        continue
+            if !cancelled.is_empty() {
+                if req_id := frame_request_id(batch[i]) {
+                    if req_str := bytes_utf8(req_id) {
+                        if cancelled.contains(req_str) {
+                            server.send_error(req_id, -32800, "request cancelled")
+                            continue
+                        }
                     }
                 }
             }
-            switch server.dispatch(batch[i]) {
+            if !batch[i].parsed_ok {
+                server.send_error("null", -32700, "parse error")
+                continue
+            }
+            switch server.dispatch_parsed(batch[i].src, batch[i].doc) {
                 case .Continue:
                 case .Exit(code):
                     return code

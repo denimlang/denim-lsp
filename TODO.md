@@ -63,7 +63,7 @@ Everything a developer expects when jumping around a real multi-file codebase:
 - [x] **Go to Type Definition (`textDocument/typeDefinition`):** Jump from a variable/expression directly to its `struct` / `enum` / `concept` declaration via semantic hover type extraction + package/workspace lookup.
 - [x] **Go to Implementation (`textDocument/implementation`):**
   - From a `concept` or `struct` / `enum` → all matching `impl Type` / `impl Concept for Type` blocks across the workspace.
-- [ ] **Go to Declaration (`textDocument/declaration`):** Support FFI/extern or concept method declarations vs concrete implementations.
+- [x] **Go to Declaration (`textDocument/declaration`):** Resolves concept method declarations from concrete `struct`/`enum`/`distinct` methods (preferring explicitly claimed concepts) and method call sites, supports `extern` function declarations, and falls back to semantic definition; wired into `vscode/extension.js`.
 - [x] **Semantic Rename (`textDocument/prepareRename` + `textDocument/rename`):**
   - Validates identifier legality and rejects renaming stdlib/external symbols in `prepareRename` and keyword/invalid `newName` in `rename`.
   - Cross-file `WorkspaceEdit` verified semantically via canonical definition matching.
@@ -87,16 +87,17 @@ Make Denim code self-documenting at a glance without hovering:
 - [x] **Inlay Hints (`textDocument/inlayHint` + `inlayHint/resolve`):**
   - Calm inferred `: Type` hints on compound/user `:=` bindings (synchronous 150-line chunk cache for zero scroll flicker, skipping primitives and redundant RHS in `"minimal"` mode, compact hover cards via `inlayHint/resolve`, opt-in Cmd+Click via `denim.inlayHints.clickable`).
   - **Denim-exclusive Prover Inlay Hints:** Quiet `· <kind>` hints on unproved checks with full Markdown solver tooltips (`known` + `missing` facts), independently toggleable via `denim.inlayHints.types` / `denim.inlayHints.runtimeChecks`.
-  - [ ] Parameter name hints at call sites and chained method return types.
+  - [x] Parameter name inlay hints at call sites (using cached outline/package signatures, skipping arguments matching the parameter name, toggleable via `denim.inlayHints.parameters`).
+  - [ ] Chained method return types.
 - [x] **Code Lenses (`textDocument/codeLens`):**
   - `▶ Run` above `fn main()` and `▶ Test` above `test "..."` blocks (`denim.runFile` / `denim.runTest` in integrated terminal, toggleable via `denim.codeLens.enabled`).
   - [ ] `N references` / `N implementations` lenses (opt-in once backed by incremental engine).
-- [ ] **Rich Diagnostics:**
-  - Stable diagnostic `code` (e.g., `E0104`) + `codeDescription.href` linking to Denim error index docs.
-  - Diagnostic `tags`: `Unnecessary` (fade out unused imports, dead code, unreachable arms) and `Deprecated` (strikethrough).
-  - Pull diagnostics (`textDocument/diagnostic` + `workspace/diagnostic`) alongside push diagnostics.
-  - Multi-file workspace diagnostics on save/background check (not just currently open files).
-- [ ] **Document Links (`textDocument/documentLink`):** Clickable `use` paths and file/URL links inside doc comments.
+- [x] **Rich Diagnostics:**
+  - [x] Diagnostic `code` + `codeDescription.href` (wired from compiler JSON to LSP + VS Code).
+  - [x] Diagnostic `tags`: `Unnecessary` (fade out unused/unreachable warnings) and `Deprecated` (strikethrough) in LSP + VS Code.
+  - [x] Pull diagnostics (`textDocument/diagnostic`) alongside push diagnostics.
+  - [ ] Multi-file workspace diagnostics on save/background check (`workspace/diagnostic`).
+- [x] **Document Links (`textDocument/documentLink`):** Clickable `use` paths (local path dependencies and `std.*` including type-only packages) and `http(s)://` URLs inside line/block comments, wired into `vscode/extension.js`.
 
 ---
 
@@ -105,35 +106,33 @@ Make Denim code self-documenting at a glance without hovering:
 Move from "list of names" to genuine coding acceleration:
 
 - [ ] **Intelligent Completion Engine:**
-  - **Auto-import completions:** Suggest symbols from other workspace modules and `std.*`, attaching `additionalTextEdits` to insert/merge the `use` import automatically.
-  - **Type-expected ranking & filtering:** Rank expressions matching the expected type (return type, argument type, `switch` target) to the top; offer `.Variant` enum completions automatically when the enum type is known.
-  - **Postfix completions:** `expr.if`, `expr.switch`, `expr.return`, `expr.own`, `expr.mut`, `expr.for`, `expr.dbg` expanding into full snippets.
-  - **Receiver & concept method completion:** Complete methods from inherent `impl`s, implemented concepts, and auto-deref targets; clearly show `self` / `mut self` / `own self`.
-  - **Smart keyword & structural completions:** `fn`, `impl`, `switch` arms, struct literal field completion (including "Fill struct fields" snippet!).
-  - **Lazy docs (`completionItem/resolve`):** Keep initial completion payload small and resolve full Markdown docs/prover info on selection.
-  - **Trigger characters:** Expand beyond `.` to cover `:`, ` `, `/`, etc. where contextually appropriate.
+  - [x] **Auto-import completions:** Suggest symbols from `std.*`, attaching `additionalTextEdits` to insert the `use` import automatically.
+  - [ ] **Type-expected ranking & filtering:** Rank expressions matching the expected type (return type, argument type, `switch` target) to the top; offer `.Variant` enum completions automatically when the enum type is known.
+  - [x] **Postfix completions:** `expr.if`, `expr.switch`, `expr.return`, `expr.own`, `expr.mut`, `expr.for`, `expr.dbg` expanding into full snippets (skipping types and imported package qualifiers).
+  - [ ] **Receiver & concept method completion:** Complete methods from inherent `impl`s, implemented concepts, and auto-deref targets; clearly show `self` / `mut self` / `own self`.
+  - [ ] **Smart keyword & structural completions:** `fn`, `impl`, `switch` arms, struct literal field completion (including "Fill struct fields" snippet!).
+  - [x] **Lazy docs (`completionItem/resolve`):** Resolve symbol detail and doc comments lazily on selection in `denim-lsp` + `vscode/extension.js`.
+  - [ ] **Trigger characters:** Expand beyond `.` to cover `:`, ` `, `/`, etc. where contextually appropriate.
 - [ ] **Rich Code Actions & Assists (`textDocument/codeAction`):**
   - `quickfix`:
-    - All compiler-suggested fixes (mutability, `own` move, missing imports, typo suggestions).
-    - **Denim Prover Quick Fixes:** Offer to insert the missing guard (`if i < a.len { ... }`) or precondition so a `runtime` check becomes statically `proved`!
-    - Fill missing `switch` cases (exhaustive match arms).
-    - Implement missing `concept` methods inside an `impl` block.
-    - Add missing struct fields in struct literals.
-    - Qualify or import unresolved symbol (`use std.fs`).
-    - Remove unused `use` import / prefix unused binding with `_`.
+    - [x] All compiler-suggested fixes (mutability, `own` move, missing imports, typo suggestions).
+    - [x] **Denim Prover Quick Fixes:** Offer to insert the missing guard (`if i < a.len { ... }`) or precondition so a `runtime` check becomes statically `proved`!
+    - [ ] Fill missing `switch` cases (exhaustive match arms).
+    - [ ] Implement missing `concept` methods inside a type block.
+    - [ ] Add missing struct fields in struct literals.
+    - [ ] Remove unused `use` import / prefix unused binding with `_`.
   - `refactor` / `refactor.extract` / `refactor.inline` / `refactor.rewrite`:
-    - Extract selection into a new `fn` (inferring parameters, `mut`/`own` modes, and return type).
-    - Extract expression into a local variable / inline local variable.
-    - Add explicit type annotation / remove redundant type annotation.
-    - Convert `if` chain ↔ `switch`.
-    - Invert `if` condition / flip binary expression.
-    - Generate `impl` block / constructor / `format` method for a `struct`.
-    - Split or merge `use` import statements.
-  - `source.organizeImports` & `source.fixAll` (run automatically on save if enabled).
-  - Lazy resolution (`codeAction/resolve`) so expensive refactors don't slow down cursor movement.
-- [ ] **Formatting Enhancements:**
-  - `textDocument/rangeFormatting` (format only selected lines/nodes).
-  - `textDocument/onTypeFormatting` (auto-indent blocks, continue `///` doc comments on Enter, auto-format on `;` or `}`).
+    - [x] Extract expression into a local variable (`refactor.extract`).
+    - [x] Invert `if` / `else` condition and swap branches (`refactor.rewrite`).
+    - [ ] Extract selection into a new `fn` / inline local variable.
+    - [ ] Add explicit type annotation / remove redundant type annotation.
+    - [ ] Convert `if` chain ↔ `switch`.
+    - [ ] Generate constructor / `format` method for a `struct`.
+  - [x] `source.organizeImports` (sort `use std.*` before local `use`, deduplicate imports, wired in LSP + VS Code).
+  - [ ] `source.fixAll` and lazy resolution (`codeAction/resolve`).
+- [x] **Formatting Enhancements:**
+  - [x] `textDocument/rangeFormatting` (format only selected lines, wired into `vscode/extension.js`).
+  - [x] `textDocument/onTypeFormatting` (continue `///` doc comments on Enter, re-indent closing `}`, wired into `vscode/extension.js`).
 
 ---
 
@@ -169,14 +168,14 @@ This is the single biggest leap—the difference between a 200ms–1000ms subpro
 
 Once the incremental engine is humming, unlock power-user features that set the ecosystem apart:
 
-- [ ] **Call Hierarchy (`textDocument/prepareCallHierarchy`, `incomingCalls`, `outgoingCalls`):** Explore who calls a function and what it calls across the workspace.
-- [ ] **Type Hierarchy (`textDocument/prepareTypeHierarchy`, `supertypes`, `subtypes`):** Browse concept inheritance and implementing types.
+- [x] **Call Hierarchy (`textDocument/prepareCallHierarchy`, `incomingCalls`, `outgoingCalls`):** Explore who calls a function and what it calls across the workspace (wired in `denim-lsp` + `vscode/extension.js`).
+- [x] **Type Hierarchy (`textDocument/prepareTypeHierarchy`, `supertypes`, `subtypes`):** Browse claimed concepts and implementing types across the workspace (wired in `denim-lsp` + `vscode/extension.js`).
 - [ ] **File Rename Refactoring (`workspace/willRenameFiles`):** Automatically update `use` statements and module declarations when a `.den` file is moved or renamed in the Explorer.
 - [ ] **Denim-Specific Inspector Commands (VS Code + custom LSP requests):**
   - **`Denim: Prover Report` / Proof Tree View:** Sidebar view listing all `proved` vs `runtime` checks in the current file or workspace, with one-click jump to unproved checks and full solver fact breakdown.
   - **`Denim: View Syntax Tree` & `Denim: View HIR / Lowered C`:** Live side-by-side virtual document updated as you type (just like `rust-analyzer: View Syntax Tree` / `View MIR`).
   - **`Denim: Inspect Ownership & Moves`:** Visualize where a value is borrowed, mutated, and moved (`own`).
-  - **`Denim: Reload Workspace` & `Denim: Server Status`:** Status bar indicator showing indexing progress, active `denim` / `denim-lsp` versions, and quick restart.
+  - [x] **`Denim: Reload Workspace` & `Denim: Server Status`:** Status bar indicator + commands showing server state, extension version, open `.den` file count, output log, and quick workspace reload.
 - [ ] **Testing & Debugging Integration:**
   - VS Code native **Testing API** (`vscode.tests`) discovering and running `denim test` cases inline with pass/fail gutters.
   - **Debug Adapter integration** (generate/launch `lldb-dap` / `CodeLLDB` configs with Denim DWARF symbols & pretty-printers for slices/lists/enums).

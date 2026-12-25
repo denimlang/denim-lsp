@@ -116,6 +116,16 @@
         "command": "denim.runTest",
         "title": "Run Tests in Current File",
         "category": "Denim"
+      },
+      {
+        "command": "denim.reloadWorkspace",
+        "title": "Reload Workspace",
+        "category": "Denim"
+      },
+      {
+        "command": "denim.serverStatus",
+        "title": "Server Status",
+        "category": "Denim"
       }
     ],
     "configurationDefaults": {
@@ -171,6 +181,11 @@
           "type": "boolean",
           "default": true,
           "description": "Show quiet inline `· <kind>` hints on lines with unproved runtime checks (hover for solver details)."
+        },
+        "denim.inlayHints.parameters": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show parameter name inlay hints at function call sites."
         },
         "denim.codeLens.enabled": {
           "type": "boolean",

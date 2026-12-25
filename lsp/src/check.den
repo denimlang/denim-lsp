@@ -143,7 +143,7 @@ fn proc_error_desc(err: proc.Error) -> string {
         case .NotFound(bin): return "not found: {bin}"
         case .BadDir(dir): return "invalid working directory: {dir}"
         case .NotPermitted: return "permission denied"
-        case .FailedToStart: return "failed to start"
+        case .FailedToStart(_): return "failed to start"
         case .OutOfMemory: return "out of memory"
     }
 }

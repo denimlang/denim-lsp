@@ -1,4 +1,4 @@
-// Content-Length framed JSON-RPC transport over std.io.Stream.
+// Content-Length framed JSON-RPC transport over std.io streams.
 
 use std.io
 
@@ -16,7 +16,7 @@ const READER_CAP: int = 65536
 struct FrameReader {
     reader: io.Reader
 
-    fn new(own stream: io.Stream) -> FrameReader {
+    fn new(own stream: io.Input) -> FrameReader {
         return FrameReader{
             reader: io.reader(own stream, READER_CAP),
         }
@@ -112,7 +112,7 @@ fn trim_ascii_ws(bs: []u8) -> []u8 {
     return bs[lo..hi]
 }
 
-fn write_message(stream: io.Stream, body: []u8) -> Result[void, io.Error] {
+fn write_message(stream: io.Output, body: []u8) -> Result[void, io.Error] {
     mut hdr := [..]u8{}
     buf_push_bytes(mut hdr, "Content-Length: ")
     buf_push_int(mut hdr, body.len)

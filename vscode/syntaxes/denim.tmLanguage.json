@@ -100,7 +100,7 @@
           "patterns": [
             {
               "name": "constant.other.format-specifier.denim",
-              "match": "(?::[-0]?(?:[0-9]+)?(?:\\.[0-9]+)?[xXb]?|(?<![=!<>])=)(?=\\s*\\})"
+              "match": "(?::[-0]?(?:[0-9]+)?(?:\\.[0-9]+)?[xXbo]?|(?<![=!<>])=)(?=\\s*\\})"
             },
             { "include": "#nested-braces" },
             { "include": "#expression" }

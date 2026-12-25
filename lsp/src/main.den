@@ -40,13 +40,13 @@ struct Server {
     initialized: bool
     shutdown_requested: bool
     denim_bin: [..]u8
-    out: io.Stream
+    out: io.Output
     docs: [..]OpenDoc
     workspace_roots: [..][..]u8
     pkg_symbols: [..]PkgSymbol
     meta: CompilerMeta
 
-    fn new(own out: io.Stream) -> Server {
+    fn new(own out: io.Output) -> Server {
         return Server{
             initialized: false,
             shutdown_requested: false,

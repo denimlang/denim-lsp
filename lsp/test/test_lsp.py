@@ -1295,7 +1295,7 @@ def test_step3_hover_and_completion(lsp_bin: Path, tmp_dir: Path) -> None:
             f"completion failed during transient syntax error: {comp_typing}"
         )
 
-        # 2e. `use std.`, `io.`, `mem.`, `mem.Arena.`, `io.Error.`, and `s.` (`io.Stream` value) completions.
+        # 2e. `use std.`, `io.`, `mem.`, `mem.Arena.`, `io.Error.`, and `s.` (`io.Output` value) completions.
         std_path = tmp_dir / "std_comp.den"
         std_uri = path_to_uri(std_path)
         std_src = (
@@ -1336,7 +1336,7 @@ def test_step3_hover_and_completion(lsp_bin: Path, tmp_dir: Path) -> None:
         assert "core" not in std_mods, f"internal core must not appear in use std.: {std_mods}"
 
         io_syms = [i["label"] for i in request_comp(25, std_uri, 5, 7)]
-        for sym in ("stdout", "stderr", "stdin", "Stream", "Error"):
+        for sym in ("stdout", "stderr", "stdin", "Input", "Output", "Error"):
             assert sym in io_syms, f"missing io.{sym}: {io_syms}"
 
         mem_syms = [i["label"] for i in request_comp(26, std_uri, 6, 8)]
@@ -1373,8 +1373,8 @@ def test_step3_hover_and_completion(lsp_bin: Path, tmp_dir: Path) -> None:
         proc.stdin.flush()
         _ = read_frame(proc.stdout)
         stream_members = [i["label"] for i in request_comp(29, std_uri, 3, 6)]
-        for m in ("write", "read", "close"):
-            assert m in stream_members, f"missing Stream.{m}: {stream_members}"
+        for m in ("write", "close"):
+            assert m in stream_members, f"missing Output.{m}: {stream_members}"
 
         # 3. Multi-file package: sibling-file hover + completion, and file-local `known` line numbers (I15).
         mf_dir = tmp_dir / "mf_step3"
@@ -2377,7 +2377,7 @@ def test_hover_sema(lsp_bin: Path, tmp_dir: Path) -> None:
         # 2. Hover on a std method (`write_all`) showing `std.io` header above signature and no file path.
         wa_s, _ = utf16_col_of(main_src, 17, "write_all")
         h_std = request_hover(3, 17, wa_s + 2)
-        assert h_std is not None, "expected hover on io.Stream.write_all"
+        assert h_std is not None, "expected hover on io.Output.write_all"
         val_std = h_std["contents"]["value"]
         assert val_std.startswith("```denim\nstd.io\n") and "write_all" in val_std, f"bad std method hover: {val_std!r}"
         assert ".den" not in val_std, f"file path leaked into std hover: {val_std!r}"
@@ -3049,17 +3049,17 @@ def test_phase0_and_phase1(lsp_bin: Path, tmp_dir: Path) -> None:
         assert "tooltip" in res_hint and "struct Counter" in res_hint["tooltip"]["value"], f"bad resolved hint tooltip: {res_hint}"
         assert "location" in res_hint and res_hint["location"]["range"]["start"]["line"] == 9, f"bad resolved hint loc: {res_hint}"
 
-        # 15c. inlayHint/resolve on a stdlib type (`io.Stream`) -> resolves stdlib hover + location.
+        # 15c. inlayHint/resolve on a stdlib type (`io.Output`) -> resolves stdlib hover + location.
         send(
             {
                 "jsonrpc": "2.0",
                 "id": 262,
                 "method": "inlayHint/resolve",
-                "params": {"data": {"kind": "type", "uri": src_uri, "type": "io.Stream"}},
+                "params": {"data": {"kind": "type", "uri": src_uri, "type": "io.Output"}},
             }
         )
         res_std = read_frame(proc.stdout)["result"]
-        assert "tooltip" in res_std and "Stream" in res_std["tooltip"]["value"], f"bad std resolved hint: {res_std}"
+        assert "tooltip" in res_std and "Output" in res_std["tooltip"]["value"], f"bad std resolved hint: {res_std}"
         assert "{" in res_std["tooltip"]["value"], f"expected full struct body in std resolved tooltip: {res_std}"
         assert "location" in res_std and res_std["location"]["uri"].endswith(".den"), f"bad std resolved loc: {res_std}"
 
